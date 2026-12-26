@@ -1,4 +1,4 @@
-import { Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { Show, createMemo, createSignal, createUniqueId, onCleanup, onMount, type JSX } from 'solid-js';
 import { ActivityFeed } from './components/ActivityFeed';
 import { CommandPalette, type CommandItem } from './components/CommandPalette';
 import { EnqueueModal } from './components/EnqueueModal';
@@ -71,10 +71,12 @@ function isApplePlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(platform);
 }
 
-function DrawerChevron() {
+function DrawerChevron(props: { open?: boolean }) {
   return (
     <svg
-      class="h-4 w-4 shrink-0 text-dim transition-transform duration-150 group-open:rotate-90"
+      class={`h-4 w-4 shrink-0 text-dim transition-transform duration-200 ease-out ${
+        props.open ? 'rotate-90' : 'group-open:rotate-90'
+      }`}
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
@@ -85,6 +87,124 @@ function DrawerChevron() {
     >
       <path d="M6 4l4 4-4 4" />
     </svg>
+  );
+}
+
+const DRAWER_COLLAPSE_MS = 240;
+
+interface CollapsibleDrawerProps {
+  label: string;
+  meta: JSX.Element;
+  children: JSX.Element;
+}
+
+function CollapsibleDrawer(props: CollapsibleDrawerProps) {
+  const [mountedOpen, setMountedOpen] = createSignal(false);
+  const [expanded, setExpanded] = createSignal(false);
+  const contentId = `${createUniqueId()}-drawer-content`;
+  let rafId1: number | null = null;
+  let rafId2: number | null = null;
+  let closeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearTimers() {
+    if (rafId1 !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId1);
+      rafId1 = null;
+    }
+    if (rafId2 !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId2);
+      rafId2 = null;
+    }
+    if (closeTimer !== null) {
+      clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+  }
+
+  function prefersReducedMotion(): boolean {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  }
+
+  function handleSummaryClick(event: MouseEvent) {
+    event.preventDefault();
+    clearTimers();
+    if (!expanded()) {
+      setMountedOpen(true);
+      if (prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
+        setExpanded(true);
+      } else {
+        rafId1 = requestAnimationFrame(() => {
+          rafId1 = null;
+          rafId2 = requestAnimationFrame(() => {
+            rafId2 = null;
+            setExpanded(true);
+          });
+        });
+      }
+    } else {
+      setExpanded(false);
+      if (prefersReducedMotion()) {
+        setMountedOpen(false);
+      } else {
+        closeTimer = setTimeout(() => {
+          closeTimer = null;
+          setMountedOpen(false);
+        }, DRAWER_COLLAPSE_MS);
+      }
+    }
+  }
+
+  function handleToggle(event: Event) {
+    const el = event.currentTarget as HTMLDetailsElement;
+    if (el.open !== mountedOpen()) {
+      clearTimers();
+      setMountedOpen(el.open);
+      setExpanded(el.open);
+    }
+  }
+
+  onCleanup(clearTimers);
+
+  return (
+    <details
+      class="group overflow-hidden rounded-xl border border-border bg-surface/50 transition-colors duration-200 hover:border-border-strong open:border-border-strong open:bg-surface/75"
+      open={mountedOpen()}
+      onToggle={handleToggle}
+    >
+      <summary
+        class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden"
+        aria-expanded={expanded()}
+        aria-controls={contentId}
+        onClick={handleSummaryClick}
+      >
+        <span class="flex items-center gap-2.5">
+          <DrawerChevron open={expanded()} />
+          <span>{props.label}</span>
+        </span>
+        <span class="text-xs font-normal tabular-nums text-dim">{props.meta}</span>
+      </summary>
+      <div
+        id={contentId}
+        class="tg-collapse"
+        data-open={expanded() ? 'true' : 'false'}
+        aria-hidden={!expanded()}
+        {...({ 'attr:inert': !expanded() ? '' : undefined } as Record<string, string | undefined>)}
+      >
+        <div class="tg-collapse-inner">
+          <div
+            class={`border-t p-3.5 transition-colors duration-200 ${
+              expanded() ? 'border-border' : 'border-transparent'
+            }`}
+          >
+            {props.children}
+          </div>
+        </div>
+      </div>
+    </details>
   );
 }
 
@@ -550,7 +670,7 @@ export function App() {
           <div class="flex items-center gap-1.5">
             <button
               type="button"
-              class="inline-flex h-8 items-center gap-1.5 rounded-md border border-transparent px-1.5 text-xs font-medium text-muted transition-colors hover:border-border hover:bg-surface/80 hover:text-ink cursor-pointer"
+              class="hidden sm:inline-flex h-8 items-center gap-1.5 rounded-md border border-transparent px-1.5 text-xs font-medium text-muted transition-colors hover:border-border hover:bg-surface/80 hover:text-ink cursor-pointer"
               aria-label="Open command palette"
               aria-haspopup="dialog"
               aria-expanded={paletteOpen()}
@@ -612,7 +732,7 @@ export function App() {
           role="tabpanel"
           aria-labelledby="tab-device"
           hidden={activeTab() !== 'device'}
-          class="mx-auto flex w-full max-w-2xl flex-col gap-5 animate-panel-in"
+          class="tg-tab-panel mx-auto flex w-full max-w-2xl flex-col gap-5"
         >
           <VolunteerHero
             status={store.nodeStatus()}
@@ -651,61 +771,28 @@ export function App() {
           />
 
           <div class="flex flex-col gap-2">
-            <details class="group overflow-hidden rounded-xl border border-border bg-surface/50 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/75">
-              <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
-                <span class="flex items-center gap-2.5">
-                  <DrawerChevron />
-                  <span>Device Hardware</span>
-                </span>
-                <span class="text-xs font-normal tabular-nums text-dim">
-                  {hardwareSummary()}
-                </span>
-              </summary>
-              <div class="border-t border-border p-3.5">
-                <HardwareGrid
-                  capabilities={store.capabilities()}
-                  probing={store.probing()}
-                  benchmarking={store.benchmarking()}
-                  httpsUrl={store.serverHttpsUrl()}
-                  onRebenchmark={() => void store.reprobeCapabilities(true)}
-                />
-              </div>
-            </details>
+            <CollapsibleDrawer label="Device Hardware" meta={hardwareSummary()}>
+              <HardwareGrid
+                capabilities={store.capabilities()}
+                probing={store.probing()}
+                benchmarking={store.benchmarking()}
+                httpsUrl={store.serverHttpsUrl()}
+                onRebenchmark={() => void store.reprobeCapabilities(true)}
+              />
+            </CollapsibleDrawer>
 
-            <details class="group overflow-hidden rounded-xl border border-border bg-surface/50 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/75">
-              <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
-                <span class="flex items-center gap-2.5">
-                  <DrawerChevron />
-                  <span>Join via Terminal</span>
-                </span>
-                <span class="text-xs font-normal text-dim">
-                  No clone
-                </span>
-              </summary>
-              <div class="border-t border-border p-3.5">
-                <TerminalJoinCard
-                  coordinatorUrl={store.coordinatorUrl()}
-                  onCopied={() =>
-                    store.pushToast('info', 'Copied terminal join command to clipboard')
-                  }
-                />
-              </div>
-            </details>
+            <CollapsibleDrawer label="Join via Terminal" meta="No clone">
+              <TerminalJoinCard
+                coordinatorUrl={store.coordinatorUrl()}
+                onCopied={() =>
+                  store.pushToast('info', 'Copied terminal join command to clipboard')
+                }
+              />
+            </CollapsibleDrawer>
 
-            <details class="group overflow-hidden rounded-xl border border-border bg-surface/50 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/75">
-              <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
-                <span class="flex items-center gap-2.5">
-                  <DrawerChevron />
-                  <span>Activity Log</span>
-                </span>
-                <span class="text-xs font-normal tabular-nums text-dim">
-                  {activitySummary()}
-                </span>
-              </summary>
-              <div class="border-t border-border p-3.5">
-                <ActivityFeed entries={store.activity()} onClear={store.clearActivity} />
-              </div>
-            </details>
+            <CollapsibleDrawer label="Activity Log" meta={activitySummary()}>
+              <ActivityFeed entries={store.activity()} onClear={store.clearActivity} />
+            </CollapsibleDrawer>
           </div>
         </div>
 
@@ -714,7 +801,7 @@ export function App() {
           role="tabpanel"
           aria-labelledby="tab-fleet"
           hidden={activeTab() !== 'fleet'}
-          class="mx-auto flex w-full max-w-5xl flex-col gap-5 animate-panel-in"
+          class="tg-tab-panel mx-auto flex w-full max-w-5xl flex-col gap-5"
         >
           <FleetPanel
             workers={fleetWorkers()}
@@ -722,25 +809,14 @@ export function App() {
             connected={store.sseConnected()}
           />
 
-          <details class="group overflow-hidden rounded-xl border border-border bg-surface/50 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/75">
-            <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
-              <span class="flex items-center gap-2.5">
-                <DrawerChevron />
-                <span>Join via Terminal</span>
-              </span>
-              <span class="text-xs font-normal text-dim">
-                No clone
-              </span>
-            </summary>
-            <div class="border-t border-border p-3.5">
-              <TerminalJoinCard
-                coordinatorUrl={store.coordinatorUrl()}
-                onCopied={() =>
-                  store.pushToast('info', 'Copied terminal join command to clipboard')
-                }
-              />
-            </div>
-          </details>
+          <CollapsibleDrawer label="Join via Terminal" meta="No clone">
+            <TerminalJoinCard
+              coordinatorUrl={store.coordinatorUrl()}
+              onCopied={() =>
+                store.pushToast('info', 'Copied terminal join command to clipboard')
+              }
+            />
+          </CollapsibleDrawer>
         </div>
 
         <div
@@ -748,7 +824,7 @@ export function App() {
           role="tabpanel"
           aria-labelledby="tab-jobs"
           hidden={activeTab() !== 'jobs'}
-          class="mx-auto flex w-full max-w-5xl flex-col gap-5 animate-panel-in"
+          class="tg-tab-panel mx-auto flex w-full max-w-5xl flex-col gap-5"
         >
           <JobsPanel
             jobs={store.jobs()}
@@ -765,7 +841,7 @@ export function App() {
           role="tabpanel"
           aria-labelledby="tab-metrics"
           hidden={activeTab() !== 'metrics'}
-          class="mx-auto flex w-full max-w-5xl flex-col gap-5 animate-panel-in"
+          class="tg-tab-panel mx-auto flex w-full max-w-5xl flex-col gap-5"
         >
           <ObservabilityPanel
             metrics={store.metrics()}

@@ -53,8 +53,12 @@ import {
 export type MetricsRange = '1h' | '24h' | '7d' | 'all';
 export type ThemeMode = 'dark' | 'light';
 
+export interface LocalRunEntry extends RecentRunView {
+  taskId?: string;
+}
+
 const MAX_ACTIVITY_ENTRIES = 200;
-const MAX_RECENT_LOCAL_RUNS = 3;
+const MAX_RECENT_LOCAL_RUNS = 15;
 const MAX_TOASTS = 5;
 const STORAGE_KEY_NAME = 'tabgrid.deviceName';
 const STORAGE_KEY_TAGS = 'tabgrid.tags';
@@ -255,8 +259,36 @@ const DEFAULT_RELOAD_DRAIN_TIMEOUT_MS = 3_000;
 const STUCK_HEALTH_POLL_INTERVAL_MS = 10_000;
 const SUBSCRIBE_STUCK_TIMEOUT_MS = 20_000;
 
-function getRuntimeWindow(): TabgridRuntimeWindow | null {
-  return typeof window !== 'undefined' ? (window as TabgridRuntimeWindow) : null;
+type GridStoreRuntimeWindow = TabgridRuntimeWindow & {
+  __TABGRID_SOFT_RELOAD_AUTORESUBSCRIBE__?: boolean;
+};
+
+function getRuntimeWindow(): GridStoreRuntimeWindow | null {
+  return typeof window !== 'undefined' ? (window as GridStoreRuntimeWindow) : null;
+}
+
+function setSoftReloadAutoResubscribe(active: boolean): void {
+  const win = getRuntimeWindow();
+  if (!win) {
+    return;
+  }
+  if (active) {
+    win.__TABGRID_SOFT_RELOAD_AUTORESUBSCRIBE__ = true;
+  } else {
+    delete win.__TABGRID_SOFT_RELOAD_AUTORESUBSCRIBE__;
+  }
+}
+
+function consumeSoftReloadAutoResubscribe(): boolean {
+  const win = getRuntimeWindow();
+  if (!win) {
+    return false;
+  }
+  const active = Boolean(win.__TABGRID_SOFT_RELOAD_AUTORESUBSCRIBE__);
+  if ('__TABGRID_SOFT_RELOAD_AUTORESUBSCRIBE__' in win) {
+    delete win.__TABGRID_SOFT_RELOAD_AUTORESUBSCRIBE__;
+  }
+  return active;
 }
 
 function getOrCreatePersistentWakeLockManager(): WakeLockManager {
@@ -356,7 +388,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   const [workers, setWorkers] = createSignal<WorkerRecord[]>([]);
   const [jobs, setJobs] = createSignal<JobRecord[]>([]);
   const [activeTasks, setActiveTasks] = createSignal<ActiveTaskView[]>([]);
-  const [recentLocalRuns, setRecentLocalRuns] = createSignal<RecentRunView[]>([]);
+  const [recentLocalRuns, setRecentLocalRuns] = createSignal<LocalRunEntry[]>([]);
   const [completedCount, setCompletedCount] = createSignal(0);
   const [failedCount, setFailedCount] = createSignal(0);
   const [avgDurationMs, setAvgDurationMs] = createSignal<number | null>(null);
@@ -603,7 +635,8 @@ export function createGridStore(options: GridStoreOptions = {}) {
     const quotedKeyMatch = entry.message.match(/"([^"]+)"/);
     const key = meta?.key ?? quotedKeyMatch?.[1] ?? entry.taskId.slice(0, 12);
     const executor = meta?.executor ?? 'task';
-    const nextRun: RecentRunView = {
+    const nextRun: LocalRunEntry = {
+      taskId: entry.taskId,
       key,
       executor,
       status,
@@ -824,6 +857,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
     if (preserveWakeLockForReload) {
       preservingWakeLockForSoftReload = true;
       setSoftReloadActive(true);
+      setSoftReloadAutoResubscribe(true);
+    } else {
+      setSoftReloadAutoResubscribe(false);
     }
 
     markReloadPending({
@@ -856,6 +892,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     if (disposed) {
       if (preserveWakeLockForReload) {
         setSoftReloadActive(false);
+        setSoftReloadAutoResubscribe(false);
       }
       return;
     }
@@ -887,6 +924,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
       }
       if (softReloadOk) {
         return;
+      }
+      if (preserveWakeLockForReload) {
+        setSoftReloadAutoResubscribe(false);
       }
     }
 
@@ -1353,7 +1393,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
         }
       }
     }
-    shouldAutoResubscribe = consumeAutoResubscribeFlag();
+    const sessionAutoResubscribe = consumeAutoResubscribeFlag();
+    const memAutoResubscribe = consumeSoftReloadAutoResubscribe();
+    shouldAutoResubscribe = sessionAutoResubscribe || memAutoResubscribe;
     if (!cleanupErrorCapture) {
       cleanupErrorCapture = installGlobalErrorCapture(
         () => coordinatorUrl(),

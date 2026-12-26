@@ -255,8 +255,11 @@ const GHOST_DANGER_BTN =
 const PRIMARY_BTN =
   'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-secondary px-3 py-1.5 text-xs font-medium text-slate-950 shadow-xs transition-colors hover:bg-secondary/90 light:text-white disabled:cursor-not-allowed disabled:opacity-50';
 
+const TASK_CHIP_COLLAPSE_LIMIT = 12;
+
 export function JobsPanel(props: JobsPanelProps) {
   const [expandedJobId, setExpandedJobId] = createSignal<string | null>(null);
+  const [expandedTasksMap, setExpandedTasksMap] = createSignal<Record<string, boolean>>({});
   const [loadingResultsId, setLoadingResultsId] = createSignal<string | null>(null);
   const [resultsMap, setResultsMap] = createSignal<Record<string, TaskRecord[]>>({});
   const [resultsErrorMap, setResultsErrorMap] = createSignal<Record<string, string | null>>({});
@@ -270,6 +273,22 @@ export function JobsPanel(props: JobsPanelProps) {
       clearTimeout(copiedResetTimer);
     }
   });
+
+  const jobById = createMemo(() => {
+    const map = new Map<string, JobRecord>();
+    for (const job of props.jobs) {
+      map.set(job.id, job);
+    }
+    return map;
+  });
+
+  const jobIds = createMemo(
+    () => props.jobs.map((job) => job.id),
+    [] as string[],
+    {
+      equals: (a, b) => a.length === b.length && a.every((id, idx) => id === b[idx])
+    }
+  );
 
   const hasRunning = createMemo(() =>
     props.jobs.some(
@@ -304,6 +323,19 @@ export function JobsPanel(props: JobsPanelProps) {
       for (const key of keys) {
         if (liveIds.has(key)) {
           next[key] = prev[key] ?? null;
+        }
+      }
+      return next;
+    });
+    setExpandedTasksMap((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((key) => liveIds.has(key))) {
+        return prev;
+      }
+      const next: Record<string, boolean> = {};
+      for (const key of keys) {
+        if (liveIds.has(key)) {
+          next[key] = prev[key] ?? false;
         }
       }
       return next;
@@ -456,339 +488,381 @@ export function JobsPanel(props: JobsPanelProps) {
         }
       >
         <div class="flex flex-col gap-2.5">
-          <For each={props.jobs}>
-            {(job) => {
-              const progress = () => getJobProgress(job);
-              const pct = () => Math.round(progress() * 100);
-              const canCancel = () =>
-                job.status === 'pending' || job.status === 'running';
-              const isExpanded = () => expandedJobId() === job.id;
-              const isCopied = () => copiedJobId() === job.id;
-              const duration = () => jobDurationMs(job, nowMs());
-              const eta = () => computeJobRateEta(job, nowMs());
-              const badge = () => jobBadgeClasses(job.status);
+          <For each={jobIds()}>
+            {(jobId) => (
+              <Show when={jobById().get(jobId)}>
+                {(job) => {
+                  const progress = () => getJobProgress(job());
+                  const pct = () => Math.round(progress() * 100);
+                  const canCancel = () =>
+                    job().status === 'pending' || job().status === 'running';
+                  const isExpanded = () => expandedJobId() === jobId;
+                  const isCopied = () => copiedJobId() === jobId;
+                  const duration = () => jobDurationMs(job(), nowMs());
+                  const eta = () => computeJobRateEta(job(), nowMs());
+                  const badge = () => jobBadgeClasses(job().status);
+                  const resultsPanelId = `job-results-${jobId}`;
 
-              return (
-                <article
-                  class="flex flex-col gap-3 rounded-xl border border-border/80 bg-elevated/35 p-4 transition-colors hover:border-border-strong/80 hover:bg-elevated/55"
-                  data-job-id={job.id}
-                  data-status={job.status}
-                >
-                  <div class="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
-                    <div class="min-w-0 flex-1">
-                      <div class="flex flex-wrap items-center gap-2">
-                        <h3 class="truncate text-sm font-medium text-ink">{job.name}</h3>
-                        <span
-                          class={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${badge().pill}`}
-                        >
-                          <span class={`h-1.5 w-1.5 rounded-full ${badge().dot}`} />
-                          {job.status}
-                        </span>
-                      </div>
-                      <Show when={job.description}>
-                        <p class="mt-1 line-clamp-1 text-xs text-muted">{job.description}</p>
-                      </Show>
-                    </div>
-
-                    <div class="flex shrink-0 items-center gap-1">
-                      <Show when={canCancel()}>
-                        <button
-                          type="button"
-                          class={GHOST_DANGER_BTN}
-                          disabled={props.busyAction}
-                          onClick={() => props.onCancelJob(job.id)}
-                        >
-                          Cancel
-                        </button>
-                      </Show>
-                      <button
-                        type="button"
-                        class={GHOST_BTN}
-                        aria-expanded={isExpanded()}
-                        onClick={() => void toggleResults(job.id)}
-                      >
-                        <svg
-                          width="12"
-                          height="12"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          aria-hidden="true"
-                          class={`shrink-0 text-dim transition-transform duration-200 ${isExpanded() ? 'rotate-90' : ''}`}
-                        >
-                          <polyline points="9 18 15 12 9 6" />
-                        </svg>
-                        {isExpanded() ? 'Hide Results' : 'View Results'}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div class="flex flex-col gap-2">
-                    <div
-                      class="h-1.5 w-full overflow-hidden rounded-full bg-subtle"
-                      role="progressbar"
-                      aria-label={`${job.name} progress`}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={pct()}
+                  return (
+                    <article
+                      class="tg-row-enter flex flex-col gap-3 rounded-xl border border-border/80 bg-elevated/35 p-4 transition-colors duration-300 ease-out hover:border-border-strong/80 hover:bg-elevated/55"
+                      data-job-id={jobId}
+                      data-status={job().status}
                     >
-                      <div
-                        class={`h-full rounded-full transition-all duration-300 ease-out ${progressFillClass(job.status)}`}
-                        style={{ width: `${pct()}%` }}
-                      />
-                    </div>
-
-                    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs">
-                      <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-muted tabular-nums">
-                        <span class="font-mono text-[11px]">
-                          {job.completedTasks} / {job.totalTasks} tasks complete
-                        </span>
-                        <Show when={duration() !== undefined}>
-                          <span class="text-dim">·</span>
-                          <span class="font-mono text-[11px] text-dim">
-                            {formatDuration(duration())}
-                          </span>
-                        </Show>
-                        <Show when={eta()}>
-                          {(info) => (
+                      <div class="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
+                        <div class="min-w-0 flex-1">
+                          <div class="flex flex-wrap items-center gap-2">
+                            <h3 class="truncate text-sm font-medium text-ink">{job().name}</h3>
                             <span
-                              class="tg-job-eta inline-flex items-center rounded-md border border-secondary/20 bg-secondary/[0.08] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-secondary"
-                              title={info().title}
+                              class={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize transition-colors duration-300 ease-out ${badge().pill}`}
                             >
-                              {info().label}
+                              <span class={`h-1.5 w-1.5 rounded-full transition-colors duration-300 ease-out ${badge().dot}`} />
+                              {job().status}
                             </span>
-                          )}
-                        </Show>
-                      </div>
+                          </div>
+                          <Show when={job().description}>
+                            <p class="mt-1 line-clamp-1 text-xs text-muted">{job().description}</p>
+                          </Show>
+                        </div>
 
-                      <div class="flex items-center gap-2.5">
-                        <button
-                          type="button"
-                          class={`tg-job-id-pill inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition-colors ${
-                            isCopied()
-                              ? 'is-copied border-ok/25 bg-ok/[0.08] text-ok'
-                              : 'border-border/70 bg-subtle/60 text-dim hover:border-border-strong hover:text-muted'
-                          }`}
-                          title={isCopied() ? 'Copied to clipboard' : `Copy job ID: ${job.id}`}
-                          aria-label={isCopied() ? `Copied job ID ${job.id}` : `Copy job ID ${job.id}`}
-                          onClick={() => void copyJobId(job.id)}
-                        >
-                          <Show
-                            when={isCopied()}
-                            fallback={
-                              <svg
-                                width="10"
-                                height="10"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                stroke-width="2"
-                                stroke-linecap="round"
-                                stroke-linejoin="round"
-                                aria-hidden="true"
-                              >
-                                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                              </svg>
-                            }
+                        <div class="flex shrink-0 items-center gap-1">
+                          <Show when={canCancel()}>
+                            <button
+                              type="button"
+                              class={GHOST_DANGER_BTN}
+                              disabled={props.busyAction}
+                              onClick={() => props.onCancelJob(jobId)}
+                            >
+                              Cancel
+                            </button>
+                          </Show>
+                          <button
+                            type="button"
+                            class={GHOST_BTN}
+                            aria-expanded={isExpanded()}
+                            aria-controls={resultsPanelId}
+                            onClick={() => void toggleResults(jobId)}
                           >
                             <svg
-                              width="10"
-                              height="10"
+                              width="12"
+                              height="12"
                               viewBox="0 0 24 24"
                               fill="none"
                               stroke="currentColor"
-                              stroke-width="2.5"
+                              stroke-width="2"
                               stroke-linecap="round"
                               stroke-linejoin="round"
                               aria-hidden="true"
+                              class={`shrink-0 text-dim transition-transform duration-200 ${isExpanded() ? 'rotate-90' : ''}`}
                             >
-                              <polyline points="20 6 9 17 4 12" />
+                              <polyline points="9 18 15 12 9 6" />
                             </svg>
-                          </Show>
-                          <span>{isCopied() ? 'Copied' : `ID: ${job.id.slice(0, 12)}`}</span>
-                        </button>
-                        <strong class="min-w-[3rem] text-right font-mono text-xs font-semibold tabular-nums text-ink">
-                          {formatPercent(progress())}
-                        </strong>
-                      </div>
-                    </div>
-                  </div>
-
-                  <Show when={isExpanded()}>
-                    <div class="mt-0.5 flex flex-col gap-3 border-t border-border/70 pt-3.5 animate-panel-in">
-                      <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums text-muted">
-                        <span class="rounded-md border border-border/70 bg-subtle/60 px-2 py-0.5">
-                          Pending: {job.pendingTasks}
-                        </span>
-                        <span
-                          class={`rounded-md border px-2 py-0.5 ${
-                            job.leasedTasks > 0
-                              ? 'border-secondary/25 bg-secondary/[0.08] text-secondary'
-                              : 'border-border/70 bg-subtle/60'
-                          }`}
-                        >
-                          Leased: {job.leasedTasks}
-                        </span>
-                        <span
-                          class={`rounded-md border px-2 py-0.5 ${
-                            job.completedTasks > 0
-                              ? 'border-ok/20 bg-ok/[0.08] text-ok'
-                              : 'border-border/70 bg-subtle/60'
-                          }`}
-                        >
-                          Done: {job.completedTasks}
-                        </span>
-                        <span
-                          class={`rounded-md border px-2 py-0.5 ${
-                            job.failedTasks > 0
-                              ? 'border-err/20 bg-err/[0.08] text-err'
-                              : 'border-border/70 bg-subtle/60'
-                          }`}
-                        >
-                          Failed: {job.failedTasks}
-                        </span>
-                        <Show when={job.cancelledTasks > 0}>
-                          <span class="rounded-md border border-warn/20 bg-warn/[0.08] px-2 py-0.5 text-warn">
-                            Cancelled: {job.cancelledTasks}
-                          </span>
-                        </Show>
-                        <Show when={duration() !== undefined}>
-                          <span class="rounded-md border border-border/70 bg-subtle/60 px-2 py-0.5 text-dim">
-                            Duration: {formatDuration(duration())}
-                          </span>
-                        </Show>
-                        <span class="rounded-md border border-border/70 bg-subtle/60 px-2 py-0.5 font-sans text-dim">
-                          Created {formatRelativeTime(job.createdAt)}
-                        </span>
-                      </div>
-
-                      <Show when={loadingResultsId() === job.id}>
-                        <div class="flex items-center gap-2 text-xs text-muted">
-                          <span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-border-strong border-t-secondary" />
-                          Loading task results...
+                            {isExpanded() ? 'Hide Results' : 'View Results'}
+                          </button>
                         </div>
-                      </Show>
+                      </div>
 
-                      <Show when={resultsErrorMap()[job.id]}>
+                      <div class="flex flex-col gap-2">
                         <div
-                          class="rounded-lg border border-err/25 bg-err/[0.08] px-3 py-2 text-xs text-err"
-                          role="alert"
+                          class="h-1.5 w-full overflow-hidden rounded-full bg-subtle"
+                          role="progressbar"
+                          aria-label={`${job().name} progress`}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={pct()}
                         >
-                          {resultsErrorMap()[job.id]}
+                          <div
+                            class={`tg-bar-smooth h-full rounded-full ${progressFillClass(job().status)}`}
+                            style={{
+                              width: `${pct()}%`,
+                              'transition-property': 'width, background-color, height, opacity'
+                            }}
+                          />
                         </div>
-                      </Show>
 
-                      <Show when={resultsMap()[job.id]}>
-                        {(tasks) => {
-                          const mosaic = createMemo(() => extractMandelbrotMosaic(tasks()));
-                          const checkpointedTasks = createMemo(() =>
-                            tasks().filter((t) => Boolean(t.checkpoint || t.resumedFromCheckpoint))
-                          );
-                          return (
-                            <>
-                              <div class="tg-results-toolbar flex flex-wrap items-center justify-between gap-2">
-                                <span class="font-mono text-[11px] tabular-nums text-dim">
-                                  {tasks().length} {tasks().length === 1 ? 'task result' : 'task results'}
+                        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs">
+                          <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-muted tabular-nums">
+                            <span class="font-mono text-[11px]">
+                              {job().completedTasks} / {job().totalTasks} tasks complete
+                            </span>
+                            <Show when={duration() !== undefined}>
+                              <span class="text-dim">·</span>
+                              <span class="font-mono text-[11px] text-dim">
+                                {formatDuration(duration())}
+                              </span>
+                            </Show>
+                            <Show when={eta()}>
+                              {(info) => (
+                                <span
+                                  class="tg-job-eta inline-flex items-center rounded-md border border-secondary/20 bg-secondary/[0.08] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-secondary"
+                                  title={info().title}
+                                >
+                                  {info().label}
                                 </span>
-                                <div class="flex flex-wrap items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    class={`tg-download-json-btn ${GHOST_BTN}`}
-                                    disabled={tasks().length === 0}
-                                    onClick={() => handleDownloadJson(job.id, tasks())}
-                                  >
-                                    Download JSON
-                                  </button>
-                                  <button
-                                    type="button"
-                                    class={`tg-download-ndjson-btn ${GHOST_BTN}`}
-                                    disabled={tasks().length === 0}
-                                    onClick={() => handleDownloadNdjson(job.id, tasks())}
-                                  >
-                                    Download NDJSON
-                                  </button>
-                                </div>
-                              </div>
+                              )}
+                            </Show>
+                          </div>
 
-                              <Show when={checkpointedTasks().length > 0}>
-                                <div class="tg-task-checkpoints flex flex-col gap-1.5">
-                                  <For each={checkpointedTasks()}>
-                                    {(task) => (
-                                      <div
-                                        class="tg-task-checkpoint-row flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-subtle/60 px-3 py-1.5 text-xs"
-                                        data-task-id={task.id}
-                                      >
-                                        <span class="font-mono font-medium text-ink">
-                                          {task.key}
-                                        </span>
-                                        <span class="rounded-md border border-border/70 bg-elevated/70 px-1.5 py-0.5 text-[10.5px] text-muted">
-                                          {task.status}
-                                        </span>
-                                        <Show when={task.checkpoint}>
-                                          {(ckpt) => (
-                                            <span
-                                              class="tg-checkpoint-badge rounded-md border border-secondary/25 bg-secondary/[0.08] px-2 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-secondary"
-                                              title={ckpt().stage || ckpt().message || undefined}
+                          <div class="flex items-center gap-2.5">
+                            <button
+                              type="button"
+                              class={`tg-job-id-pill inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition-colors ${
+                                isCopied()
+                                  ? 'is-copied border-ok/25 bg-ok/[0.08] text-ok'
+                                  : 'border-border/70 bg-subtle/60 text-dim hover:border-border-strong hover:text-muted'
+                              }`}
+                              title={isCopied() ? 'Copied to clipboard' : `Copy job ID: ${jobId}`}
+                              aria-label={isCopied() ? `Copied job ID ${jobId}` : `Copy job ID ${jobId}`}
+                              onClick={() => void copyJobId(jobId)}
+                            >
+                              <Show
+                                when={isCopied()}
+                                fallback={
+                                  <svg
+                                    width="10"
+                                    height="10"
+                                    viewBox="0 0 24 24"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    stroke-width="2"
+                                    stroke-linecap="round"
+                                    stroke-linejoin="round"
+                                    aria-hidden="true"
+                                  >
+                                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                  </svg>
+                                }
+                              >
+                                <svg
+                                  width="10"
+                                  height="10"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  stroke-width="2.5"
+                                  stroke-linecap="round"
+                                  stroke-linejoin="round"
+                                  aria-hidden="true"
+                                >
+                                  <polyline points="20 6 9 17 4 12" />
+                                </svg>
+                              </Show>
+                              <span>{isCopied() ? 'Copied' : `ID: ${jobId.slice(0, 12)}`}</span>
+                            </button>
+                            <strong class="min-w-[3rem] text-right font-mono text-xs font-semibold tabular-nums text-ink">
+                              {formatPercent(progress())}
+                            </strong>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div
+                        id={resultsPanelId}
+                        class="tg-collapse"
+                        data-open={isExpanded() ? 'true' : 'false'}
+                        aria-hidden={!isExpanded()}
+                        {...({ 'attr:inert': !isExpanded() ? '' : undefined } as Record<string, string | undefined>)}
+                      >
+                        <div class="tg-collapse-inner">
+                          <div class="mt-0.5 flex flex-col gap-3 border-t border-border/70 pt-3.5">
+                            <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums text-muted">
+                              <span class="rounded-md border border-border/70 bg-subtle/60 px-2 py-0.5 transition-colors duration-300 ease-out">
+                                Pending: {job().pendingTasks}
+                              </span>
+                              <span
+                                class={`rounded-md border px-2 py-0.5 transition-colors duration-300 ease-out ${
+                                  job().leasedTasks > 0
+                                    ? 'border-secondary/25 bg-secondary/[0.08] text-secondary'
+                                    : 'border-border/70 bg-subtle/60'
+                                }`}
+                              >
+                                Leased: {job().leasedTasks}
+                              </span>
+                              <span
+                                class={`rounded-md border px-2 py-0.5 transition-colors duration-300 ease-out ${
+                                  job().completedTasks > 0
+                                    ? 'border-ok/20 bg-ok/[0.08] text-ok'
+                                    : 'border-border/70 bg-subtle/60'
+                                }`}
+                              >
+                                Done: {job().completedTasks}
+                              </span>
+                              <span
+                                class={`rounded-md border px-2 py-0.5 transition-colors duration-300 ease-out ${
+                                  job().failedTasks > 0
+                                    ? 'border-err/20 bg-err/[0.08] text-err'
+                                    : 'border-border/70 bg-subtle/60'
+                                }`}
+                              >
+                                Failed: {job().failedTasks}
+                              </span>
+                              <Show when={job().cancelledTasks > 0}>
+                                <span class="rounded-md border border-warn/20 bg-warn/[0.08] px-2 py-0.5 text-warn transition-colors duration-300 ease-out">
+                                  Cancelled: {job().cancelledTasks}
+                                </span>
+                              </Show>
+                              <Show when={duration() !== undefined}>
+                                <span class="rounded-md border border-border/70 bg-subtle/60 px-2 py-0.5 text-dim">
+                                  Duration: {formatDuration(duration())}
+                                </span>
+                              </Show>
+                              <span class="rounded-md border border-border/70 bg-subtle/60 px-2 py-0.5 font-sans text-dim">
+                                Created {formatRelativeTime(job().createdAt)}
+                              </span>
+                            </div>
+
+                            <Show when={loadingResultsId() === jobId}>
+                              <div class="flex items-center gap-2 text-xs text-muted">
+                                <span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-border-strong border-t-secondary" />
+                                Loading task results...
+                              </div>
+                            </Show>
+
+                            <Show when={resultsErrorMap()[jobId]}>
+                              <div
+                                class="rounded-lg border border-err/25 bg-err/[0.08] px-3 py-2 text-xs text-err"
+                                role="alert"
+                              >
+                                {resultsErrorMap()[jobId]}
+                              </div>
+                            </Show>
+
+                            <Show when={resultsMap()[jobId]}>
+                              {(tasks) => {
+                                const mosaic = createMemo(() => extractMandelbrotMosaic(tasks()));
+                                const checkpointedTasks = createMemo(() =>
+                                  tasks().filter((t) => Boolean(t.checkpoint || t.resumedFromCheckpoint))
+                                );
+                                const showAllTasks = () => Boolean(expandedTasksMap()[jobId]);
+                                const hasHiddenTasks = () =>
+                                  checkpointedTasks().length > TASK_CHIP_COLLAPSE_LIMIT;
+                                const visibleCheckpointedTasks = createMemo(() =>
+                                  showAllTasks()
+                                    ? checkpointedTasks()
+                                    : checkpointedTasks().slice(0, TASK_CHIP_COLLAPSE_LIMIT)
+                                );
+                                return (
+                                  <>
+                                    <div class="tg-results-toolbar flex flex-wrap items-center justify-between gap-2">
+                                      <span class="font-mono text-[11px] tabular-nums text-dim">
+                                        {tasks().length} {tasks().length === 1 ? 'task result' : 'task results'}
+                                      </span>
+                                      <div class="flex flex-wrap items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          class={`tg-download-json-btn ${GHOST_BTN}`}
+                                          disabled={tasks().length === 0}
+                                          onClick={() => handleDownloadJson(jobId, tasks())}
+                                        >
+                                          Download JSON
+                                        </button>
+                                        <button
+                                          type="button"
+                                          class={`tg-download-ndjson-btn ${GHOST_BTN}`}
+                                          disabled={tasks().length === 0}
+                                          onClick={() => handleDownloadNdjson(jobId, tasks())}
+                                        >
+                                          Download NDJSON
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    <Show when={checkpointedTasks().length > 0}>
+                                      <div class="tg-task-checkpoints flex flex-col gap-1.5">
+                                        <For each={visibleCheckpointedTasks()}>
+                                          {(task) => (
+                                            <div
+                                              class="tg-task-checkpoint-row tg-row-enter flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-subtle/60 px-3 py-1.5 text-xs transition-colors duration-200 ease-out"
+                                              data-task-id={task.id}
                                             >
-                                              ckpt #{ckpt().seq} · {formatPercent(ckpt().progress)}
-                                            </span>
+                                              <span class="font-mono font-medium text-ink">
+                                                {task.key}
+                                              </span>
+                                              <span class="rounded-md border border-border/70 bg-elevated/70 px-1.5 py-0.5 text-[10.5px] text-muted">
+                                                {task.status}
+                                              </span>
+                                              <Show when={task.checkpoint}>
+                                                {(ckpt) => (
+                                                  <span
+                                                    class="tg-checkpoint-badge rounded-md border border-secondary/25 bg-secondary/[0.08] px-2 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-secondary"
+                                                    title={ckpt().stage || ckpt().message || undefined}
+                                                  >
+                                                    ckpt #{ckpt().seq} · {formatPercent(ckpt().progress)}
+                                                  </span>
+                                                )}
+                                              </Show>
+                                              <Show when={task.resumedFromCheckpoint}>
+                                                <span class="tg-resumed-pill rounded-md border border-ok/20 bg-ok/[0.08] px-2 py-0.5 text-[10.5px] font-medium text-ok">
+                                                  resumed
+                                                </span>
+                                              </Show>
+                                            </div>
                                           )}
-                                        </Show>
-                                        <Show when={task.resumedFromCheckpoint}>
-                                          <span class="tg-resumed-pill rounded-md border border-ok/20 bg-ok/[0.08] px-2 py-0.5 text-[10.5px] font-medium text-ok">
-                                            resumed
-                                          </span>
+                                        </For>
+                                        <Show when={hasHiddenTasks()}>
+                                          <button
+                                            type="button"
+                                            class={`self-start ${GHOST_BTN}`}
+                                            aria-expanded={showAllTasks()}
+                                            onClick={() =>
+                                              setExpandedTasksMap((prev) => ({
+                                                ...prev,
+                                                [jobId]: !prev[jobId]
+                                              }))
+                                            }
+                                          >
+                                            {showAllTasks()
+                                              ? 'Show fewer tasks'
+                                              : `Show all ${checkpointedTasks().length} tasks`}
+                                          </button>
                                         </Show>
                                       </div>
-                                    )}
-                                  </For>
-                                </div>
-                              </Show>
+                                    </Show>
 
-                              <Show when={mosaic().tiles.length > 0}>
-                                <div class="rounded-xl border border-border/70 bg-subtle/50 p-3">
-                                  <MandelbrotMosaic
-                                    tiles={mosaic().tiles}
-                                    tilesX={mosaic().tilesX}
-                                    tilesY={mosaic().tilesY}
-                                  />
-                                </div>
-                              </Show>
+                                    <Show when={mosaic().tiles.length > 0}>
+                                      <div class="rounded-xl border border-border/70 bg-subtle/50 p-3">
+                                        <MandelbrotMosaic
+                                          tiles={mosaic().tiles}
+                                          tilesX={mosaic().tilesX}
+                                          tilesY={mosaic().tilesY}
+                                        />
+                                      </div>
+                                    </Show>
 
-                              <pre class="max-h-96 overflow-auto rounded-xl border border-border/70 bg-subtle/70 p-3.5 font-mono text-[11px] leading-relaxed text-muted">
-                                {JSON.stringify(
-                                  tasks().map((t) => ({
-                                    key: t.key,
-                                    status: t.status,
-                                    executor: t.executor,
-                                    workerId: t.workerId,
-                                    durationMs: t.durationMs,
-                                    ...(t.checkpoint
-                                      ? { checkpointSeq: t.checkpoint.seq }
-                                      : {}),
-                                    ...(t.resumedFromCheckpoint
-                                      ? { resumedFromCheckpoint: true }
-                                      : {}),
-                                    result: compactResult(t.result),
-                                    error: t.error
-                                  })),
-                                  null,
-                                  2
-                                )}
-                              </pre>
-                            </>
-                          );
-                        }}
-                      </Show>
-                    </div>
-                  </Show>
-                </article>
-              );
-            }}
+                                    <pre class="max-h-96 overflow-auto rounded-xl border border-border/70 bg-subtle/70 p-3.5 font-mono text-[11px] leading-relaxed text-muted">
+                                      {JSON.stringify(
+                                        tasks().map((t) => ({
+                                          key: t.key,
+                                          status: t.status,
+                                          executor: t.executor,
+                                          workerId: t.workerId,
+                                          durationMs: t.durationMs,
+                                          ...(t.checkpoint
+                                            ? { checkpointSeq: t.checkpoint.seq }
+                                            : {}),
+                                          ...(t.resumedFromCheckpoint
+                                            ? { resumedFromCheckpoint: true }
+                                            : {}),
+                                          result: compactResult(t.result),
+                                          error: t.error
+                                        })),
+                                        null,
+                                        2
+                                      )}
+                                    </pre>
+                                  </>
+                                );
+                              }}
+                            </Show>
+                          </div>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                }}
+              </Show>
+            )}
           </For>
         </div>
       </Show>

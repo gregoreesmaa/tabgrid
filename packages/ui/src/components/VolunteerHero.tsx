@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup } from 'solid-js';
 import type {
   DeviceCapabilities,
   RunnerPerformanceTelemetry,
@@ -28,6 +28,7 @@ export interface ActiveTaskView {
 }
 
 export interface RecentRunView {
+  taskId?: string;
   key: string;
   executor: string;
   status: 'completed' | 'failed';
@@ -75,19 +76,71 @@ export interface VolunteerHeroProps {
 const CONCURRENCY_OPTIONS = [1, 2, 4, 6, 8] as const;
 const MAX_LOCAL_SAMPLES = 24;
 const BUSY_DWELL_MS = 650;
-const LONG_TASK_THRESHOLD_MS = 350;
+const DEFAULT_VISIBLE_RUNS = 4;
+const COLLAPSE_DURATION_MS = 240;
 
-function isTaskDetailVisible(entry: ActiveTaskView, nowMs: number): boolean {
-  if (entry.task.goal) {
-    return true;
+type UnifiedFeedItem =
+  | {
+      kind: 'active';
+      slotId: string;
+      taskId: string;
+      key: string;
+      progress: number;
+      startedAt: number;
+    }
+  | {
+      kind: 'finished';
+      slotId: string;
+      taskId?: string;
+      key: string;
+      status: 'completed' | 'failed';
+      durationMs?: number;
+      finishedAt: number;
+    };
+
+interface FeedRowHandle {
+  slotId: string;
+  item: () => UnifiedFeedItem;
+  setItem: (next: UnifiedFeedItem) => void;
+}
+
+function sameFeedItem(a: UnifiedFeedItem, b: UnifiedFeedItem): boolean {
+  if (a.kind !== b.kind || a.key !== b.key || a.taskId !== b.taskId) {
+    return false;
   }
-  if (Number.isFinite(entry.progress) && entry.progress > 0) {
-    return true;
+  if (a.kind === 'active' && b.kind === 'active') {
+    return a.progress === b.progress && a.startedAt === b.startedAt;
   }
-  if (Number.isFinite(entry.startedAt) && nowMs - entry.startedAt >= LONG_TASK_THRESHOLD_MS) {
-    return true;
+  if (a.kind === 'finished' && b.kind === 'finished') {
+    return (
+      a.status === b.status &&
+      a.durationMs === b.durationMs &&
+      a.finishedAt === b.finishedAt
+    );
   }
   return false;
+}
+
+function formatElapsed(startedAt: number, nowMs: number): string {
+  if (!Number.isFinite(startedAt)) {
+    return 'running';
+  }
+  const elapsedMs = Math.max(0, nowMs - startedAt);
+  if (elapsedMs < 10_000) {
+    return `${(elapsedMs / 1000).toFixed(1)}s`;
+  }
+  return formatDuration(elapsedMs);
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
 }
 
 function statusPillClasses(status: NodeLifecycleState, displayBusy = false): string {
@@ -243,26 +296,6 @@ function formatGoalEta(etaMs?: number): string | null {
   return secs > 0 && secs < 60 ? `${mins}m ${secs}s` : `${mins + (secs === 60 ? 1 : 0)}m`;
 }
 
-function formatGoalLine(goal: TaskGoalTelemetry): string {
-  const parts: string[] = [];
-  if (
-    typeof goal.unitsDone === 'number' &&
-    Number.isFinite(goal.unitsDone) &&
-    typeof goal.unitsTotal === 'number' &&
-    Number.isFinite(goal.unitsTotal)
-  ) {
-    const suffix = goal.unitLabel ? ` ${goal.unitLabel}` : '';
-    parts.push(`${goal.unitsDone}/${goal.unitsTotal}${suffix}`);
-  } else {
-    parts.push(formatPercent(goal.progress));
-  }
-  const eta = formatGoalEta(goal.etaMs);
-  if (eta) {
-    parts.push(`ETA ${eta}`);
-  }
-  return parts.join(' · ');
-}
-
 function clampProgressPct(progress: number): number {
   if (!Number.isFinite(progress)) {
     return 0;
@@ -311,13 +344,27 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   const [tagDraft, setTagDraft] = createSignal('');
   const [localSamples, setLocalSamples] = createSignal<ThroughputSample[]>([]);
   const [nowMs, setNowMs] = createSignal(Date.now());
-  const [taskClockMs, setTaskClockMs] = createSignal(Date.now());
+  const [showMoreRuns, setShowMoreRuns] = createSignal(false);
+  const [settingsMountedOpen, setSettingsMountedOpen] = createSignal(
+    Boolean(props.defaultSettingsOpen)
+  );
+  const [settingsVisualOpen, setSettingsVisualOpen] = createSignal(
+    Boolean(props.defaultSettingsOpen)
+  );
+  const settingsPanelId = `${createUniqueId()}-settings-panel`;
   const [displayBusy, setDisplayBusy] = createSignal(
     (props.status === 'busy' || props.activeTasks.length > 0) &&
       (props.status === 'online' || props.status === 'busy')
   );
 
   let busyDwellTimer: ReturnType<typeof setTimeout> | undefined;
+  let settingsCloseTimer: ReturnType<typeof setTimeout> | undefined;
+  let settingsOpenRaf1: number | undefined;
+  let settingsOpenRaf2: number | undefined;
+
+  const rowCache = new Map<string, FeedRowHandle>();
+  let prevActiveKeyToSlotId = new Map<string, string>();
+
   const clearBusyDwellTimer = () => {
     if (busyDwellTimer !== undefined) {
       clearTimeout(busyDwellTimer);
@@ -325,9 +372,56 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     }
   };
 
+  const clearSettingsTimers = () => {
+    if (settingsCloseTimer !== undefined) {
+      clearTimeout(settingsCloseTimer);
+      settingsCloseTimer = undefined;
+    }
+    if (settingsOpenRaf1 !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(settingsOpenRaf1);
+      settingsOpenRaf1 = undefined;
+    }
+    if (settingsOpenRaf2 !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(settingsOpenRaf2);
+      settingsOpenRaf2 = undefined;
+    }
+  };
+
   onCleanup(() => {
     clearBusyDwellTimer();
+    clearSettingsTimers();
+    rowCache.clear();
+    prevActiveKeyToSlotId.clear();
   });
+
+  const handleSettingsToggleClick = (event: MouseEvent) => {
+    event.preventDefault();
+    clearSettingsTimers();
+    if (settingsVisualOpen()) {
+      setSettingsVisualOpen(false);
+      if (prefersReducedMotion()) {
+        setSettingsMountedOpen(false);
+        return;
+      }
+      settingsCloseTimer = setTimeout(() => {
+        settingsCloseTimer = undefined;
+        setSettingsMountedOpen(false);
+      }, COLLAPSE_DURATION_MS);
+    } else {
+      setSettingsMountedOpen(true);
+      if (prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
+        setSettingsVisualOpen(true);
+        return;
+      }
+      settingsOpenRaf1 = requestAnimationFrame(() => {
+        settingsOpenRaf1 = undefined;
+        settingsOpenRaf2 = requestAnimationFrame(() => {
+          settingsOpenRaf2 = undefined;
+          setSettingsVisualOpen(true);
+        });
+      });
+    }
+  };
 
   // Calm 650ms busy-dwell so rapid bursts of short tasks keep a serene working state
   createEffect(() => {
@@ -355,39 +449,21 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     }
   });
 
-  // Single precision timer for tasks crossing the 350ms detail display threshold
-  createEffect(() => {
-    const tasks = props.activeTasks;
-    const now = Date.now();
-    let earliestRemaining = Number.POSITIVE_INFINITY;
-    for (const entry of tasks) {
-      if (isTaskDetailVisible(entry, now)) {
-        continue;
-      }
-      if (Number.isFinite(entry.startedAt)) {
-        const remaining = LONG_TASK_THRESHOLD_MS - (now - entry.startedAt);
-        if (remaining > 0 && remaining < earliestRemaining) {
-          earliestRemaining = remaining;
-        }
-      }
-    }
-    if (!Number.isFinite(earliestRemaining)) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      setTaskClockMs(Date.now());
-    }, Math.ceil(earliestRemaining));
-    onCleanup(() => clearTimeout(timer));
-  });
+  const hasActiveTasks = createMemo(() => props.activeTasks.length > 0);
+  const hasTimedRows = createMemo(
+    () => props.activeTasks.length > 0 || (props.recentRuns?.length ?? 0) > 0
+  );
 
+  // Update live elapsed / relative timestamps only when the unified feed has rows
   createEffect(() => {
-    if ((props.recentRuns?.length ?? 0) === 0) {
+    if (!hasTimedRows()) {
       return;
     }
     setNowMs(Date.now());
+    const intervalMs = hasActiveTasks() ? 250 : 1000;
     const timer = setInterval(() => {
       setNowMs(Date.now());
-    }, 1000);
+    }, intervalMs);
     onCleanup(() => clearInterval(timer));
   });
 
@@ -483,27 +559,234 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   const showErrorBanner = () =>
     props.status === 'error' || Boolean(props.errorMessage);
 
-  const detailedActiveTasks = createMemo(() => {
-    const now = Math.max(taskClockMs(), Date.now());
-    return props.activeTasks.filter((entry) => isTaskDetailVisible(entry, now));
+  const unifiedFeed = createMemo(() => {
+    const activeEntries = props.activeTasks;
+    const recentEntries = props.recentRuns ?? [];
+
+    const activeIds = new Set<string>();
+    const activeKeys = new Set<string>();
+    const nextActiveKeyToSlotId = new Map<string, string>();
+    const claimedSlotIds = new Set<string>();
+
+    const acquireHandle = (slotId: string, nextItem: UnifiedFeedItem): FeedRowHandle => {
+      const existing = rowCache.get(slotId);
+      if (existing) {
+        if (!sameFeedItem(existing.item(), nextItem)) {
+          existing.setItem(nextItem);
+        }
+        return existing;
+      }
+      const [item, setItem] = createSignal<UnifiedFeedItem>(nextItem);
+      const handle: FeedRowHandle = { slotId, item, setItem };
+      rowCache.set(slotId, handle);
+      return handle;
+    };
+
+    const activeHandles: FeedRowHandle[] = [];
+    for (const entry of activeEntries) {
+      const id = entry.task.id;
+      if (activeIds.has(id)) {
+        continue;
+      }
+      activeIds.add(id);
+      activeKeys.add(entry.task.key);
+      const slotId = id || `key:${entry.task.key}`;
+      claimedSlotIds.add(slotId);
+      if (!nextActiveKeyToSlotId.has(entry.task.key)) {
+        nextActiveKeyToSlotId.set(entry.task.key, slotId);
+      }
+      activeHandles.push(
+        acquireHandle(slotId, {
+          kind: 'active',
+          slotId,
+          taskId: id,
+          key: entry.task.key,
+          progress: entry.progress,
+          startedAt: entry.startedAt
+        })
+      );
+    }
+
+    const historyHandles: FeedRowHandle[] = [];
+    const seenHistoryCounts = new Map<string, number>();
+    for (const run of recentEntries) {
+      if (run.taskId && activeIds.has(run.taskId)) {
+        continue;
+      }
+      if (!run.taskId && activeKeys.has(run.key)) {
+        continue;
+      }
+
+      let slotId: string;
+      if (run.taskId) {
+        slotId = run.taskId;
+      } else {
+        const previousActiveSlot = prevActiveKeyToSlotId.get(run.key);
+        if (previousActiveSlot && !claimedSlotIds.has(previousActiveSlot)) {
+          slotId = previousActiveSlot;
+        } else {
+          const baseKey = `run:${run.key}:${run.finishedAt}`;
+          const count = seenHistoryCounts.get(baseKey) ?? 0;
+          seenHistoryCounts.set(baseKey, count + 1);
+          slotId = count === 0 ? baseKey : `${baseKey}:${count}`;
+        }
+      }
+
+      if (claimedSlotIds.has(slotId)) {
+        continue;
+      }
+      claimedSlotIds.add(slotId);
+
+      historyHandles.push(
+        acquireHandle(slotId, {
+          kind: 'finished',
+          slotId,
+          ...(run.taskId ? { taskId: run.taskId } : {}),
+          key: run.key,
+          status: run.status,
+          durationMs: run.durationMs,
+          finishedAt: run.finishedAt
+        })
+      );
+    }
+
+    for (const cachedId of rowCache.keys()) {
+      if (!claimedSlotIds.has(cachedId)) {
+        rowCache.delete(cachedId);
+      }
+    }
+    prevActiveKeyToSlotId = nextActiveKeyToSlotId;
+
+    const historySlots = Math.max(0, DEFAULT_VISIBLE_RUNS - activeHandles.length);
+    return {
+      primary: [...activeHandles, ...historyHandles.slice(0, historySlots)],
+      overflow: historyHandles.slice(historySlots)
+    };
   });
 
-  const hasShortBurstTasks = createMemo(
-    () => props.activeTasks.length > detailedActiveTasks().length
-  );
-
-  const showWorkingStrip = createMemo(
-    () =>
-      isActive() &&
-      detailedActiveTasks().length === 0 &&
-      (displayBusy() || hasShortBurstTasks())
-  );
+  createEffect(() => {
+    if (unifiedFeed().overflow.length === 0 && showMoreRuns()) {
+      setShowMoreRuns(false);
+    }
+  });
 
   const hasOverlays = () =>
     props.status === 'draining' ||
     props.status === 'reconnecting' ||
-    showErrorBanner() ||
-    detailedActiveTasks().length > 0;
+    showErrorBanner();
+
+  const renderFeedRow = (handle: FeedRowHandle) => {
+    const item = handle.item;
+    const finishedItem = () => {
+      const current = item();
+      return current.kind === 'finished' ? current : null;
+    };
+    const isRowActive = () => item().kind === 'active';
+    const isCompleted = () => finishedItem()?.status === 'completed';
+    const progressPct = () => {
+      const current = item();
+      return current.kind === 'active' ? clampProgressPct(current.progress) : 0;
+    };
+    const activeStatusLabel = () => {
+      const current = item();
+      if (current.kind !== 'active') {
+        return '';
+      }
+      if (Number.isFinite(current.progress) && current.progress > 0) {
+        return formatPercent(current.progress);
+      }
+      return formatElapsed(current.startedAt, nowMs());
+    };
+
+    return (
+      <li
+        class={`tg-task-row tg-row-enter relative flex h-9 items-center justify-between gap-3 px-3 ${
+          isRowActive() ? 'bg-accent/[0.04]' : 'bg-transparent'
+        }`}
+        data-row-state={
+          isRowActive() ? 'active' : isCompleted() ? 'completed' : 'failed'
+        }
+        data-task-id={item().taskId}
+      >
+        <div class="flex min-w-0 items-center gap-2">
+          <Show
+            when={isRowActive()}
+            fallback={
+              <>
+                <span
+                  class={`inline-flex h-3 w-3 shrink-0 items-center justify-center text-[11px] font-semibold ${
+                    isCompleted() ? 'text-ok' : 'text-err'
+                  }`}
+                  aria-hidden="true"
+                >
+                  {isCompleted() ? '\u2713' : '\u2715'}
+                </span>
+                <span class="sr-only">
+                  {isCompleted() ? 'completed' : 'failed'}
+                </span>
+              </>
+            }
+          >
+            <span
+              class="relative inline-flex h-3 w-3 shrink-0 items-center justify-center"
+              aria-hidden="true"
+            >
+              <span class="absolute inline-flex h-2.5 w-2.5 animate-pulse-ring rounded-full bg-accent opacity-45" />
+              <span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-accent" />
+            </span>
+            <span class="sr-only">running</span>
+          </Show>
+          <span class="truncate text-xs font-medium text-ink">{item().key}</span>
+        </div>
+
+        <Show
+          when={isRowActive()}
+          fallback={
+            <Show when={finishedItem()}>
+              {(run) => (
+                <div class="flex shrink-0 items-center gap-1.5 text-[11px] text-dim tabular-nums">
+                  <Show
+                    when={
+                      run().durationMs !== undefined &&
+                      Number.isFinite(run().durationMs)
+                    }
+                  >
+                    <span>{formatDuration(run().durationMs)}</span>
+                    <span aria-hidden="true">·</span>
+                  </Show>
+                  <span>{formatRelativeTime(run().finishedAt, nowMs())}</span>
+                </div>
+              )}
+            </Show>
+          }
+        >
+          <span class="shrink-0 text-[11px] font-medium text-accent tabular-nums">
+            {activeStatusLabel()}
+          </span>
+        </Show>
+
+        <Show when={isRowActive()}>
+          <div
+            class="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-border/40"
+            role="progressbar"
+            aria-label="Task progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={progressPct()}
+          >
+            <div
+              class={`tg-bar-smooth h-full bg-accent/85 transition-[width] duration-300 ease-out ${
+                progressPct() === 0 ? 'animate-pulse' : ''
+              }`}
+              style={{
+                width: `${progressPct() === 0 ? 12 : Math.max(2, progressPct())}%`
+              }}
+            />
+          </div>
+        </Show>
+      </li>
+    );
+  };
 
   const showPerfGoalStrip = () =>
     Boolean(props.lastTelemetry || props.lastGoal);
@@ -658,32 +941,6 @@ export function VolunteerHero(props: VolunteerHeroProps) {
           {summaryLine()}
         </p>
 
-        {/* Fixed-height calm burst activity strip (zero layout jump during fast bursts) */}
-        <Show when={isActive() && detailedActiveTasks().length === 0}>
-          <div
-            class="mt-3 flex h-8 w-full max-w-md flex-col items-center justify-center gap-1.5"
-            data-testid="calm-activity-bar"
-            aria-live="polite"
-          >
-            <div
-              class={`flex w-full flex-col items-center gap-1.5 transition-opacity duration-300 ${
-                showWorkingStrip() ? 'opacity-100' : 'opacity-0'
-              }`}
-              aria-hidden={!showWorkingStrip()}
-            >
-              <span class="text-xs font-medium text-muted tabular-nums">
-                Working · Processing tasks
-                <Show when={props.completedCount > 0}>
-                  <span class="text-dim"> · {props.completedCount} completed</span>
-                </Show>
-              </span>
-              <div class="h-[2px] w-44 overflow-hidden rounded-full bg-border/60">
-                <div class="h-full w-2/5 mx-auto animate-pulse rounded-full bg-accent/60" />
-              </div>
-            </div>
-          </div>
-        </Show>
-
         {/* iOS keep-awake gesture hint after remote reload + auto-resubscribe */}
         <Show when={Boolean(props.wakeLockNeedsGesture) && isSubscribed()}>
           <button
@@ -697,38 +954,49 @@ export function VolunteerHero(props: VolunteerHeroProps) {
           </button>
         </Show>
 
-        {/* Calm, non-jumping 3-row receipt for recent local runs */}
-        <Show when={(props.recentRuns?.length ?? 0) > 0}>
-          <ul
-            class="mt-4 w-full max-w-md divide-y divide-border/60 overflow-hidden rounded-xl border border-border/75 bg-subtle/40 text-xs tabular-nums"
-            aria-label="Recent task runs"
-            data-testid="recent-local-runs"
-          >
-            <For each={(props.recentRuns ?? []).slice(0, 3)}>
-              {(run) => (
-                <li class="flex h-8 items-center justify-between gap-3 px-3">
-                  <div class="flex min-w-0 items-center gap-2">
-                    <span
-                      class={`shrink-0 text-[11px] font-semibold ${
-                        run.status === 'completed' ? 'text-ok' : 'text-err'
-                      }`}
-                      aria-hidden="true"
-                    >
-                      {run.status === 'completed' ? '\u2713' : '\u2715'}
-                    </span>
-                    <span class="sr-only">{run.status}</span>
-                    <span class="truncate text-xs font-medium text-ink">{run.key}</span>
-                  </div>
-                  <div class="flex shrink-0 items-center gap-2 text-[11px] text-dim">
-                    <Show when={run.durationMs !== undefined && Number.isFinite(run.durationMs)}>
-                      <span>{formatDuration(run.durationMs)}</span>
-                    </Show>
-                    <span>{formatRelativeTime(run.finishedAt, nowMs())}</span>
-                  </div>
-                </li>
-              )}
-            </For>
-          </ul>
+        {/* Single unified, calm task feed (active tasks + recent completed/failed) */}
+        <Show when={unifiedFeed().primary.length > 0 || unifiedFeed().overflow.length > 0}>
+          <div class="mt-4 w-full max-w-md overflow-hidden rounded-xl border border-border/75 bg-subtle/40 text-left text-xs tabular-nums transition-colors duration-200">
+            <ul
+              class="divide-y divide-border/60"
+              aria-label="Recent task runs"
+              data-testid="recent-local-runs"
+            >
+              <For each={unifiedFeed().primary}>{renderFeedRow}</For>
+            </ul>
+
+            <Show when={unifiedFeed().overflow.length > 0}>
+              <div
+                class="tg-collapse"
+                data-open={showMoreRuns() ? 'true' : 'false'}
+                aria-hidden={!showMoreRuns()}
+                {...({ 'attr:inert': !showMoreRuns() ? '' : undefined } as Record<string, string | undefined>)}
+              >
+                <div class="tg-collapse-inner">
+                  <ul
+                    id="older-local-runs"
+                    class="divide-y divide-border/60 border-t border-border/60"
+                    aria-label="Older task runs"
+                  >
+                    <For each={unifiedFeed().overflow}>{renderFeedRow}</For>
+                  </ul>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                data-testid="toggle-more-runs"
+                aria-expanded={showMoreRuns()}
+                aria-controls="older-local-runs"
+                onClick={() => setShowMoreRuns((open) => !open)}
+                class="flex h-8 w-full cursor-pointer items-center justify-center border-t border-border/60 bg-transparent text-[11px] font-medium text-dim transition-colors hover:bg-elevated/60 hover:text-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+              >
+                {showMoreRuns()
+                  ? 'Show less'
+                  : `Show ${unifiedFeed().overflow.length} more`}
+              </button>
+            </Show>
+          </div>
         </Show>
 
         {/* Direct 1-tap HTTPS upgrade link on plain LAN HTTP */}
@@ -790,72 +1058,33 @@ export function VolunteerHero(props: VolunteerHeroProps) {
               {props.errorMessage ?? 'Unable to connect to the coordinator.'}
             </div>
           </Show>
-
-          <Show when={detailedActiveTasks().length > 0}>
-            <div class="flex min-h-[84px] flex-col gap-2.5 transition-opacity duration-200">
-              <For each={detailedActiveTasks()}>
-                {(entry) => {
-                  const pct = () => clampProgressPct(entry.progress);
-                  return (
-                    <div class="rounded-xl border border-border/80 bg-elevated/70 px-4 py-3.5 text-left transition-opacity duration-200">
-                      <div class="flex items-center justify-between gap-3">
-                        <div class="flex min-w-0 items-center gap-2">
-                          <span class="truncate text-xs font-medium text-ink">
-                            {entry.task.key}
-                          </span>
-                          <span class="shrink-0 rounded-md bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-muted">
-                            {entry.task.executor}
-                          </span>
-                        </div>
-                        <span class="shrink-0 text-xs font-semibold text-ink tabular-nums">
-                          {formatPercent(entry.progress)}
-                        </span>
-                      </div>
-
-                      <div
-                        class="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-subtle"
-                        role="progressbar"
-                        aria-label="Task progress"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={pct()}
-                      >
-                        <div
-                          class="h-full rounded-full bg-accent transition-[width] duration-300 ease-out"
-                          style={{ width: `${Math.max(2, pct())}%` }}
-                        />
-                      </div>
-
-                      <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted tabular-nums">
-                        <span class="truncate">
-                          {entry.message || `Job: ${entry.task.jobId}`}
-                        </span>
-                        <Show when={entry.task.goal}>
-                          {(goal) => (
-                            <span class="shrink-0 text-[11px] text-dim">
-                              {formatGoalLine(goal())}
-                            </span>
-                          )}
-                        </Show>
-                      </div>
-                    </div>
-                  );
-                }}
-              </For>
-            </div>
-          </Show>
         </div>
       </Show>
 
       {/* Single collapsed disclosure for settings and live telemetry */}
       <details
         class="group mx-auto mt-6 w-full max-w-2xl border-t border-border pt-4"
-        open={props.defaultSettingsOpen ? true : undefined}
+        open={settingsMountedOpen() ? true : undefined}
+        onToggle={(e) => {
+          const isOpen = e.currentTarget.open;
+          if (isOpen !== settingsMountedOpen()) {
+            clearSettingsTimers();
+            setSettingsMountedOpen(isOpen);
+            setSettingsVisualOpen(isOpen);
+          }
+        }}
       >
-        <summary class="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg px-1 py-1 text-xs font-medium text-muted transition-colors hover:text-ink [&::-webkit-details-marker]:hidden">
+        <summary
+          onClick={handleSettingsToggleClick}
+          aria-expanded={settingsVisualOpen()}
+          aria-controls={settingsPanelId}
+          class="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg px-1 py-1 text-xs font-medium text-muted transition-colors hover:text-ink [&::-webkit-details-marker]:hidden"
+        >
           <span class="inline-flex items-center gap-2">
             <svg
-              class="h-3.5 w-3.5 text-dim transition-transform duration-150 group-open:rotate-90"
+              class={`h-3.5 w-3.5 text-dim transition-transform duration-200 ${
+                settingsVisualOpen() ? 'rotate-90' : ''
+              }`}
               viewBox="0 0 16 16"
               fill="none"
               stroke="currentColor"
@@ -874,7 +1103,15 @@ export function VolunteerHero(props: VolunteerHeroProps) {
           </span>
         </summary>
 
-        <div class="mt-4 animate-panel-in space-y-4">
+        <div
+          id={settingsPanelId}
+          class="tg-collapse"
+          data-open={settingsVisualOpen() ? 'true' : 'false'}
+          aria-hidden={!settingsVisualOpen()}
+          {...({ 'attr:inert': !settingsVisualOpen() ? '' : undefined } as Record<string, string | undefined>)}
+        >
+          <div class="tg-collapse-inner">
+            <div class="mt-4 space-y-4">
           {/* Primary node settings */}
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {/* Segmented Concurrency selector */}
@@ -1038,17 +1275,17 @@ export function VolunteerHero(props: VolunteerHeroProps) {
               <span class="text-[11px] font-medium uppercase tracking-wider text-dim">
                 Coordinator URL
               </span>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
                 <input
                   type="url"
                   value={urlDraft()}
                   placeholder="http://127.0.0.1:8765"
                   onInput={(e) => setUrlDraft(e.currentTarget.value)}
-                  class="min-h-[38px] min-w-0 flex-1 rounded-lg border border-border bg-surface px-3 py-1.5 font-mono text-base sm:text-xs text-ink placeholder:text-dim focus:border-accent/50 focus:outline-none"
+                  class="min-h-[38px] w-full min-w-0 rounded-lg border border-border bg-surface px-3 py-1.5 font-mono text-base text-ink placeholder:text-dim focus:border-accent/50 focus:outline-none sm:flex-1 sm:text-xs"
                 />
                 <button
                   type="submit"
-                  class="min-h-[38px] shrink-0 cursor-pointer rounded-lg border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition-colors hover:bg-surface"
+                  class="min-h-[38px] w-full shrink-0 cursor-pointer rounded-lg border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition-colors hover:bg-surface sm:w-auto"
                 >
                   Connect
                 </button>
@@ -1255,6 +1492,8 @@ export function VolunteerHero(props: VolunteerHeroProps) {
               </Show>
             </div>
           </Show>
+            </div>
+          </div>
         </div>
       </details>
     </section>

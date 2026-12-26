@@ -443,7 +443,7 @@ export function FleetRadar(props: FleetRadarProps) {
       <div class="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
         <div class="inline-flex items-center gap-2 text-xs font-medium text-ink">
           <span
-            class="h-1.5 w-1.5 rounded-full transition-colors duration-200"
+            class="h-1.5 w-1.5 rounded-full transition-colors duration-300"
             style={{
               background:
                 counts().busy > 0
@@ -555,7 +555,7 @@ export function FleetRadar(props: FleetRadarProps) {
                     stroke-dasharray={node.isOffline ? '3 4' : undefined}
                     stroke-linecap="round"
                     style={{
-                      transition: 'stroke 200ms ease, stroke-opacity 200ms ease, stroke-width 200ms ease'
+                      transition: 'stroke 300ms ease, stroke-opacity 300ms ease, stroke-width 200ms ease'
                     }}
                   />
                 );
@@ -588,7 +588,7 @@ export function FleetRadar(props: FleetRadarProps) {
               }
               stroke-opacity={counts().active > 0 ? '0.65' : '0.9'}
               stroke-width="1.25"
-              style={{ transition: 'stroke 200ms ease, stroke-opacity 200ms ease' }}
+              style={{ transition: 'stroke 300ms ease, stroke-opacity 300ms ease' }}
             />
             <text
               x={HUB_X}
@@ -665,7 +665,7 @@ export function FleetRadar(props: FleetRadarProps) {
                         stroke={node.statusColor}
                         stroke-opacity="0.7"
                         stroke-width="1.25"
-                        style={{ transition: 'stroke 200ms ease, fill 200ms ease' }}
+                        style={{ transition: 'stroke 300ms ease, fill 300ms ease' }}
                       />
                     </Show>
 
@@ -680,7 +680,7 @@ export function FleetRadar(props: FleetRadarProps) {
                       />
                     </Show>
 
-                    <g>
+                    <g class="tg-radar-node-body">
                       <circle
                         r="11"
                         fill="var(--color-surface)"
@@ -693,7 +693,7 @@ export function FleetRadar(props: FleetRadarProps) {
                         }
                         stroke-opacity={isSelected() || node.isBusy ? '0.85' : '0.9'}
                         stroke-width={isSelected() ? '1.5' : '1.2'}
-                        style={{ transition: 'stroke 200ms ease, stroke-width 200ms ease' }}
+                        style={{ transition: 'stroke 300ms ease, stroke-width 200ms ease' }}
                       />
 
                       <g
@@ -704,7 +704,7 @@ export function FleetRadar(props: FleetRadarProps) {
                               ? 'var(--color-dim)'
                               : 'var(--color-muted)'
                         }
-                        style={{ transition: 'color 200ms ease' }}
+                        style={{ transition: 'color 300ms ease' }}
                       >
                         {getTierGlyph(node.tier)}
                       </g>
@@ -716,7 +716,7 @@ export function FleetRadar(props: FleetRadarProps) {
                         fill={node.statusColor}
                         stroke="var(--color-surface)"
                         stroke-width="1.5"
-                        style={{ transition: 'fill 200ms ease' }}
+                        style={{ transition: 'fill 300ms ease' }}
                       />
                     </g>
 
@@ -778,15 +778,15 @@ export function FleetRadar(props: FleetRadarProps) {
                     </span>
                   </Show>
                   <span
-                    class={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${node().meta.badgeClass}`}
+                    class={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors duration-300 ${node().meta.badgeClass}`}
                   >
                     {node().hasDualAccel ? 'WebGPU + NPU' : node().meta.label}
                   </span>
                   <span
-                    class={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${statusBadgeClass(node().worker.status)}`}
+                    class={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize transition-colors duration-300 ${statusBadgeClass(node().worker.status)}`}
                   >
                     <span
-                      class="h-1.5 w-1.5 rounded-full"
+                      class="h-1.5 w-1.5 rounded-full transition-colors duration-300"
                       style={{ background: node().statusColor }}
                     />
                     {node().worker.status}

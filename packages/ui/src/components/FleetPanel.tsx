@@ -117,6 +117,20 @@ export function FleetPanel(props: FleetPanelProps) {
   const [radarOpen, setRadarOpen] = createSignal<boolean>(initialRadarOpen());
 
   const visibleWorkers = createMemo(() => deduplicateFleetWorkers(props.workers));
+  const workerById = createMemo(() => {
+    const map = new Map<string, WorkerRecord>();
+    for (const worker of visibleWorkers()) {
+      map.set(worker.id, worker);
+    }
+    return map;
+  });
+  const workerIds = createMemo(
+    () => visibleWorkers().map((worker) => worker.id),
+    [] as string[],
+    {
+      equals: (a, b) => a.length === b.length && a.every((id, idx) => id === b[idx])
+    }
+  );
 
   const effectiveSelectedId = createMemo(() => {
     const id = selectedId();
@@ -232,14 +246,14 @@ export function FleetPanel(props: FleetPanelProps) {
           </button>
 
           <span
-            class={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+            class={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors duration-300 ${
               props.connected
                 ? 'border-border bg-subtle/60 text-muted'
                 : 'border-amber-500/25 bg-amber-500/[0.08] text-amber-300 light:text-amber-700'
             }`}
           >
             <span
-              class="h-1.5 w-1.5 rounded-full"
+              class="h-1.5 w-1.5 rounded-full transition-colors duration-300"
               style={{ background: props.connected ? '#10b981' : '#fbbf24' }}
             />
             {props.connected ? 'SSE Live' : 'Reconnecting'}
@@ -290,14 +304,26 @@ export function FleetPanel(props: FleetPanelProps) {
         </Show>
       </div>
 
-      <Show when={radarOpen()}>
-        <FleetRadar
-          workers={visibleWorkers()}
-          localWorkerId={props.localWorkerId}
-          selectedWorkerId={effectiveSelectedId()}
-          onSelectWorker={setSelectedId}
-        />
-      </Show>
+      <div
+        class="tg-collapse"
+        data-open={radarOpen() ? 'true' : 'false'}
+        aria-hidden={!radarOpen()}
+        style={{
+          'margin-top': radarOpen() ? '0px' : '-1.25rem',
+          transition:
+            'grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, margin-top 240ms cubic-bezier(0.22, 1, 0.36, 1)'
+        }}
+        {...({ 'attr:inert': !radarOpen() ? '' : undefined } as Record<string, string | undefined>)}
+      >
+        <div class="tg-collapse-inner">
+          <FleetRadar
+            workers={visibleWorkers()}
+            localWorkerId={props.localWorkerId}
+            selectedWorkerId={effectiveSelectedId()}
+            onSelectWorker={setSelectedId}
+          />
+        </div>
+      </div>
 
       <Show
         when={visibleWorkers().length > 0}
@@ -341,178 +367,182 @@ export function FleetPanel(props: FleetPanelProps) {
               </tr>
             </thead>
             <tbody class="grid gap-2.5 p-3 md:table-row-group md:divide-y md:divide-border/70 md:p-0">
-              <For each={visibleWorkers()}>
-                {(worker) => {
-                  const caps = () => worker.capabilities;
-                  const isLocal = () =>
-                    props.localWorkerId !== null && worker.id === props.localWorkerId;
-                  const isSelected = () => effectiveSelectedId() === worker.id;
-                  const telBits = () => formatWorkerTelemetryBits(worker);
-                  const goalLabel = () => formatWorkerGoalLabel(worker);
-                  const batteryBadge = () => getBatteryBadge(worker);
+              <For each={workerIds()}>
+                {(workerId) => (
+                  <Show when={workerById().get(workerId)}>
+                    {(worker) => {
+                      const caps = () => worker().capabilities;
+                      const isLocal = () =>
+                        props.localWorkerId !== null && workerId === props.localWorkerId;
+                      const isSelected = () => effectiveSelectedId() === workerId;
+                      const telBits = () => formatWorkerTelemetryBits(worker());
+                      const goalLabel = () => formatWorkerGoalLabel(worker());
+                      const batteryBadge = () => getBatteryBadge(worker());
 
-                  return (
-                    <tr
-                      class={`grid cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-start gap-y-2.5 rounded-xl border p-3.5 transition-colors duration-200 md:table-row md:rounded-none md:border-0 md:p-0 ${
-                        isSelected()
-                          ? 'selected-row border-indigo-500/35 bg-indigo-500/[0.06] md:shadow-[inset_2px_0_0_#6366f1]'
-                          : 'border-border bg-surface hover:bg-elevated/55 md:bg-transparent'
-                      }`}
-                      tabIndex={0}
-                      data-worker-id={worker.id}
-                      data-selected={isSelected() ? 'true' : undefined}
-                      onClick={() => setSelectedId(isSelected() ? null : worker.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSelectedId(isSelected() ? null : worker.id);
-                        }
-                      }}
-                    >
-                      <td class="col-start-1 row-start-1 min-w-0 pr-3 md:table-cell md:px-4 md:py-3.5 md:align-top">
-                        <div class="flex flex-wrap items-center gap-2">
-                          <span class="truncate text-sm font-medium text-ink">
-                            {worker.name || worker.id}
-                          </span>
-                          <Show when={isLocal()}>
-                            <span class="inline-flex items-center rounded-md border border-border bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-muted">
-                              This device
-                            </span>
-                          </Show>
-                        </div>
-                        <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-dim tabular-nums">
-                          <span class="font-mono">{worker.id.slice(0, 12)}</span>
-                          <span aria-hidden="true">{'\u00b7'}</span>
-                          <span>{formatRelativeTime(worker.lastHeartbeatAt)}</span>
-                        </div>
-                      </td>
-
-                      <td class="col-start-2 row-start-1 justify-self-end md:table-cell md:px-4 md:py-3.5 md:align-top">
-                        <span
-                          class={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize whitespace-nowrap transition-colors duration-200 ${workerBadgeClass(worker.status)}`}
+                      return (
+                        <tr
+                          class={`tg-row-enter grid cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-start gap-y-2.5 rounded-xl border p-3.5 transition-colors duration-200 md:table-row md:rounded-none md:border-0 md:p-0 ${
+                            isSelected()
+                              ? 'selected-row border-indigo-500/35 bg-indigo-500/[0.06] md:shadow-[inset_2px_0_0_#6366f1]'
+                              : 'border-border bg-surface hover:bg-elevated/55 md:bg-transparent'
+                          }`}
+                          tabIndex={0}
+                          data-worker-id={workerId}
+                          data-selected={isSelected() ? 'true' : undefined}
+                          onClick={() => setSelectedId(isSelected() ? null : workerId)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedId(isSelected() ? null : workerId);
+                            }
+                          }}
                         >
-                          <span
-                            class="h-1.5 w-1.5 rounded-full"
-                            style={{ background: workerDotColor(worker.status) }}
-                          />
-                          {worker.status}
-                        </span>
-                      </td>
-
-                      <td class="col-span-2 row-start-2 md:table-cell md:px-4 md:py-3.5 md:align-top">
-                        <div class="flex flex-col gap-1">
-                          <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                            <Show
-                              when={caps().webgpu}
-                              fallback={<span class="text-dim">No GPU</span>}
-                            >
-                              <span class="font-medium text-ink">
-                                {caps().gpuRenderer || caps().gpuVendor || 'WebGPU'}
+                          <td class="col-start-1 row-start-1 min-w-0 pr-3 md:table-cell md:px-4 md:py-3.5 md:align-top">
+                            <div class="flex flex-wrap items-center gap-2">
+                              <span class="truncate text-sm font-medium text-ink">
+                                {worker().name || workerId}
                               </span>
-                              <Show when={caps().shaderF16}>
-                                <span class="rounded border border-border bg-elevated px-1 py-px text-[10px] font-medium text-muted">
-                                  FP16
+                              <Show when={isLocal()}>
+                                <span class="inline-flex items-center rounded-md border border-border bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                                  This device
                                 </span>
                               </Show>
-                            </Show>
-
-                            <Show when={caps().npu}>
-                              <span class="rounded border border-border bg-elevated px-1.5 py-px text-[10px] font-medium text-ink">
-                                {caps().npuBackend || 'WebNN'}
-                              </span>
-                            </Show>
-
-                            <Show when={caps().gpuGflops}>
-                              <span class="text-[11px] font-medium tabular-nums text-muted">
-                                {formatGflops(caps().gpuGflops)}
-                              </span>
-                            </Show>
-
-                            <Show when={batteryBadge()}>
-                              {(bat) => (
-                                <span
-                                  class={`inline-flex shrink-0 items-center rounded-full border px-1.5 py-px text-[10px] font-medium tabular-nums whitespace-nowrap ${
-                                    bat().low
-                                      ? 'border-amber-500/30 bg-amber-500/[0.10] text-amber-300 light:text-amber-700'
-                                      : 'border-border bg-subtle/70 text-muted'
-                                  }`}
-                                  aria-label={bat().ariaLabel}
-                                  data-testid="battery-pill"
-                                  data-battery-low={bat().low ? 'true' : undefined}
-                                >
-                                  {bat().label}
-                                </span>
-                              )}
-                            </Show>
-                          </div>
-
-                          <div class="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] tabular-nums text-muted">
-                            <span>{caps().cores} cores</span>
-                            <span class="text-dim">{caps().platform}</span>
-                            <Show when={caps().wasmSimd}>
-                              <span class="text-dim">SIMD</span>
-                            </Show>
-                            <Show when={caps().memoryGb > 0}>
-                              <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
-                              <span>{caps().memoryGb} GiB</span>
-                            </Show>
-                            <Show when={caps().opfs}>
-                              <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
-                              <span>
-                                {caps().diskAvailableBytes
-                                  ? `${formatBytes(caps().diskAvailableBytes)} free`
-                                  : 'OPFS'}
-                              </span>
-                            </Show>
-                            <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
-                            <span>CPU {formatGflops(caps().cpuGflops)}</span>
-                          </div>
-
-                          <Show when={caps().tags.length > 0}>
-                            <div class="mt-0.5 flex flex-wrap items-center gap-1">
-                              <For each={caps().tags}>
-                                {(tag) => (
-                                  <span class="inline-flex items-center rounded border border-border/80 bg-subtle/60 px-1.5 py-px text-[10px] text-dim">
-                                    {tag}
-                                  </span>
-                                )}
-                              </For>
                             </div>
-                          </Show>
-                        </div>
-                      </td>
+                            <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-dim tabular-nums">
+                              <span class="font-mono">{workerId.slice(0, 12)}</span>
+                              <span aria-hidden="true">{'\u00b7'}</span>
+                              <span>{formatRelativeTime(worker().lastHeartbeatAt)}</span>
+                            </div>
+                          </td>
 
-                      <td class="col-start-1 row-start-3 border-t border-border/60 pr-2 pt-2.5 text-xs tabular-nums md:table-cell md:border-0 md:px-4 md:py-3.5 md:align-top md:whitespace-nowrap">
-                        <div class="flex items-center gap-2 md:flex-col md:items-start md:gap-0.5">
-                          <span class="font-medium text-ink">{worker.completedTasks} ok</span>
-                          <Show when={worker.failedTasks > 0}>
-                            <span class="text-[11px] text-err">{worker.failedTasks} fail</span>
-                          </Show>
-                        </div>
-                      </td>
+                          <td class="col-start-2 row-start-1 justify-self-end md:table-cell md:px-4 md:py-3.5 md:align-top">
+                            <span
+                              class={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize whitespace-nowrap transition-colors duration-300 ${workerBadgeClass(worker().status)}`}
+                            >
+                              <span
+                                class="h-1.5 w-1.5 rounded-full transition-colors duration-300"
+                                style={{ background: workerDotColor(worker().status) }}
+                              />
+                              {worker().status}
+                            </span>
+                          </td>
 
-                      <td class="col-start-2 row-start-3 justify-self-stretch border-t border-border/60 pt-2.5 text-right text-[11px] tabular-nums md:table-cell md:border-0 md:px-4 md:py-3.5 md:text-left md:align-top md:whitespace-nowrap">
-                        <Show
-                          when={telBits().length > 0 || goalLabel() !== null}
-                          fallback={<span class="text-dim">-</span>}
-                        >
-                          <div class="flex flex-wrap items-center justify-end gap-1.5 md:flex-col md:items-start md:gap-1">
-                            <For each={telBits()}>
-                              {(bit) => <span class="text-muted">{bit}</span>}
-                            </For>
-                            <Show when={goalLabel()}>
-                              {(label) => (
-                                <span class="inline-flex items-center rounded-md border border-indigo-500/25 bg-indigo-500/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 light:text-indigo-700">
-                                  {label()}
-                                </span>
-                              )}
+                          <td class="col-span-2 row-start-2 md:table-cell md:px-4 md:py-3.5 md:align-top">
+                            <div class="flex flex-col gap-1">
+                              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                                <Show
+                                  when={caps().webgpu}
+                                  fallback={<span class="text-dim">No GPU</span>}
+                                >
+                                  <span class="font-medium text-ink">
+                                    {caps().gpuRenderer || caps().gpuVendor || 'WebGPU'}
+                                  </span>
+                                  <Show when={caps().shaderF16}>
+                                    <span class="rounded border border-border bg-elevated px-1 py-px text-[10px] font-medium text-muted">
+                                      FP16
+                                    </span>
+                                  </Show>
+                                </Show>
+
+                                <Show when={caps().npu}>
+                                  <span class="rounded border border-border bg-elevated px-1.5 py-px text-[10px] font-medium text-ink">
+                                    {caps().npuBackend || 'WebNN'}
+                                  </span>
+                                </Show>
+
+                                <Show when={caps().gpuGflops}>
+                                  <span class="text-[11px] font-medium tabular-nums text-muted">
+                                    {formatGflops(caps().gpuGflops)}
+                                  </span>
+                                </Show>
+
+                                <Show when={batteryBadge()}>
+                                  {(bat) => (
+                                    <span
+                                      class={`inline-flex shrink-0 items-center rounded-full border px-1.5 py-px text-[10px] font-medium tabular-nums whitespace-nowrap ${
+                                        bat().low
+                                          ? 'border-amber-500/30 bg-amber-500/[0.10] text-amber-300 light:text-amber-700'
+                                          : 'border-border bg-subtle/70 text-muted'
+                                      }`}
+                                      aria-label={bat().ariaLabel}
+                                      data-testid="battery-pill"
+                                      data-battery-low={bat().low ? 'true' : undefined}
+                                    >
+                                      {bat().label}
+                                    </span>
+                                  )}
+                                </Show>
+                              </div>
+
+                              <div class="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] tabular-nums text-muted">
+                                <span>{caps().cores} cores</span>
+                                <span class="text-dim">{caps().platform}</span>
+                                <Show when={caps().wasmSimd}>
+                                  <span class="text-dim">SIMD</span>
+                                </Show>
+                                <Show when={caps().memoryGb > 0}>
+                                  <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
+                                  <span>{caps().memoryGb} GiB</span>
+                                </Show>
+                                <Show when={caps().opfs}>
+                                  <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
+                                  <span>
+                                    {caps().diskAvailableBytes
+                                      ? `${formatBytes(caps().diskAvailableBytes)} free`
+                                      : 'OPFS'}
+                                  </span>
+                                </Show>
+                                <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
+                                <span>CPU {formatGflops(caps().cpuGflops)}</span>
+                              </div>
+
+                              <Show when={caps().tags.length > 0}>
+                                <div class="mt-0.5 flex flex-wrap items-center gap-1">
+                                  <For each={caps().tags}>
+                                    {(tag) => (
+                                      <span class="inline-flex items-center rounded border border-border/80 bg-subtle/60 px-1.5 py-px text-[10px] text-dim">
+                                        {tag}
+                                      </span>
+                                    )}
+                                  </For>
+                                </div>
+                              </Show>
+                            </div>
+                          </td>
+
+                          <td class="col-span-2 row-start-3 border-t border-border/60 pt-2.5 text-xs tabular-nums md:col-span-1 md:row-start-auto md:table-cell md:border-0 md:px-4 md:py-3.5 md:align-top md:whitespace-nowrap">
+                            <div class="flex items-center gap-2 md:flex-col md:items-start md:gap-0.5">
+                              <span class="font-medium text-ink">{worker().completedTasks} ok</span>
+                              <Show when={worker().failedTasks > 0}>
+                                <span class="text-[11px] text-err">{worker().failedTasks} fail</span>
+                              </Show>
+                            </div>
+                          </td>
+
+                          <td class="col-span-2 row-start-4 border-t border-border/60 pt-2.5 text-left text-[11px] tabular-nums md:col-span-1 md:row-start-auto md:table-cell md:border-0 md:px-4 md:py-3.5 md:text-left md:align-top md:whitespace-nowrap">
+                            <Show
+                              when={telBits().length > 0 || goalLabel() !== null}
+                              fallback={<span class="text-dim">-</span>}
+                            >
+                              <div class="flex flex-wrap items-center justify-start gap-1.5 md:flex-col md:items-start md:gap-1">
+                                <For each={telBits()}>
+                                  {(bit) => <span class="text-muted">{bit}</span>}
+                                </For>
+                                <Show when={goalLabel()}>
+                                  {(label) => (
+                                    <span class="inline-flex items-center rounded-md border border-indigo-500/25 bg-indigo-500/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 light:text-indigo-700">
+                                      {label()}
+                                    </span>
+                                  )}
+                                </Show>
+                              </div>
                             </Show>
-                          </div>
-                        </Show>
-                      </td>
-                    </tr>
-                  );
-                }}
+                          </td>
+                        </tr>
+                      );
+                    }}
+                  </Show>
+                )}
               </For>
             </tbody>
           </table>

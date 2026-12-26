@@ -156,29 +156,75 @@
   }
 }
 
-/* Topology map: calm hairline styling without sweeping radar animations */
-.tg-radar-sweep,
-.tg-radar-sweep-idle {
+@keyframes tg-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes tg-surface-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Smooth motion and height primitives */
+.tg-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
   opacity: 0;
   pointer-events: none;
-  animation: none;
+  transition:
+    grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease;
 }
 
-.tg-radar-beam-active {
-  stroke-dasharray: none;
-  opacity: 0.72;
-  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    stroke 220ms cubic-bezier(0.22, 1, 0.36, 1);
+.tg-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
 }
 
-.tg-radar-hub-halo {
-  transform-box: fill-box;
-  transform-origin: center;
-  opacity: 0.2;
-  animation: none;
-  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+.tg-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
 }
 
+.tg-row-enter {
+  animation: tg-row-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tg-task-row {
+  transition:
+    background-color 240ms ease,
+    border-color 240ms ease,
+    color 220ms ease,
+    opacity 220ms ease;
+}
+
+.tg-tab-panel,
+.tg-toast-enter {
+  animation: tg-surface-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tg-bar-smooth {
+  transition:
+    width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 280ms ease-out,
+    opacity 200ms ease;
+}
+
+/* Topology map: calm hairline styling */
 .tg-radar-node {
   cursor: pointer;
   outline: none;
@@ -231,9 +277,17 @@
     scroll-behavior: auto !important;
   }
 
-  .tg-radar-sweep,
-  .tg-radar-beam-active,
-  .tg-radar-hub-halo {
+  .tg-collapse,
+  .tg-task-row,
+  .tg-bar-smooth {
+    transition: none !important;
+  }
+
+  .tg-row-enter,
+  .tg-tab-panel,
+  .tg-toast-enter {
     animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
   }
 }

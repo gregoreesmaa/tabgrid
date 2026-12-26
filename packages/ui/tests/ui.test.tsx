@@ -27,7 +27,9 @@ import {
 import { ToastHost, type ToastItem } from '../src/components/ToastHost';
 import {
   VolunteerHero,
-  type NodeLifecycleState
+  type ActiveTaskView,
+  type NodeLifecycleState,
+  type RecentRunView
 } from '../src/components/VolunteerHero';
 import {
   installGlobalErrorCapture,
@@ -415,6 +417,7 @@ describe('VolunteerHero', () => {
         wakeLockEnabled={wakeLock()}
         wakeLockSupported={true}
         wakeLockActive={wakeLock()}
+        defaultSettingsOpen={true}
         tagsInput=""
         coordinatorUrl="http://127.0.0.1:8765"
         activeTasks={[]}
@@ -461,6 +464,7 @@ describe('VolunteerHero', () => {
         wakeLockEnabled={false}
         wakeLockSupported={false}
         wakeLockActive={false}
+        defaultSettingsOpen={true}
         tagsInput={tagsInput()}
         coordinatorUrl="http://127.0.0.1:8765"
         activeTasks={[]}
@@ -497,7 +501,7 @@ describe('VolunteerHero', () => {
     expect(screen.queryByText('lan-fast')).not.toBeInTheDocument();
   });
 
-  it('toggles collapsible Settings & Live Telemetry, applies coordinator URL, and shows concise summary + ThroughputSparkline', () => {
+  it('toggles collapsible Settings & Live Telemetry, applies coordinator URL, and shows concise summary + ThroughputSparkline', async () => {
     const onCoordinatorUrlApply = vi.fn();
     const onDeviceNameChange = vi.fn();
     const now = Date.now();
@@ -536,20 +540,23 @@ describe('VolunteerHero', () => {
       />
     ));
 
-    // Concise 1-line summary & error banner & live sparkline
+    // Concise 1-line summary & error banner
     expect(screen.getByText('12 done · 220 ms avg · 1 failed')).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('Sample coordinator blip');
-    expect(screen.getByRole('img', { name: /latest 11\.5 tasks per minute/i })).toBeInTheDocument();
 
-    // Settings & Live Telemetry disclosure starts collapsed
+    // Settings & Live Telemetry disclosure starts collapsed (hidden from AT until opened)
     const details = container.querySelector('details') as HTMLDetailsElement;
     expect(details).toBeInTheDocument();
     expect(details.open).toBe(false);
+    expect(screen.queryByRole('img', { name: /latest 11\.5 tasks per minute/i })).not.toBeInTheDocument();
     const summary = screen.getByText(/Settings & Live Telemetry/i).closest('summary') as HTMLElement;
     expect(summary).toHaveTextContent('4 lanes · M3-Max');
 
     fireEvent.click(summary);
     expect(details.open).toBe(true);
+    await waitFor(() => {
+      expect(screen.getByRole('img', { name: /latest 11\.5 tasks per minute/i })).toBeInTheDocument();
+    });
 
     const nameInput = screen.getByPlaceholderText(/e\.g\. M3-Air/i);
     fireEvent.input(nameInput, { target: { value: 'Studio-Box' } });
@@ -1036,9 +1043,17 @@ describe('JobsPanel', () => {
     await waitFor(() => {
       expect(screen.getByText(/deadbeef/i)).toBeInTheDocument();
     });
+    const resultsCollapse = screen
+      .getByText(/deadbeef/i)
+      .closest('.tg-collapse') as HTMLElement;
+    expect(resultsCollapse).toHaveAttribute('data-open', 'true');
+    expect(resultsCollapse).toHaveAttribute('aria-hidden', 'false');
 
     fireEvent.click(screen.getByRole('button', { name: 'Hide Results' }));
-    expect(screen.queryByText(/deadbeef/i)).not.toBeInTheDocument();
+    expect(resultsCollapse).toBeInTheDocument();
+    expect(resultsCollapse).toHaveAttribute('data-open', 'false');
+    expect(resultsCollapse).toHaveAttribute('aria-hidden', 'true');
+    expect(resultsCollapse).toHaveAttribute('inert');
   });
 
   it('renders MandelbrotMosaic inside expanded results when RGBA preview tiles exist', async () => {
@@ -1104,6 +1119,57 @@ describe('JobsPanel', () => {
       />
     ));
     expect(screen.getByText(/No jobs queued yet/i)).toBeInTheDocument();
+  });
+
+  it('collapses more than 12 checkpointed tasks behind "Show all N tasks"', async () => {
+    const ckptTasks: TaskRecord[] = Array.from({ length: 15 }, (_, idx) => ({
+      ...SAMPLE_TASKS[0]!,
+      id: `task-ckpt-${idx}`,
+      key: `tile-ckpt-${idx}`,
+      status: idx < 2 ? 'leased' : 'completed',
+      resumedFromCheckpoint: idx === 0,
+      checkpoint: {
+        taskId: `task-ckpt-${idx}`,
+        jobId: 'job-mandel-001',
+        seq: idx + 1,
+        progress: 0.5,
+        state: { row: idx },
+        unitsDone: 5,
+        unitsTotal: 10,
+        stage: 'sweep',
+        savedAt: Date.now() - 1000,
+        workerId: 'worker-mac-1234'
+      }
+    }));
+
+    const { container } = render(() => (
+      <JobsPanel
+        jobs={SAMPLE_JOBS}
+        onLaunchDemo={vi.fn()}
+        onOpenEnqueueModal={vi.fn()}
+        onCancelJob={vi.fn()}
+        onFetchJobResults={vi.fn(async () => ckptTasks)}
+      />
+    ));
+
+    fireEvent.click(screen.getByRole('button', { name: 'View Results' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Show all 15 tasks' })).toBeInTheDocument();
+    });
+
+    const toggleBtn = screen.getByRole('button', { name: 'Show all 15 tasks' });
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(container.querySelectorAll('.tg-task-checkpoint-row')).toHaveLength(12);
+
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(toggleBtn).toHaveTextContent('Show fewer tasks');
+    expect(container.querySelectorAll('.tg-task-checkpoint-row')).toHaveLength(15);
+
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(toggleBtn).toHaveTextContent('Show all 15 tasks');
+    expect(container.querySelectorAll('.tg-task-checkpoint-row')).toHaveLength(12);
   });
 
   it('copies job ID pill, shows live ETA badge on running job, and exports JSON & NDJSON results', async () => {
@@ -1441,9 +1507,14 @@ describe('ToastHost', () => {
     expect(onDismiss).toHaveBeenCalledWith('t-1');
   });
 
-  it('renders nothing when toasts list is empty', () => {
+  it('keeps the aria-live container permanently mounted when toasts list is empty', () => {
     render(() => <ToastHost toasts={[]} onDismiss={vi.fn()} />);
-    expect(screen.queryByRole('region', { name: 'Notifications' })).not.toBeInTheDocument();
+    const region = screen.getByRole('region', { name: 'Notifications' });
+    expect(region).toBeInTheDocument();
+    expect(region).toHaveAttribute('aria-live', 'polite');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Dismiss notification' })).not.toBeInTheDocument();
   });
 });
 
@@ -1522,12 +1593,12 @@ describe('App', () => {
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', tabs[0]!.id);
     expect(screen.getByRole('heading', { name: /This Device \(Volunteer Node\)/i })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: /Join via Terminal/i })).toBeInTheDocument();
+    expect(within(screen.getByRole('tabpanel')).getByText('Join via Terminal').closest('summary')).toHaveAttribute('aria-expanded', 'false');
 
     fireEvent.click(tabs[1]!);
     expect(tabs[1]).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('heading', { name: /Connected Fleet/i })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: /Join via Terminal/i })).toBeInTheDocument();
+    expect(within(screen.getByRole('tabpanel')).getByText('Join via Terminal').closest('summary')).toHaveAttribute('aria-expanded', 'false');
 
     fireEvent.click(tabs[2]!);
     expect(tabs[2]).toHaveAttribute('aria-selected', 'true');
@@ -2755,7 +2826,7 @@ describe('Round 2 fixes and Recent Completed mini-receipt', () => {
     expect(row).not.toHaveAttribute('data-selected');
   });
 
-  it('renders per-task goal without leaking lastGoal across multiple active tasks, and renders persistent Recent Completed mini-receipt', () => {
+  it('renders minimal 1-line unified task feed with hairline progressbars, overflow toggle, and no verbose goal clutter', () => {
     const taskA: TaskRecord = {
       ...SAMPLE_TASKS[0],
       id: 't-a',
@@ -2836,22 +2907,211 @@ describe('Round 2 fixes and Recent Completed mini-receipt', () => {
       return { ...rendered, rerender: { setTasks, setCompleted } };
     })();
 
-    // Multi-task: taskA shows its own goal; taskB does NOT inherit lastGoal (99/100 items)
-    expect(screen.getByText('4/10 rows')).toBeInTheDocument();
-    expect(screen.queryByText('99/100 items')).not.toBeInTheDocument();
-
-    // Mini-receipt shows max 3 items with status, key, duration, relative time
+    // Unified 1-line feed: 2 active + 2 completed = 4 primary rows
     const receipt = screen.getByTestId('recent-local-runs');
-    expect(receipt.querySelectorAll('li')).toHaveLength(3);
+    const primaryRows = receipt.querySelectorAll('li');
+    expect(primaryRows).toHaveLength(4);
+    expect(primaryRows[0]).toHaveAttribute('data-row-state', 'active');
+    expect(primaryRows[1]).toHaveAttribute('data-row-state', 'active');
+    expect(within(primaryRows[0] as HTMLElement).getByRole('progressbar')).toHaveAttribute(
+      'aria-valuenow',
+      '40'
+    );
+    expect(within(primaryRows[1] as HTMLElement).getByRole('progressbar')).toHaveAttribute(
+      'aria-valuenow',
+      '20'
+    );
+    expect(receipt).toHaveTextContent('tile-a');
+    expect(receipt).toHaveTextContent('tile-b');
     expect(receipt).toHaveTextContent('matmul-64');
+    expect(receipt).toHaveTextContent('tile-err');
     expect(receipt).toHaveTextContent('12 ms');
     expect(receipt).toHaveTextContent('just now');
+    expect(receipt).not.toHaveTextContent('tile-3');
     expect(receipt).not.toHaveTextContent('tile-hidden-4th');
 
-    // Single active task without task.goal must NOT inherit stale lastGoal, and completed reset is safe
+    // Verbose goal clutter must NOT appear inside task rows
+    expect(receipt).not.toHaveTextContent('4/10 rows');
+    expect(receipt).not.toHaveTextContent('99/100 items');
+    expect(screen.queryByText('4/10 rows')).not.toBeInTheDocument();
+    expect(screen.queryByText('99/100 items')).not.toBeInTheDocument();
+
+    // Overflow drawer starts collapsed behind "Show 2 more"
+    const toggleBtn = screen.getByTestId('toggle-more-runs');
+    expect(toggleBtn).toHaveTextContent('Show 2 more');
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    const olderList = document.getElementById('older-local-runs') as HTMLElement;
+    const olderCollapse = olderList.closest('.tg-collapse') as HTMLElement;
+    expect(olderCollapse).toHaveAttribute('data-open', 'false');
+    expect(olderCollapse).toHaveAttribute('aria-hidden', 'true');
+    expect(olderList.querySelectorAll('li')).toHaveLength(2);
+    expect(olderList).not.toHaveTextContent('4/10 rows');
+    expect(olderList).not.toHaveTextContent('99/100 items');
+
+    // Clicking toggles open to reveal older rows and changes label to "Show less"
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveTextContent('Show less');
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(olderCollapse).toHaveAttribute('data-open', 'true');
+    expect(olderCollapse).toHaveAttribute('aria-hidden', 'false');
+    expect(olderList).toHaveTextContent('tile-3');
+    expect(olderList).toHaveTextContent('tile-hidden-4th');
+
+    // Reducing active tasks shifts history up cleanly without leaking stale lastGoal
     rerender.setTasks([{ task: taskB, progress: 0.2, startedAt: Date.now() }]);
     rerender.setCompleted(0);
+    expect(receipt.querySelectorAll('li')).toHaveLength(4);
+    expect(receipt).toHaveTextContent('tile-3');
+    expect(olderList.querySelectorAll('li')).toHaveLength(1);
     expect(screen.queryByText('99/100 items')).not.toBeInTheDocument();
+  });
+
+  it('deduplicates active tasks against matching taskId in recentRuns and morphs row in place', () => {
+    const taskMorph: TaskRecord = {
+      ...SAMPLE_TASKS[0]!,
+      id: 't-morph',
+      key: 'tile-morph'
+    };
+    const [activeTasks, setActiveTasks] = createSignal<ActiveTaskView[]>([
+      { task: taskMorph, progress: 0.5, startedAt: Date.now() - 500 }
+    ]);
+    const [recentRuns, setRecentRuns] = createSignal<RecentRunView[]>([]);
+
+    const { container } = render(() => (
+      <VolunteerHero
+        status="busy"
+        workerId="w-local"
+        deviceName="iPad"
+        concurrency={2}
+        wakeLockEnabled={false}
+        wakeLockSupported={false}
+        wakeLockActive={false}
+        tagsInput=""
+        coordinatorUrl="http://127.0.0.1:8765"
+        activeTasks={activeTasks()}
+        recentRuns={recentRuns()}
+        completedCount={0}
+        failedCount={0}
+        avgDurationMs={null}
+        errorMessage={null}
+        onDeviceNameChange={vi.fn()}
+        onConcurrencyChange={vi.fn()}
+        onWakeLockToggle={vi.fn()}
+        onTagsInputChange={vi.fn()}
+        onCoordinatorUrlApply={vi.fn()}
+        onSubscribe={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDrain={vi.fn()}
+        onStop={vi.fn()}
+      />
+    ));
+
+    const initialMatches = container.querySelectorAll('li[data-task-id="t-morph"]');
+    expect(initialMatches).toHaveLength(1);
+    const originalNode = initialMatches[0] as HTMLLIElement;
+    expect(originalNode).toHaveAttribute('data-row-state', 'active');
+    expect(within(originalNode).getByRole('progressbar')).toHaveAttribute('aria-valuenow', '50');
+
+    // Add matching completed run with the same taskId while still active -> no duplicate row
+    setRecentRuns([
+      {
+        taskId: 't-morph',
+        key: 'tile-morph',
+        executor: 'webgpu-compute',
+        status: 'completed',
+        durationMs: 42,
+        finishedAt: Date.now()
+      }
+    ]);
+
+    const overlapMatches = container.querySelectorAll('li[data-task-id="t-morph"]');
+    expect(overlapMatches).toHaveLength(1);
+    expect(overlapMatches[0]).toBe(originalNode);
+    expect(originalNode).toHaveAttribute('data-row-state', 'active');
+
+    // Remove from activeTasks -> exact same DOM node morphs in place to completed
+    setActiveTasks([]);
+
+    const morphedMatches = container.querySelectorAll('li[data-task-id="t-morph"]');
+    expect(morphedMatches).toHaveLength(1);
+    expect(morphedMatches[0]).toBe(originalNode);
+    expect(originalNode).toHaveAttribute('data-row-state', 'completed');
+    expect(within(originalNode).queryByRole('progressbar')).not.toBeInTheDocument();
+    expect(originalNode).toHaveTextContent('42 ms');
+  });
+
+  it('toggles Show N more / Show less collapse state and auto-collapses when overflow shrinks', () => {
+    const makeRuns = (count: number): RecentRunView[] =>
+      Array.from({ length: count }, (_, idx) => ({
+        taskId: `run-${idx}`,
+        key: `task-${idx}`,
+        executor: 'builtin-demo',
+        status: 'completed' as const,
+        durationMs: 10 + idx,
+        finishedAt: Date.now() - (idx + 1) * 1000
+      }));
+
+    const [recentRuns, setRecentRuns] = createSignal<RecentRunView[]>(makeRuns(6));
+
+    render(() => (
+      <VolunteerHero
+        status="online"
+        workerId="w-local"
+        deviceName="MacBook"
+        concurrency={2}
+        wakeLockEnabled={false}
+        wakeLockSupported={false}
+        wakeLockActive={false}
+        tagsInput=""
+        coordinatorUrl="http://127.0.0.1:8765"
+        activeTasks={[]}
+        recentRuns={recentRuns()}
+        completedCount={6}
+        failedCount={0}
+        avgDurationMs={12}
+        errorMessage={null}
+        onDeviceNameChange={vi.fn()}
+        onConcurrencyChange={vi.fn()}
+        onWakeLockToggle={vi.fn()}
+        onTagsInputChange={vi.fn()}
+        onCoordinatorUrlApply={vi.fn()}
+        onSubscribe={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDrain={vi.fn()}
+        onStop={vi.fn()}
+      />
+    ));
+
+    const getCollapse = () =>
+      (document.getElementById('older-local-runs') as HTMLElement).closest(
+        '.tg-collapse'
+      ) as HTMLElement;
+
+    expect(screen.getByTestId('recent-local-runs').querySelectorAll('li')).toHaveLength(4);
+    expect(screen.getByTestId('toggle-more-runs')).toHaveTextContent('Show 2 more');
+    expect(screen.getByTestId('toggle-more-runs')).toHaveAttribute('aria-expanded', 'false');
+    expect(getCollapse()).toHaveAttribute('data-open', 'false');
+    expect(getCollapse()).toHaveAttribute('aria-hidden', 'true');
+
+    fireEvent.click(screen.getByTestId('toggle-more-runs'));
+    expect(screen.getByTestId('toggle-more-runs')).toHaveTextContent('Show less');
+    expect(screen.getByTestId('toggle-more-runs')).toHaveAttribute('aria-expanded', 'true');
+    expect(getCollapse()).toHaveAttribute('data-open', 'true');
+    expect(getCollapse()).toHaveAttribute('aria-hidden', 'false');
+
+    // Shrink overflow to 0 -> toggle disappears and expanded state auto-resets
+    setRecentRuns(makeRuns(4));
+    expect(screen.queryByTestId('toggle-more-runs')).not.toBeInTheDocument();
+    expect(document.getElementById('older-local-runs')).not.toBeInTheDocument();
+
+    // Growing overflow back shows collapsed state again
+    setRecentRuns(makeRuns(6));
+    expect(screen.getByTestId('toggle-more-runs')).toHaveTextContent('Show 2 more');
+    expect(screen.getByTestId('toggle-more-runs')).toHaveAttribute('aria-expanded', 'false');
+    expect(getCollapse()).toHaveAttribute('data-open', 'false');
+    expect(getCollapse()).toHaveAttribute('aria-hidden', 'true');
   });
 
   it('guards EnqueueModal close while submitting, clears submitError on reopen, uses mobile-safe classes, and checks isConnected', async () => {
@@ -3922,5 +4182,361 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
     await store.dispose();
 
     expect(seenWorkerId).toMatch(/^wrk_/);
+  });
+});
+
+describe('UX-9 smoothness, stability, and mobile layout regressions', () => {
+  it('FleetPanel puts Live cell on full-width row 4 on mobile and keeps tr DOM node & focus stable across heartbeats', () => {
+    const [workers, setWorkers] = createSignal<WorkerRecord[]>(REMOTE_WORKERS);
+    const { container } = render(() => (
+      <FleetPanel workers={workers()} localWorkerId="worker-mac-1234" connected={true} />
+    ));
+
+    const initialRow = container.querySelector(
+      'tr[data-worker-id="worker-mac-1234"]'
+    ) as HTMLTableRowElement;
+    expect(initialRow).toBeInTheDocument();
+    initialRow.focus();
+    expect(document.activeElement).toBe(initialRow);
+
+    const cells = initialRow.querySelectorAll('td');
+    const liveCell = cells[cells.length - 1] as HTMLTableCellElement;
+    expect(liveCell).toHaveClass('col-span-2', 'row-start-4', 'md:col-span-1', 'md:row-start-auto');
+
+    // Simulate heartbeat + telemetry SSE update replacing object references
+    setWorkers((prev) =>
+      prev.map((w) =>
+        w.id === 'worker-mac-1234'
+          ? {
+              ...w,
+              completedTasks: w.completedTasks + 1,
+              lastHeartbeatAt: Date.now(),
+              telemetry: {
+                sampledAt: Date.now(),
+                activeLanes: 1,
+                maxLanes: 4,
+                tasksPerMin: 12,
+                avgTaskMs: 80,
+                connectionState: 'connected',
+                networkRttMs: 9
+              },
+              goal: {
+                stage: 'evaluating',
+                progress: 0.5,
+                unitsDone: 5,
+                unitsTotal: 10
+              }
+            }
+          : { ...w }
+      )
+    );
+
+    const updatedRow = container.querySelector(
+      'tr[data-worker-id="worker-mac-1234"]'
+    ) as HTMLTableRowElement;
+    expect(updatedRow).toBe(initialRow);
+    expect(document.activeElement).toBe(initialRow);
+    expect(updatedRow.textContent).toContain('43 ok');
+    expect(updatedRow.textContent).toContain('evaluating');
+  });
+
+  it('JobsPanel keeps article DOM node & focus stable across job.updated ticks and wires aria-controls + inert', () => {
+    const [jobs, setJobs] = createSignal<JobRecord[]>(SAMPLE_JOBS);
+    const { container } = render(() => (
+      <JobsPanel
+        jobs={jobs()}
+        onLaunchDemo={vi.fn()}
+        onOpenEnqueueModal={vi.fn()}
+        onCancelJob={vi.fn()}
+        onFetchJobResults={vi.fn(async () => [])}
+      />
+    ));
+
+    const initialArticle = container.querySelector(
+      'article[data-job-id="job-mandel-001"]'
+    ) as HTMLElement;
+    const viewBtn = within(initialArticle).getByRole('button', { name: 'View Results' });
+    const controlsId = viewBtn.getAttribute('aria-controls');
+    expect(controlsId).toBeTruthy();
+    const collapse = container.querySelector(`#${controlsId}`) as HTMLElement;
+    expect(collapse).toHaveClass('tg-collapse');
+    expect(collapse).toHaveAttribute('data-open', 'false');
+    expect(collapse).toHaveAttribute('aria-hidden', 'true');
+    expect(collapse).toHaveAttribute('inert');
+    expect(collapse).not.toHaveClass('invisible');
+
+    viewBtn.focus();
+    expect(document.activeElement).toBe(viewBtn);
+
+    // Simulate job.updated SSE tick replacing job object reference
+    setJobs([
+      {
+        ...SAMPLE_JOBS[0]!,
+        completedTasks: 6,
+        pendingTasks: 0,
+        leasedTasks: 2,
+        updatedAt: Date.now()
+      }
+    ]);
+
+    const updatedArticle = container.querySelector(
+      'article[data-job-id="job-mandel-001"]'
+    ) as HTMLElement;
+    expect(updatedArticle).toBe(initialArticle);
+    expect(document.activeElement).toBe(viewBtn);
+    expect(updatedArticle.textContent).toContain('6 / 8 tasks complete');
+  });
+
+  it('FleetRadar attaches tg-radar-node-body to the inner node group', () => {
+    const { container } = render(() => (
+      <FleetRadar workers={REMOTE_WORKERS} localWorkerId="worker-mac-1234" />
+    ));
+    const bodies = container.querySelectorAll('.tg-radar-node .tg-radar-node-body');
+    expect(bodies.length).toBe(REMOTE_WORKERS.length);
+  });
+
+  it('VolunteerHero wires Settings aria-controls/inert, double-rAF open without double-tap stuck state, stacked mobile URL, and stable interval', () => {
+    vi.useFakeTimers();
+    const rafQueue: Array<FrameRequestCallback> = [];
+    const origRaf = window.requestAnimationFrame;
+    const origCancelRaf = window.cancelAnimationFrame;
+    const origMatchMedia = window.matchMedia;
+    let nextRafId = 1;
+    const rafMap = new Map<number, FrameRequestCallback>();
+
+    window.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafMap.set(id, cb);
+      rafQueue.push(cb);
+      return id;
+    });
+    window.cancelAnimationFrame = vi.fn((id: number) => {
+      rafMap.delete(id);
+    });
+    window.matchMedia = vi.fn(() => ({
+      matches: false,
+      media: '',
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    })) as unknown as typeof window.matchMedia;
+
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    try {
+      const makeRun = (n: number): RecentRunView => ({
+        taskId: `t-${n}`,
+        key: `task-${n}`,
+        executor: 'builtin-demo',
+        status: 'completed',
+        durationMs: 12,
+        finishedAt: Date.now()
+      });
+
+      const [recentRuns, setRecentRuns] = createSignal<RecentRunView[]>([makeRun(1)]);
+      const { container } = render(() => (
+        <VolunteerHero
+          status="online"
+          workerId="w-1"
+          deviceName="Mac"
+          concurrency={2}
+          wakeLockEnabled={false}
+          wakeLockSupported={true}
+          wakeLockActive={false}
+          tagsInput=""
+          coordinatorUrl="http://127.0.0.1:8765"
+          activeTasks={[]}
+          recentRuns={recentRuns()}
+          completedCount={1}
+          failedCount={0}
+          avgDurationMs={12}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+
+      const callsAfterFirst = setIntervalSpy.mock.calls.length;
+      setRecentRuns([makeRun(1), makeRun(2)]);
+      setRecentRuns([makeRun(1), makeRun(2), makeRun(3)]);
+      expect(setIntervalSpy.mock.calls.length).toBe(callsAfterFirst);
+
+      const summary = screen.getByText(/Settings & Live Telemetry/i).closest('summary') as HTMLElement;
+      const controlsId = summary.getAttribute('aria-controls');
+      expect(controlsId).toBeTruthy();
+      const collapse = container.querySelector(`#${controlsId}`) as HTMLElement;
+      expect(summary).toHaveAttribute('aria-expanded', 'false');
+      expect(collapse).toHaveAttribute('aria-hidden', 'true');
+      expect(collapse).toHaveAttribute('inert');
+
+      // Open -> triggers double-rAF
+      fireEvent.click(summary);
+      expect(rafMap.size).toBe(1);
+      expect(collapse).toHaveAttribute('data-open', 'false');
+      const firstCb = [...rafMap.values()][0]!;
+      rafMap.clear();
+      firstCb(16);
+      expect(rafMap.size).toBe(1);
+      expect(collapse).toHaveAttribute('data-open', 'false');
+      const secondCb = [...rafMap.values()][0]!;
+      rafMap.clear();
+      secondCb(32);
+      expect(summary).toHaveAttribute('aria-expanded', 'true');
+      expect(collapse).toHaveAttribute('data-open', 'true');
+      expect(collapse).toHaveAttribute('aria-hidden', 'false');
+      expect(collapse).not.toHaveAttribute('inert');
+
+      // Immediately close and re-open mid-collapse (no double-tap bug)
+      fireEvent.click(summary);
+      expect(summary).toHaveAttribute('aria-expanded', 'false');
+      expect(collapse).toHaveAttribute('data-open', 'false');
+      expect(collapse).toHaveAttribute('aria-hidden', 'true');
+      expect(collapse).toHaveAttribute('inert');
+
+      fireEvent.click(summary);
+      expect(rafMap.size).toBe(1);
+
+      // URL input row stacks cleanly on mobile
+      const urlRow = screen.getByPlaceholderText('http://127.0.0.1:8765').parentElement as HTMLElement;
+      expect(urlRow).toHaveClass('flex-col', 'sm:flex-row');
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCancelRaf;
+      window.matchMedia = origMatchMedia;
+      vi.useRealTimers();
+    }
+  });
+
+  it('ActivityFeed uses full-width wrapping on mobile and ObservabilityPanel deduplicates legend names & tightens table padding', () => {
+    const entries: ActivityEntry[] = [
+      {
+        id: 'a-1',
+        timestamp: Date.now(),
+        level: 'info',
+        source: 'runner',
+        message: 'Long task status message for mobile wrapping check'
+      }
+    ];
+    const { container: feedContainer } = render(() => <ActivityFeed entries={entries} />);
+    const msg = feedContainer.querySelector('.tg-feed-item span:last-child') as HTMLElement;
+    expect(msg).toHaveClass('basis-full', 'sm:basis-0');
+
+    const { container: obsContainer } = render(() => (
+      <ObservabilityPanel
+        metrics={{
+          generatedAt: Date.now(),
+          summary: {
+            totalExecutions: 10,
+            completed: 10,
+            failed: 0,
+            expired: 0,
+            successRate: 1,
+            totalComputeMs: 1000,
+            avgMs: 100,
+            p50Ms: 90,
+            p95Ms: 140,
+            tasksPerMin: 5
+          },
+          devices: [
+            {
+              workerId: 'w-a',
+              workerName: 'Shared Mac',
+              platform: 'macos',
+              gpuRenderer: 'Apple M3 Max',
+              completed: 6,
+              failed: 0,
+              expired: 0,
+              successRate: 1,
+              totalComputeMs: 600,
+              avgMs: 100,
+              minMs: 80,
+              p50Ms: 90,
+              p95Ms: 130,
+              maxMs: 140,
+              shareOfWorkPct: 60,
+              tasksPerMin: 3,
+              firstSeenAt: Date.now() - 60_000,
+              lastActiveAt: Date.now()
+            },
+            {
+              workerId: 'w-b',
+              workerName: 'Shared Mac',
+              platform: 'macos',
+              gpuRenderer: 'Apple M3 Max',
+              completed: 4,
+              failed: 0,
+              expired: 0,
+              successRate: 1,
+              totalComputeMs: 400,
+              avgMs: 100,
+              minMs: 85,
+              p50Ms: 95,
+              p95Ms: 140,
+              maxMs: 150,
+              shareOfWorkPct: 40,
+              tasksPerMin: 2,
+              firstSeenAt: Date.now() - 60_000,
+              lastActiveAt: Date.now()
+            }
+          ],
+          executors: [],
+          timeline: [],
+          recent: []
+        }}
+        loading={false}
+        error={null}
+        range="24h"
+        onRangeChange={vi.fn()}
+        onRefresh={vi.fn()}
+        selectedWorkerId=""
+        onSelectWorker={vi.fn()}
+      />
+    ));
+
+    const legendItems = obsContainer.querySelectorAll('.tg-obs-legend-item');
+    expect(legendItems).toHaveLength(1);
+    expect(legendItems[0]!.textContent).toContain('Shared Mac');
+
+    const th = obsContainer.querySelector('.tg-obs-table thead th') as HTMLElement;
+    const td = obsContainer.querySelector('.tg-obs-table tbody td') as HTMLElement;
+    expect(th).toHaveClass('px-3', 'py-2.5');
+    expect(td).toHaveClass('px-3', 'py-2.5');
+  });
+
+  it('App hides Ctrl K shortcut button on mobile and wires CollapsibleDrawer + EnableGuide aria-controls/inert', () => {
+    globalThis.fetch = vi.fn(async () => new Response('{}', { status: 200 }));
+    const { container } = render(() => <App />);
+
+    const paletteBtn = screen.getByRole('button', { name: 'Open command palette' });
+    expect(paletteBtn).toHaveClass('hidden', 'sm:inline-flex');
+
+    const hwSummary = screen.getByText('Device Hardware').closest('summary') as HTMLElement;
+    const hwControlsId = hwSummary.getAttribute('aria-controls');
+    expect(hwControlsId).toBeTruthy();
+    const hwCollapse = container.querySelector(`#${hwControlsId}`) as HTMLElement;
+    expect(hwCollapse).toHaveAttribute('aria-hidden', 'true');
+    expect(hwCollapse).toHaveAttribute('inert');
+
+    const { container: hwGridContainer } = render(() => (
+      <HardwareGrid capabilities={{ ...MINIMAL_CAPS, platform: 'macos' }} />
+    ));
+    const guideSummary = hwGridContainer.querySelector(
+      'details.tg-enable-guide summary'
+    ) as HTMLElement;
+    const guideControlsId = guideSummary.getAttribute('aria-controls');
+    expect(guideControlsId).toBeTruthy();
+    const guideCollapse = hwGridContainer.querySelector(`#${guideControlsId}`) as HTMLElement;
+    expect(guideCollapse).toHaveAttribute('aria-hidden', 'true');
+    expect(guideCollapse).toHaveAttribute('inert');
   });
 });

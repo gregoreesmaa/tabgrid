@@ -1,4 +1,4 @@
-import { For, Show, createUniqueId } from 'solid-js';
+import { For, Show, createSignal, createUniqueId, onCleanup } from 'solid-js';
 import type { DeviceCapabilities } from '@tabgrid/protocol';
 import { formatBytes, formatGflops } from '../utils/format';
 import {
@@ -145,28 +145,133 @@ function isSafeHttpUrl(raw?: string): boolean {
   }
 }
 
+const GUIDE_COLLAPSE_MS = 240;
+
 function EnableGuide(props: { guide: EnableGuidance | null }) {
+  const [mountedOpen, setMountedOpen] = createSignal(false);
+  const [expanded, setExpanded] = createSignal(false);
+  const contentId = `${createUniqueId()}-guide-content`;
+  let rafId1: number | null = null;
+  let rafId2: number | null = null;
+  let closeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearTimers() {
+    if (rafId1 !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId1);
+      rafId1 = null;
+    }
+    if (rafId2 !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId2);
+      rafId2 = null;
+    }
+    if (closeTimer !== null) {
+      clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+  }
+
+  function prefersReducedMotion(): boolean {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  }
+
+  function handleSummaryClick(event: MouseEvent) {
+    event.preventDefault();
+    clearTimers();
+    if (!expanded()) {
+      setMountedOpen(true);
+      if (prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
+        setExpanded(true);
+      } else {
+        rafId1 = requestAnimationFrame(() => {
+          rafId1 = null;
+          rafId2 = requestAnimationFrame(() => {
+            rafId2 = null;
+            setExpanded(true);
+          });
+        });
+      }
+    } else {
+      setExpanded(false);
+      if (prefersReducedMotion()) {
+        setMountedOpen(false);
+      } else {
+        closeTimer = setTimeout(() => {
+          closeTimer = null;
+          setMountedOpen(false);
+        }, GUIDE_COLLAPSE_MS);
+      }
+    }
+  }
+
+  function handleToggle(event: Event) {
+    const el = event.currentTarget as HTMLDetailsElement;
+    if (el.open !== mountedOpen()) {
+      clearTimers();
+      setMountedOpen(el.open);
+      setExpanded(el.open);
+    }
+  }
+
+  onCleanup(clearTimers);
+
   return (
     <Show when={props.guide}>
       {(g) => (
-        <details class="tg-enable-guide mt-1 rounded-md border border-border bg-subtle/40 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted">
-          <summary class="cursor-pointer select-none font-medium text-ink/85 hover:text-ink transition-colors">
-            How to enable
+        <details
+          class="group tg-enable-guide mt-1 rounded-md border border-border bg-subtle/40 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted transition-colors duration-200 open:border-border-strong"
+          open={mountedOpen()}
+          onToggle={handleToggle}
+        >
+          <summary
+            class="flex cursor-pointer list-none select-none items-center gap-1.5 font-medium text-ink/85 hover:text-ink transition-colors [&::-webkit-details-marker]:hidden"
+            aria-expanded={expanded()}
+            aria-controls={contentId}
+            onClick={handleSummaryClick}
+          >
+            <svg
+              class={`h-3 w-3 shrink-0 text-dim transition-transform duration-200 ease-out ${
+                expanded() ? 'rotate-90' : 'group-open:rotate-90'
+              }`}
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M6 4l4 4-4 4" />
+            </svg>
+            <span>How to enable</span>
           </summary>
-          <p class="mt-1.5 mb-1 text-ink">{g().summary}</p>
-          <ul class="m-0 flex flex-col gap-0.5 pl-4 list-disc">
-            <For each={g().steps}>{(step) => <li>{step}</li>}</For>
-          </ul>
-          <Show when={isSafeHttpUrl(g().actionUrl) ? g().actionUrl : undefined}>
-            {(url) => (
-              <a
-                href={url()}
-                class="inline-flex items-center gap-1.5 mt-2 max-w-full break-all rounded-md border border-border bg-elevated px-2.5 py-1 text-xs font-medium text-ink hover:border-border-strong transition-colors"
-              >
-                {g().actionLabel ?? `Open ${url()}`} →
-              </a>
-            )}
-          </Show>
+          <div
+            id={contentId}
+            class="tg-collapse"
+            data-open={expanded() ? 'true' : 'false'}
+            aria-hidden={!expanded()}
+            {...({ 'attr:inert': !expanded() ? '' : undefined } as Record<string, string | undefined>)}
+          >
+            <div class="tg-collapse-inner">
+              <p class="mt-1.5 mb-1 text-ink">{g().summary}</p>
+              <ul class="m-0 flex flex-col gap-0.5 pl-4 list-disc">
+                <For each={g().steps}>{(step) => <li>{step}</li>}</For>
+              </ul>
+              <Show when={isSafeHttpUrl(g().actionUrl) ? g().actionUrl : undefined}>
+                {(url) => (
+                  <a
+                    href={url()}
+                    class="inline-flex items-center gap-1.5 mt-2 max-w-full break-all rounded-md border border-border bg-elevated px-2.5 py-1 text-xs font-medium text-ink hover:border-border-strong transition-colors"
+                  >
+                    {g().actionLabel ?? `Open ${url()}`} →
+                  </a>
+                )}
+              </Show>
+            </div>
+          </div>
         </details>
       )}
     </Show>
@@ -423,7 +528,7 @@ export function HardwareGrid(props: HardwareGridProps) {
                     aria-valuenow={diskMetrics().freePct}
                   >
                     <div
-                      class={`h-full rounded-full transition-all ${
+                      class={`tg-bar-smooth h-full rounded-full transition-all duration-300 ease-out ${
                         diskMetrics().freePct < 15 ? 'bg-err/85' : 'bg-ok/80'
                       }`}
                       style={{ width: `${diskMetrics().freePct}%` }}
@@ -512,7 +617,7 @@ export function HardwareGrid(props: HardwareGridProps) {
                     aria-valuenow={Math.round(flopsMetrics().cpuPct)}
                   >
                     <div
-                      class="h-full rounded-full bg-muted/75 transition-all"
+                      class="tg-bar-smooth h-full rounded-full bg-muted/75 transition-all duration-300 ease-out"
                       style={{ width: `${flopsMetrics().cpuPct}%` }}
                     />
                   </div>
@@ -531,7 +636,7 @@ export function HardwareGrid(props: HardwareGridProps) {
                     aria-valuenow={Math.round(flopsMetrics().gpuPct)}
                   >
                     <div
-                      class="h-full rounded-full bg-accent/80 transition-all"
+                      class="tg-bar-smooth h-full rounded-full bg-accent/80 transition-all duration-300 ease-out"
                       style={{ width: `${flopsMetrics().gpuPct}%` }}
                     />
                   </div>

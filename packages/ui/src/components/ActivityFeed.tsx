@@ -188,7 +188,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
           <For each={filtered()}>
             {(entry) => (
               <li
-                class={`tg-feed-item tg-feed-item--${entry.level} flex flex-wrap items-center gap-x-2.5 gap-y-1 px-3 py-2 text-xs transition-colors hover:bg-elevated/55 sm:flex-nowrap sm:px-3.5`}
+                class={`tg-feed-item tg-feed-item--${entry.level} tg-row-enter flex flex-wrap items-center gap-x-2.5 gap-y-1 px-3 py-2 text-xs transition-colors duration-200 hover:bg-elevated/55 sm:flex-nowrap sm:px-3.5`}
               >
                 <span
                   aria-hidden="true"
@@ -205,7 +205,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
                 <span class="inline-flex shrink-0 items-center rounded bg-subtle/80 px-1.5 py-0.5 font-mono text-[11px] text-muted">
                   {entry.source}
                 </span>
-                <span class="min-w-0 flex-1 break-words text-[13px] leading-snug text-ink/95">
+                <span class="min-w-0 grow shrink basis-full sm:basis-0 break-words text-[13px] leading-snug text-ink/95">
                   {entry.message}
                 </span>
               </li>

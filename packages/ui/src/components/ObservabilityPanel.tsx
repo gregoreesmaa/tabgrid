@@ -191,25 +191,32 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
     workerMeta().nameMap.get(workerId) ?? workerId.slice(0, 12);
 
   const legendWorkers = createMemo(() => {
-    const seen = new Set<string>();
+    const seenIds = new Set<string>();
+    const seenNames = new Set<string>();
     const items: Array<{ workerId: string; name: string; color: string }> = [];
     for (const dev of rankedDevices()) {
-      if (!seen.has(dev.workerId)) {
-        seen.add(dev.workerId);
+      const name = dev.workerName || dev.workerId;
+      const nameKey = name.trim().toLowerCase();
+      if (!seenIds.has(dev.workerId) && !seenNames.has(nameKey)) {
+        seenIds.add(dev.workerId);
+        seenNames.add(nameKey);
         items.push({
           workerId: dev.workerId,
-          name: dev.workerName || dev.workerId,
+          name,
           color: workerColor(dev.workerId)
         });
       }
     }
     for (const bucket of props.metrics?.timeline ?? []) {
       for (const [workerId] of getSafeByWorkerEntries(bucket)) {
-        if (!seen.has(workerId)) {
-          seen.add(workerId);
+        const name = workerLabel(workerId);
+        const nameKey = name.trim().toLowerCase();
+        if (!seenIds.has(workerId) && !seenNames.has(nameKey)) {
+          seenIds.add(workerId);
+          seenNames.add(nameKey);
           items.push({
             workerId,
-            name: workerLabel(workerId),
+            name,
             color: workerColor(workerId)
           });
         }
@@ -555,17 +562,17 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
           <div class="tg-obs-body mt-5 flex flex-col gap-6">
             {/* 4-Card KPI Strip */}
             <div class="tg-obs-kpis grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-              <div class="tg-obs-kpi rounded-xl border border-border/80 bg-elevated/40 p-4 sm:p-5">
+              <div class="tg-obs-kpi rounded-xl border border-border/80 bg-elevated/40 p-4 transition-all duration-300 ease-out hover:border-border-strong/80 hover:bg-elevated/55 sm:p-5">
                 <div class="text-[11px] font-medium uppercase tracking-[0.06em] text-muted">
                   Total Executions
                 </div>
-                <div class="mt-2 text-2xl font-semibold tracking-tight tabular-nums text-ink">
+                <div class="mt-2 text-2xl font-semibold tracking-tight tabular-nums text-ink transition-colors duration-300 ease-out">
                   {(Number.isFinite(snapshot()?.summary?.totalExecutions)
                     ? snapshot()!.summary!.totalExecutions
                     : 0
                   ).toLocaleString()}
                 </div>
-                <div class="tg-obs-kpi-sub mt-1.5 text-xs tabular-nums text-dim">
+                <div class="tg-obs-kpi-sub mt-1.5 text-xs tabular-nums text-dim transition-colors duration-300 ease-out">
                   {formatPercent(snapshot()?.summary?.successRate ?? 0)} success (
                   {Number.isFinite(snapshot()?.summary?.completed)
                     ? snapshot()!.summary!.completed
@@ -591,40 +598,40 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                 </div>
               </div>
 
-              <div class="tg-obs-kpi rounded-xl border border-border/80 bg-elevated/40 p-4 sm:p-5">
+              <div class="tg-obs-kpi rounded-xl border border-border/80 bg-elevated/40 p-4 transition-all duration-300 ease-out hover:border-border-strong/80 hover:bg-elevated/55 sm:p-5">
                 <div class="text-[11px] font-medium uppercase tracking-[0.06em] text-muted">
                   Total Compute Time
                 </div>
-                <div class="mt-2 text-2xl font-semibold tracking-tight tabular-nums text-ink">
+                <div class="mt-2 text-2xl font-semibold tracking-tight tabular-nums text-ink transition-colors duration-300 ease-out">
                   {formatDuration(snapshot()?.summary?.totalComputeMs ?? 0)}
                 </div>
-                <div class="tg-obs-kpi-sub mt-1.5 text-xs tabular-nums text-dim">
+                <div class="tg-obs-kpi-sub mt-1.5 text-xs tabular-nums text-dim transition-colors duration-300 ease-out">
                   Avg {formatDuration(snapshot()?.summary?.avgMs ?? 0)} / task
                 </div>
               </div>
 
-              <div class="tg-obs-kpi rounded-xl border border-border/80 bg-elevated/40 p-4 sm:p-5">
+              <div class="tg-obs-kpi rounded-xl border border-border/80 bg-elevated/40 p-4 transition-all duration-300 ease-out hover:border-border-strong/80 hover:bg-elevated/55 sm:p-5">
                 <div class="text-[11px] font-medium uppercase tracking-[0.06em] text-muted">
                   Median / P95 Speed
                 </div>
-                <div class="mt-2 text-xl font-semibold tracking-tight tabular-nums text-ink">
+                <div class="mt-2 text-xl font-semibold tracking-tight tabular-nums text-ink transition-colors duration-300 ease-out">
                   {formatDuration(snapshot()?.summary?.p50Ms ?? 0)} /{' '}
                   {formatDuration(snapshot()?.summary?.p95Ms ?? 0)}
                 </div>
-                <div class="tg-obs-kpi-sub mt-1.5 text-xs text-dim">
+                <div class="tg-obs-kpi-sub mt-1.5 text-xs text-dim transition-colors duration-300 ease-out">
                   P50 / P95 execution latency
                 </div>
               </div>
 
-              <div class="tg-obs-kpi rounded-xl border border-border/80 bg-elevated/40 p-4 sm:p-5">
+              <div class="tg-obs-kpi rounded-xl border border-border/80 bg-elevated/40 p-4 transition-all duration-300 ease-out hover:border-border-strong/80 hover:bg-elevated/55 sm:p-5">
                 <div class="text-[11px] font-medium uppercase tracking-[0.06em] text-muted">
                   Throughput
                 </div>
-                <div class="mt-2 text-2xl font-semibold tracking-tight tabular-nums text-ink">
+                <div class="mt-2 text-2xl font-semibold tracking-tight tabular-nums text-ink transition-colors duration-300 ease-out">
                   {formatRate(snapshot()?.summary?.tasksPerMin ?? 0)}{' '}
                   <span class="text-sm font-normal text-muted">/min</span>
                 </div>
-                <div class="tg-obs-kpi-sub mt-1.5 text-xs tabular-nums text-dim">
+                <div class="tg-obs-kpi-sub mt-1.5 text-xs tabular-nums text-dim transition-colors duration-300 ease-out">
                   {rankedDevices().length}{' '}
                   {rankedDevices().length === 1 ? 'device' : 'devices'} contributed
                 </div>
@@ -730,6 +737,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                           <g class="tg-obs-bar-group">
                             <Show when={isHovered()}>
                               <rect
+                                class="transition-all duration-300 ease-out"
                                 x={bar.slotX}
                                 y={CHART_PAD_TOP}
                                 width={bar.slotW}
@@ -743,7 +751,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                             <For each={bar.segments}>
                               {(seg) => (
                                 <rect
-                                  class="tg-obs-bar-segment transition-opacity duration-150"
+                                  class="tg-obs-bar-segment transition-all duration-300 ease-out"
                                   x={bar.barX}
                                   y={seg.y}
                                   width={bar.barW}
@@ -762,7 +770,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
 
                             <Show when={bar.bucket.failed > 0}>
                               <circle
-                                class="tg-obs-marker-failed"
+                                class="tg-obs-marker-failed transition-all duration-300 ease-out"
                                 cx={bar.centerX}
                                 cy={Math.max(CHART_PAD_TOP - 6, bar.topY - 7)}
                                 r="3"
@@ -774,7 +782,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
 
                             <Show when={bar.bucket.expired > 0}>
                               <rect
-                                class="tg-obs-marker-expired"
+                                class="tg-obs-marker-expired transition-all duration-300 ease-out"
                                 x={bar.centerX - 2.75 + (bar.bucket.failed > 0 ? 8 : 0)}
                                 y={Math.max(CHART_PAD_TOP - 8.75, bar.topY - 9.75)}
                                 width="5.5"
@@ -940,14 +948,14 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                   <table class="tg-obs-table w-full border-collapse text-left text-xs">
                     <thead>
                       <tr class="border-b border-border/80 bg-subtle/50 text-[10.5px] font-medium uppercase tracking-[0.06em] text-dim">
-                        <th class="px-4 py-2.5">#</th>
-                        <th class="px-4 py-2.5">Device</th>
-                        <th class="min-w-[156px] px-4 py-2.5">Work Share</th>
-                        <th class="whitespace-nowrap px-4 py-2.5">Done / Fail / Exp</th>
-                        <th class="whitespace-nowrap px-4 py-2.5">Avg / P50 / P95</th>
-                        <th class="whitespace-nowrap px-4 py-2.5">Compute Time</th>
-                        <th class="whitespace-nowrap px-4 py-2.5">Tasks/min</th>
-                        <th class="whitespace-nowrap px-4 py-2.5">Last Active</th>
+                        <th class="px-3 py-2.5">#</th>
+                        <th class="px-3 py-2.5">Device</th>
+                        <th class="min-w-[128px] px-3 py-2.5">Work Share</th>
+                        <th class="whitespace-nowrap px-3 py-2.5">Done / Fail / Exp</th>
+                        <th class="whitespace-nowrap px-3 py-2.5">Avg / P50 / P95</th>
+                        <th class="whitespace-nowrap px-3 py-2.5">Compute Time</th>
+                        <th class="whitespace-nowrap px-3 py-2.5">Tasks/min</th>
+                        <th class="whitespace-nowrap px-3 py-2.5">Last Active</th>
                       </tr>
                     </thead>
                     <tbody class="divide-y divide-border/60">
@@ -975,10 +983,10 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                 }
                               }}
                             >
-                              <td class="px-4 py-3 font-mono tabular-nums text-dim">
+                              <td class="px-3 py-2.5 font-mono tabular-nums text-dim">
                                 {idx() + 1}
                               </td>
-                              <td class="px-4 py-3">
+                              <td class="px-3 py-2.5">
                                 <div class="flex items-center gap-2 font-medium text-ink">
                                   <span
                                     class="size-2 shrink-0 rounded-[2px]"
@@ -995,11 +1003,11 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                   </Show>
                                 </div>
                               </td>
-                              <td class="min-w-[156px] px-4 py-3">
+                              <td class="min-w-[128px] px-3 py-2.5">
                                 <div class="tg-obs-share-row flex items-center gap-2.5">
                                   <div class="tg-obs-share-bar h-1.5 flex-1 overflow-hidden rounded-full bg-subtle">
                                     <div
-                                      class="h-full rounded-full transition-all duration-300 ease-out"
+                                      class="tg-bar-smooth h-full rounded-full transition-all duration-300 ease-out"
                                       style={{
                                         width: `${sharePct()}%`,
                                         background: workerColor(device.workerId)
@@ -1011,7 +1019,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                   </span>
                                 </div>
                               </td>
-                              <td class="whitespace-nowrap px-4 py-3 font-mono tabular-nums text-dim">
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-dim">
                                 <span class="font-medium text-ok">
                                   {Number.isFinite(device.completed) ? device.completed : 0}
                                 </span>
@@ -1036,17 +1044,17 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                   {Number.isFinite(device.expired) ? device.expired : 0}
                                 </span>
                               </td>
-                              <td class="whitespace-nowrap px-4 py-3 font-mono tabular-nums text-ink">
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-ink">
                                 {formatDuration(device.avgMs)} / {formatDuration(device.p50Ms)} /{' '}
                                 {formatDuration(device.p95Ms)}
                               </td>
-                              <td class="whitespace-nowrap px-4 py-3 font-mono tabular-nums text-ink">
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-ink">
                                 {formatDuration(device.totalComputeMs)}
                               </td>
-                              <td class="whitespace-nowrap px-4 py-3 font-mono tabular-nums text-ink">
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-ink">
                                 {formatRate(device.tasksPerMin)}
                               </td>
-                              <td class="whitespace-nowrap px-4 py-3 font-mono text-muted">
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono text-muted">
                                 {formatRelativeTime(device.lastActiveAt)}
                               </td>
                             </tr>
@@ -1068,7 +1076,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                     const total = () => exec.completed + exec.failed + exec.expired;
                     return (
                       <div
-                        class={`tg-obs-executor-pill flex flex-col gap-1.5 rounded-xl border p-3.5 transition-colors ${
+                        class={`tg-obs-executor-pill flex flex-col gap-1.5 rounded-xl border p-3.5 transition-all duration-300 ease-out ${
                           total() > 0
                             ? 'active border-border/80 bg-elevated/45'
                             : 'muted border-border/60 bg-elevated/20 opacity-60'
@@ -1190,7 +1198,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                         <For each={filteredRecent()}>
                           {(rec) => (
                             <tr
-                              class="tg-obs-ledger-row transition-colors hover:bg-elevated/55"
+                              class="tg-obs-ledger-row tg-row-enter transition-colors duration-200 ease-out hover:bg-elevated/55"
                               title={rec.error || undefined}
                             >
                               <td class="whitespace-nowrap px-4 py-2.5 font-mono tabular-nums text-dim">
