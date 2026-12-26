@@ -490,9 +490,13 @@ export class VolunteerNode {
     this.setState('subscribing');
 
     // Start wake lock synchronously BEFORE any await to preserve iOS/iPadOS user gesture.
-    const wakeLockPromise = this.useWakeLock ? this.tryEnableWakeLock() : undefined;
+    // Do NOT await this before transitioning to 'running': registration and task claiming
+    // must never be blocked by screen wake-lock or media autoplay promises.
+    if (this.useWakeLock) {
+      void this.tryEnableWakeLock();
+    }
 
-    const promise = this.performSubscribe(wakeLockPromise).finally(() => {
+    const promise = this.performSubscribe(this.useWakeLock).finally(() => {
       if (this.subscribePromise === promise) {
         this.subscribePromise = null;
       }
@@ -768,7 +772,7 @@ export class VolunteerNode {
     return nextCaps;
   }
 
-  private async performSubscribe(wakeLockPromise?: Promise<void>): Promise<WorkerRecord> {
+  private async performSubscribe(startedWakeLock = false): Promise<WorkerRecord> {
     const epoch = ++this.subscribeEpoch;
     const isStale = (): boolean =>
       this.stopRequested || this.subscribeEpoch !== epoch;
@@ -787,8 +791,8 @@ export class VolunteerNode {
         this.lastError = msg;
         this.setState('error');
         this.recordActivity('error', `Capability probe failed: ${msg}`, { error: msg });
-        if (wakeLockPromise) {
-          await this.wakeLock.disable().catch(() => {});
+        if (startedWakeLock) {
+          void this.wakeLock.disable().catch(() => {});
         }
       }
       throw err;
@@ -822,8 +826,8 @@ export class VolunteerNode {
         this.lastError = msg;
         this.setState('error');
         this.recordActivity('error', `Worker registration failed: ${msg}`, { error: msg });
-        if (wakeLockPromise) {
-          await this.wakeLock.disable().catch(() => {});
+        if (startedWakeLock) {
+          void this.wakeLock.disable().catch(() => {});
         }
       }
       throw err;
@@ -833,23 +837,12 @@ export class VolunteerNode {
       if (!isSupersededByLiveWorker(worker.id)) {
         await this.safeSetOffline(worker.id);
       }
+      if (this.stopRequested || this.state === 'idle') {
+        void this.wakeLock.disable().catch(() => {});
+      }
       if (this.subscribeEpoch === epoch && this.state !== 'idle') {
         this.worker = null;
         this.setState('idle');
-      }
-      return worker;
-    }
-
-    if (wakeLockPromise && !this.pausedIntent) {
-      await wakeLockPromise;
-    }
-
-    if (isStale()) {
-      if (!isSupersededByLiveWorker(worker.id)) {
-        await this.safeSetOffline(worker.id);
-      }
-      if (this.stopRequested || this.state === 'idle') {
-        await this.wakeLock.disable().catch(() => {});
       }
       return worker;
     }

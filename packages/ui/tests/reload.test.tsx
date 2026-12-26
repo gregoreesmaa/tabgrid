@@ -1244,4 +1244,166 @@ describe('index.html inline boot-failure self-healing watchdog', () => {
     await store.stop();
     expect(store.toasts().length).toBe(toastsBefore);
   });
+
+  it('polls /api/health while stuck in subscribing, reports 20s timeout diagnostic, and reloads with autoResubscribe=1 on newer buildVersion', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    installMockEventSource();
+    const navigateTo = vi.fn();
+    let healthVersion = '0.1.0-v1';
+    const healthCalls: string[] = [];
+    const diagBodies: Array<Record<string, unknown>> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      if (url.includes('/api/health?_t=')) {
+        healthCalls.push(url);
+        expect(init?.cache).toBe('no-store');
+        return new Response(JSON.stringify({ ok: true, buildVersion: healthVersion }), {
+          status: 200
+        });
+      }
+      if (url.endsWith('/api/diagnostics')) {
+        if (init?.body) {
+          diagBodies.push(JSON.parse(String(init.body)));
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    vi.spyOn(VolunteerNode.prototype, 'subscribe').mockImplementation(function (this: VolunteerNode) {
+      // Transition node into 'subscribing' and never settle (simulates iOS Safari hang).
+      (this as unknown as { setState: (s: string) => void }).setState('subscribing');
+      return new Promise<WorkerRecord>(() => {});
+    });
+    vi.spyOn(VolunteerNode.prototype, 'drainAndStop').mockResolvedValue(undefined);
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo
+    });
+
+    await store.init();
+    await flushAsync();
+
+    // Start subscribing (hangs forever in 'subscribing').
+    void store.subscribe();
+    expect(store.nodeStatus()).toBe('subscribing');
+
+    // First /api/health poll at 10s returns same buildVersion -> no reload, no timeout diagnostic yet.
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushAsync();
+    expect(healthCalls).toHaveLength(1);
+    expect(navigateTo).not.toHaveBeenCalled();
+    expect(diagBodies.some((d) => d.category === 'worker_error')).toBe(false);
+
+    // At 20s, subscribing-stuck timeout emits worker_error diagnostic, and 2nd health poll sees new buildVersion.
+    healthVersion = '0.1.0-v2';
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushAsync();
+
+    expect(diagBodies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          source: 'engine',
+          level: 'error',
+          category: 'worker_error',
+          message: 'Subscribe timed out after 20s'
+        })
+      ])
+    );
+    expect(healthCalls).toHaveLength(2);
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBe('1');
+    expect(window.sessionStorage.getItem(PENDING_RELOAD_FROM_KEY)).toBe('0.1.0-v1');
+    expect(navigateTo).toHaveBeenCalledTimes(1);
+    expect(new URL(String(navigateTo.mock.calls[0]?.[0])).searchParams.get('_v')).toMatch(/^\d+$/);
+
+    await store.dispose();
+  });
+
+  it('polls /api/health while in error state, triggers cache-busted reload on newer buildVersion, and cleans up timers on dispose()', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    installMockEventSource();
+    const navigateTo = vi.fn();
+    let healthVersion = '0.1.0-v1';
+    const healthCalls: string[] = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      if (url.includes('/api/health?_t=')) {
+        healthCalls.push(url);
+        expect(init?.cache).toBe('no-store');
+        return new Response(JSON.stringify({ ok: true, buildVersion: healthVersion }), {
+          status: 200
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    vi.spyOn(VolunteerNode.prototype, 'subscribe').mockRejectedValue(new Error('boom'));
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo
+    });
+
+    await store.init();
+    await flushAsync();
+    await store.subscribe();
+    expect(store.nodeStatus()).toBe('error');
+
+    // Poll at 10s sees same version -> no reload.
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushAsync();
+    expect(healthCalls).toHaveLength(1);
+    expect(navigateTo).not.toHaveBeenCalled();
+
+    // Poll at 20s sees newer buildVersion -> triggers cache-busted reload.
+    healthVersion = '0.1.0-v2';
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushAsync();
+    expect(healthCalls).toHaveLength(2);
+    expect(navigateTo).toHaveBeenCalledTimes(1);
+    expect(new URL(String(navigateTo.mock.calls[0]?.[0])).searchParams.get('_v')).toMatch(/^\d+$/);
+
+    await store.dispose();
+
+    // Verify dispose() stops timers cleanly for a fresh error-state store.
+    const healthCalls2: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      if (url.includes('/api/health?_t=')) {
+        healthCalls2.push(url);
+        return new Response(JSON.stringify({ ok: true, buildVersion: '0.1.0-v2' }), {
+          status: 200
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const store2 = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo: vi.fn()
+    });
+    await store2.init();
+    await flushAsync();
+    await store2.subscribe();
+    expect(store2.nodeStatus()).toBe('error');
+    await store2.dispose();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushAsync();
+    expect(healthCalls2).toHaveLength(0);
+  });
 });

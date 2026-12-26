@@ -995,6 +995,7 @@ describe('WakeLockManager', () => {
     docTarget.dispatch('visibilitychange');
     await Promise.resolve();
     await Promise.resolve();
+    await Promise.resolve();
     expect(request).toHaveBeenCalledTimes(2);
     expect(mgr.isActive()).toBe(true);
 
@@ -1117,6 +1118,7 @@ describe('WakeLockManager', () => {
     // Mark s1 released without dispatching yet, then re-acquire s2 on visibilitychange.
     s1.released = true;
     docTarget.dispatch('visibilitychange');
+    await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
 
@@ -1644,6 +1646,182 @@ describe('WakeLockManager', () => {
       webLock: false
     });
     await mgr.disable();
+  });
+
+  it('does not hang enable() when audioCtx.resume() never resolves and arms gesture retry', async () => {
+    vi.useFakeTimers();
+
+    const winTarget = createMockEventTarget();
+    const audioTarget = createMockEventTarget();
+    const audioCtx = {
+      state: 'suspended',
+      sampleRate: 44_100,
+      destination: {},
+      createBuffer: vi.fn(() => ({})),
+      createBufferSource: vi.fn(() => ({
+        buffer: null,
+        loop: false,
+        connect: vi.fn(),
+        start: vi.fn(),
+        stop: vi.fn(),
+        disconnect: vi.fn()
+      })),
+      createGain: vi.fn(() => ({
+        gain: { value: 1 },
+        connect: vi.fn(),
+        disconnect: vi.fn()
+      })),
+      // Simulate iOS Safari returning a never-settling resume() promise without a user gesture.
+      resume: vi.fn(() => new Promise<void>(() => {})),
+      close: vi.fn(async () => {
+        audioCtx.state = 'closed';
+      }),
+      addEventListener: audioTarget.addEventListener,
+      removeEventListener: audioTarget.removeEventListener
+    };
+    const MockAudioContext = vi.fn(function () {
+      return audioCtx;
+    });
+
+    setMockWindow({
+      AudioContext: MockAudioContext,
+      addEventListener: winTarget.addEventListener,
+      removeEventListener: winTarget.removeEventListener
+    });
+    setMockNavigator({
+      wakeLock: { request: vi.fn().mockRejectedValue(new Error('NotAllowedError')) }
+    });
+
+    const mgr = new WakeLockManager();
+    let settled = false;
+    const enablePromise = mgr.enable().then((active) => {
+      settled = true;
+      return active;
+    });
+
+    // Still pending just before 1500ms timeout.
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(settled).toBe(false);
+
+    // Settles at 1500ms with active=false and gesture retry armed.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await enablePromise).toBe(false);
+    expect(settled).toBe(true);
+    expect(mgr.isActive()).toBe(false);
+    expect(mgr.getNeedsGesture()).toBe(true);
+    expect(mgr.getState().layers).toEqual({
+      native: false,
+      video: false,
+      audio: false,
+      webLock: false
+    });
+    expect(winTarget.listenerCount('pointerdown')).toBe(1);
+    expect(winTarget.listenerCount('touchstart')).toBe(1);
+    expect(winTarget.listenerCount('keydown')).toBe(1);
+
+    await mgr.disable();
+  });
+
+  it('settles enable() within 1500ms when wakeLock.request() and video.play() never resolve, and keeps native success if only audio hangs', async () => {
+    vi.useFakeTimers();
+
+    const winTarget = createMockEventTarget();
+    const video = {
+      src: '',
+      muted: false,
+      loop: false,
+      playsInline: false,
+      width: 0,
+      height: 0,
+      paused: true,
+      style: { cssText: '' },
+      setAttribute: vi.fn(),
+      play: vi.fn(() => new Promise<void>(() => {})),
+      pause: vi.fn(),
+      load: vi.fn(),
+      remove: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    };
+    setMockDocument({
+      visibilityState: 'visible',
+      body: { appendChild: vi.fn() },
+      createElement: vi.fn(() => video),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    });
+    setMockWindow({
+      addEventListener: winTarget.addEventListener,
+      removeEventListener: winTarget.removeEventListener
+    });
+    setMockNavigator({
+      wakeLock: { request: vi.fn(() => new Promise(() => {})) }
+    });
+
+    const mgr1 = new WakeLockManager();
+    const p1 = mgr1.enable();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await p1).toBe(false);
+    expect(mgr1.getNeedsGesture()).toBe(true);
+    expect(video.remove).toHaveBeenCalledTimes(1);
+    await mgr1.disable();
+
+    // When native wakeLock succeeds while audioCtx.resume() hangs, active=true and needsGesture=false.
+    const audioCtx = {
+      state: 'suspended',
+      sampleRate: 44_100,
+      destination: {},
+      createBuffer: vi.fn(() => ({})),
+      createBufferSource: vi.fn(() => ({
+        buffer: null,
+        loop: false,
+        connect: vi.fn(),
+        start: vi.fn(),
+        stop: vi.fn(),
+        disconnect: vi.fn()
+      })),
+      createGain: vi.fn(() => ({
+        gain: { value: 1 },
+        connect: vi.fn(),
+        disconnect: vi.fn()
+      })),
+      resume: vi.fn(() => new Promise<void>(() => {})),
+      close: vi.fn(async () => {}),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    };
+    setMockDocument(undefined);
+    setMockWindow({
+      AudioContext: vi.fn(function () {
+        return audioCtx;
+      }),
+      addEventListener: winTarget.addEventListener,
+      removeEventListener: winTarget.removeEventListener
+    });
+    setMockNavigator({
+      wakeLock: {
+        request: vi.fn().mockResolvedValue({
+          released: false,
+          release: vi.fn().mockResolvedValue(undefined),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn()
+        })
+      }
+    });
+
+    const mgr2 = new WakeLockManager();
+    const p2 = mgr2.enable();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await p2).toBe(true);
+    expect(mgr2.isActive()).toBe(true);
+    expect(mgr2.getNeedsGesture()).toBe(false);
+    expect(mgr2.getState().layers).toEqual({
+      native: true,
+      video: false,
+      audio: false,
+      webLock: false
+    });
+    await mgr2.disable();
   });
 });
 

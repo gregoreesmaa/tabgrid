@@ -2595,6 +2595,36 @@ describe('VolunteerNode', () => {
     await flushMicrotasks();
     expect(mock.setOffline).toHaveBeenCalledWith('w-err');
   });
+
+  it('resolves subscribe() immediately into running even if wakeLock.enable() never settles', async () => {
+    const mock = createMockClient([]);
+    const wakeLock = {
+      enable: vi.fn(() => new Promise<boolean>(() => {})),
+      disable: vi.fn(async () => {}),
+      isActive: () => false
+    };
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      wakeLock: wakeLock as unknown as never,
+      useWakeLock: true,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry()
+    });
+
+    const subPromise = node.subscribe();
+    // Must still start wakeLock.enable() synchronously to preserve user gesture.
+    expect(wakeLock.enable).toHaveBeenCalledTimes(1);
+
+    const worker = await subPromise;
+    await flushMicrotasks();
+    expect(worker.id).toBe('w-1');
+    expect(node.getState()).toBe('running');
+    expect(mock.claimTask).toHaveBeenCalled();
+
+    await node.stopNow();
+    expect(wakeLock.disable).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('GridClient new resilience endpoints', () => {

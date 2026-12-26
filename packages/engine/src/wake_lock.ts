@@ -106,6 +106,35 @@ const HIDDEN_VIDEO_STYLE =
   'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0.001;pointer-events:none';
 const WEB_LOCK_NAME = 'tabgrid-active-worker';
 const WATCHDOG_INTERVAL_MS = 15_000;
+const LAYER_REQUEST_TIMEOUT_MS = 1_500;
+
+class LayerTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`Wake lock layer timed out after ${ms}ms`);
+    this.name = 'LayerTimeoutError';
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new LayerTimeoutError(ms));
+    }, ms);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 function getAudioContextConstructor(): AudioContextConstructor | null {
   const g = globalThis as {
@@ -702,9 +731,15 @@ export class WakeLockManager {
     const promise = (async (): Promise<boolean> => {
       try {
         const [nativeResult, videoResult, audioResult] = await Promise.allSettled([
-          nativeAttempted && nativePromise ? Promise.resolve(nativePromise) : Promise.resolve(null),
-          videoAttempted && !videoSyncFailed ? Promise.resolve(videoPromise) : Promise.resolve(undefined),
-          audioAttempted && !audioSyncFailed ? Promise.resolve(audioPromise) : Promise.resolve(undefined)
+          nativeAttempted && nativePromise
+            ? withTimeout(Promise.resolve(nativePromise), LAYER_REQUEST_TIMEOUT_MS)
+            : Promise.resolve(null),
+          videoAttempted && !videoSyncFailed
+            ? withTimeout(Promise.resolve(videoPromise), LAYER_REQUEST_TIMEOUT_MS)
+            : Promise.resolve(undefined),
+          audioAttempted && !audioSyncFailed
+            ? withTimeout(Promise.resolve(audioPromise), LAYER_REQUEST_TIMEOUT_MS)
+            : Promise.resolve(undefined)
         ]);
 
         const sentinel: WakeLockSentinelLike | null =
@@ -725,11 +760,14 @@ export class WakeLockManager {
         if (audioAttempted) {
           audioOk =
             !audioSyncFailed &&
-            audioResult.status === 'fulfilled' &&
             activeAudioCtx !== null &&
-            activeAudioCtx.state !== 'suspended' &&
-            activeAudioCtx.state !== 'interrupted' &&
-            activeAudioCtx.state !== 'closed';
+            ((audioResult.status === 'fulfilled' &&
+              activeAudioCtx.state !== 'suspended' &&
+              activeAudioCtx.state !== 'interrupted' &&
+              activeAudioCtx.state !== 'closed') ||
+              (audioResult.status === 'rejected' &&
+                audioResult.reason instanceof LayerTimeoutError &&
+                activeAudioCtx.state === 'running'));
         }
 
         if (!this.enabled || this.acquireEpoch !== epoch) {

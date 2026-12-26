@@ -248,6 +248,8 @@ export interface GridStoreOptions {
 }
 
 const DEFAULT_RELOAD_DRAIN_TIMEOUT_MS = 3_000;
+const STUCK_HEALTH_POLL_INTERVAL_MS = 10_000;
+const SUBSCRIBE_STUCK_TIMEOUT_MS = 20_000;
 
 interface TabgridBootWindow extends Window {
   __TABGRID_BOOT_OK__?: (buildVersion?: string) => void;
@@ -294,7 +296,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   );
   const [probing, setProbing] = createSignal(false);
   const [benchmarking, setBenchmarking] = createSignal(false);
-  const [nodeStatus, setNodeStatus] = createSignal<NodeLifecycleState>('idle');
+  const [nodeStatus, setNodeStatusRaw] = createSignal<NodeLifecycleState>('idle');
   const [workerId, setWorkerId] = createSignal<string | null>(null);
   const [deviceName, setDeviceNameSignal] = createSignal(
     safeStorageGet(STORAGE_KEY_NAME) ?? ''
@@ -366,7 +368,123 @@ export function createGridStore(options: GridStoreOptions = {}) {
   let switchingCoordinator = false;
   let switchSeq = 0;
   let initialProbePromise: Promise<void> | null = null;
+  let healthPollTimer: ReturnType<typeof setInterval> | null = null;
+  let healthPollInFlight = false;
+  let subscribeStuckTimer: ReturnType<typeof setTimeout> | null = null;
+  let subscribeStuckReported = false;
   const reloadDrainTimeoutMs = options.reloadDrainTimeoutMs ?? DEFAULT_RELOAD_DRAIN_TIMEOUT_MS;
+
+  function stopHealthPollTimer(): void {
+    if (healthPollTimer !== null) {
+      clearInterval(healthPollTimer);
+      healthPollTimer = null;
+    }
+  }
+
+  function stopSubscribeStuckTimer(): void {
+    if (subscribeStuckTimer !== null) {
+      clearTimeout(subscribeStuckTimer);
+      subscribeStuckTimer = null;
+    }
+    subscribeStuckReported = false;
+  }
+
+  async function checkBuildVersionWhileStuck(): Promise<void> {
+    if (disposed || isReloading || healthPollInFlight) {
+      return;
+    }
+    const status = nodeStatus();
+    if (status !== 'subscribing' && status !== 'error') {
+      stopHealthPollTimer();
+      return;
+    }
+    if (typeof fetch !== 'function') {
+      return;
+    }
+    const polledUrl = coordinatorUrl();
+    healthPollInFlight = true;
+    try {
+      const res = await fetch(`${polledUrl}/api/health?_t=${Date.now()}`, {
+        cache: 'no-store'
+      });
+      if (!res.ok || disposed || isReloading || coordinatorUrl() !== polledUrl) {
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as { buildVersion?: unknown } | null;
+      if (disposed || isReloading || coordinatorUrl() !== polledUrl) {
+        return;
+      }
+      const currentStatus = nodeStatus();
+      if (currentStatus !== 'subscribing' && currentStatus !== 'error') {
+        return;
+      }
+      const nextVersion =
+        typeof data?.buildVersion === 'string' && data.buildVersion.trim().length > 0
+          ? data.buildVersion.trim()
+          : undefined;
+      if (!nextVersion) {
+        return;
+      }
+      if (knownBuildVersion && nextVersion !== knownBuildVersion) {
+        const forceAutoResubscribe = currentStatus === 'subscribing' || shouldAutoResubscribe;
+        void triggerGracefulReload(
+          `update-during-subscribing: ${knownBuildVersion} -> ${nextVersion}`,
+          { forceAutoResubscribe }
+        );
+      } else if (!knownBuildVersion) {
+        knownBuildVersion = nextVersion;
+      }
+    } catch {
+      // Ignore transient health poll failures; next interval will retry.
+    } finally {
+      healthPollInFlight = false;
+    }
+  }
+
+  function syncSafeguardTimers(status: NodeLifecycleState): void {
+    if (disposed) {
+      stopHealthPollTimer();
+      stopSubscribeStuckTimer();
+      return;
+    }
+
+    if (status === 'subscribing' || status === 'error') {
+      if (healthPollTimer === null) {
+        healthPollTimer = setInterval(() => {
+          void checkBuildVersionWhileStuck();
+        }, STUCK_HEALTH_POLL_INTERVAL_MS);
+      }
+    } else {
+      stopHealthPollTimer();
+    }
+
+    if (status === 'subscribing') {
+      if (subscribeStuckTimer === null && !subscribeStuckReported) {
+        subscribeStuckTimer = setTimeout(() => {
+          subscribeStuckTimer = null;
+          if (disposed || subscribeStuckReported || nodeStatus() !== 'subscribing') {
+            return;
+          }
+          subscribeStuckReported = true;
+          pushActivity('error', 'worker', 'Subscribe timed out after 20s');
+          reportClientDiagnostic(coordinatorUrl(), {
+            source: 'engine',
+            level: 'error',
+            category: 'worker_error',
+            message: 'Subscribe timed out after 20s',
+            ...(workerId() ? { workerId: workerId()! } : {})
+          });
+        }, SUBSCRIBE_STUCK_TIMEOUT_MS);
+      }
+    } else {
+      stopSubscribeStuckTimer();
+    }
+  }
+
+  function setNodeStatus(next: NodeLifecycleState): void {
+    setNodeStatusRaw(next);
+    syncSafeguardTimers(next);
+  }
   const navigateTo =
     options.navigateTo ??
     ((url: string) => {
@@ -598,11 +716,16 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
   }
 
-  async function triggerGracefulReload(reason?: string): Promise<void> {
+  async function triggerGracefulReload(
+    reason?: string,
+    opts?: { forceAutoResubscribe?: boolean }
+  ): Promise<void> {
     if (isReloading || disposed) {
       return;
     }
     isReloading = true;
+    stopHealthPollTimer();
+    stopSubscribeStuckTimer();
 
     const isUserDraining = drainingNode !== null && node === null;
     const targetNode = node ?? drainingNode;
@@ -610,7 +733,8 @@ export function createGridStore(options: GridStoreOptions = {}) {
     const nodeState = targetNode?.getState?.();
     const wasSubscribed =
       !isUserDraining &&
-      ((status !== 'idle' && status !== 'error') ||
+      (Boolean(opts?.forceAutoResubscribe) ||
+        (status !== 'idle' && status !== 'error') ||
         (Boolean(node) && nodeState !== 'idle' && nodeState !== 'error'));
 
     markReloadPending({
@@ -1123,6 +1247,8 @@ export function createGridStore(options: GridStoreOptions = {}) {
     disposed = true;
     autoResubscribeCancelled = true;
     setWakeLockNeedsGesture(false);
+    stopHealthPollTimer();
+    stopSubscribeStuckTimer();
     clearAllToastTimers();
     if (cleanupErrorCapture) {
       cleanupErrorCapture();
