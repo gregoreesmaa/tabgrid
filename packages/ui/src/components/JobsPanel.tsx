@@ -1,4 +1,4 @@
-import { For, Show, createSignal } from 'solid-js';
+import { For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
 import type { JobRecord, TaskRecord } from '@tabgrid/protocol';
 import {
   formatDuration,
@@ -33,12 +33,121 @@ function jobBadgeClass(status: JobRecord['status']): string {
   }
 }
 
-function jobDurationMs(job: JobRecord): number | undefined {
+function formatEtaLabel(etaMs: number): string {
+  if (etaMs < 1000) {
+    return '~<1s left';
+  }
+  if (etaMs < 60_000) {
+    return `~${Math.ceil(etaMs / 1000)}s left`;
+  }
+  if (etaMs < 3_600_000) {
+    const mins = Math.floor(etaMs / 60_000);
+    const secs = Math.round((etaMs % 60_000) / 1000);
+    if (secs === 60) {
+      return `~${mins + 1}m left`;
+    }
+    return secs > 0 ? `~${mins}m ${secs}s left` : `~${mins}m left`;
+  }
+  const hours = Math.floor(etaMs / 3_600_000);
+  const mins = Math.round((etaMs % 3_600_000) / 60_000);
+  if (mins === 60) {
+    return `~${hours + 1}h left`;
+  }
+  return mins > 0 ? `~${hours}h ${mins}m left` : `~${hours}h left`;
+}
+
+function computeJobRateEta(
+  job: JobRecord,
+  nowMs: number
+): { label: string; title: string } | null {
+  if (
+    job.status !== 'running' ||
+    job.completedTasks <= 0 ||
+    job.totalTasks <= job.completedTasks
+  ) {
+    return null;
+  }
+  const elapsedMs = Math.max(1, nowMs - job.createdAt);
+  const ratePerMs = job.completedTasks / elapsedMs;
+  if (!Number.isFinite(ratePerMs) || ratePerMs <= 0) {
+    return null;
+  }
+  const remaining = job.totalTasks - job.completedTasks;
+  const etaMs = remaining / ratePerMs;
+  const tasksPerSec = ratePerMs * 1000;
+  const rateLabel =
+    tasksPerSec >= 1
+      ? `${tasksPerSec >= 10 ? Math.round(tasksPerSec) : tasksPerSec.toFixed(1)}/s`
+      : `${tasksPerSec * 60 >= 10 ? Math.round(tasksPerSec * 60) : (tasksPerSec * 60).toFixed(1)}/min`;
+  const etaLabel = formatEtaLabel(etaMs);
+  return {
+    label: `${rateLabel} · ${etaLabel}`,
+    title: `Estimated from ${job.completedTasks} of ${job.totalTasks} tasks completed in ${formatDuration(elapsedMs)}`
+  };
+}
+
+function copyTextFallback(text: string): boolean {
+  if (typeof document === 'undefined' || !document.body) {
+    return false;
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  textarea.setSelectionRange(0, text.length);
+  let ok = false;
+  try {
+    if (typeof document.execCommand === 'function') {
+      ok = document.execCommand('copy');
+    }
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+  return ok;
+}
+
+function downloadBlob(filename: string, content: string, mimeType: string): void {
+  if (
+    typeof document === 'undefined' ||
+    typeof Blob === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return;
+  }
+  const blob = new Blob([content], { type: mimeType });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  setTimeout(() => {
+    if (typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }, 1000);
+}
+
+function safeFileStem(jobId: string): string {
+  return jobId.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'job';
+}
+
+function jobDurationMs(job: JobRecord, nowMs = Date.now()): number | undefined {
   if (typeof job.finishedAt === 'number' && job.finishedAt >= job.createdAt) {
     return job.finishedAt - job.createdAt;
   }
   if (job.status === 'running' || job.status === 'pending') {
-    return Math.max(0, Date.now() - job.createdAt);
+    return Math.max(0, nowMs - job.createdAt);
   }
   if (job.updatedAt >= job.createdAt) {
     return job.updatedAt - job.createdAt;
@@ -112,6 +221,75 @@ export function JobsPanel(props: JobsPanelProps) {
   const [loadingResultsId, setLoadingResultsId] = createSignal<string | null>(null);
   const [resultsMap, setResultsMap] = createSignal<Record<string, TaskRecord[]>>({});
   const [resultsError, setResultsError] = createSignal<string | null>(null);
+  const [copiedJobId, setCopiedJobId] = createSignal<string | null>(null);
+  const [nowMs, setNowMs] = createSignal(Date.now());
+  let copiedResetTimer: ReturnType<typeof setTimeout> | undefined;
+
+  onCleanup(() => {
+    if (copiedResetTimer !== undefined) {
+      clearTimeout(copiedResetTimer);
+    }
+  });
+
+  createEffect(() => {
+    const hasRunningProgress = props.jobs.some(
+      (job) =>
+        job.status === 'running' &&
+        job.completedTasks > 0 &&
+        job.totalTasks > job.completedTasks
+    );
+    if (!hasRunningProgress) {
+      return;
+    }
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    onCleanup(() => clearInterval(timer));
+  });
+
+  async function copyJobId(jobId: string) {
+    let ok = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(jobId);
+        ok = true;
+      } else {
+        ok = copyTextFallback(jobId);
+      }
+    } catch {
+      ok = copyTextFallback(jobId);
+    }
+    if (!ok) {
+      return;
+    }
+    setCopiedJobId(jobId);
+    if (copiedResetTimer !== undefined) {
+      clearTimeout(copiedResetTimer);
+    }
+    copiedResetTimer = setTimeout(() => {
+      setCopiedJobId(null);
+      copiedResetTimer = undefined;
+    }, 1800);
+  }
+
+  function handleDownloadJson(jobId: string, tasks: TaskRecord[]) {
+    const content = JSON.stringify(tasks, null, 2);
+    downloadBlob(
+      `${safeFileStem(jobId)}-results.json`,
+      content,
+      'application/json;charset=utf-8'
+    );
+  }
+
+  function handleDownloadNdjson(jobId: string, tasks: TaskRecord[]) {
+    const content =
+      tasks.length > 0 ? `${tasks.map((task) => JSON.stringify(task)).join('\n')}\n` : '';
+    downloadBlob(
+      `${safeFileStem(jobId)}-results.ndjson`,
+      content,
+      'application/x-ndjson;charset=utf-8'
+    );
+  }
 
   async function toggleResults(jobId: string) {
     if (expandedJobId() === jobId) {
@@ -188,10 +366,12 @@ export function JobsPanel(props: JobsPanelProps) {
               const canCancel = () =>
                 job.status === 'pending' || job.status === 'running';
               const isExpanded = () => expandedJobId() === job.id;
-              const duration = () => jobDurationMs(job);
+              const isCopied = () => copiedJobId() === job.id;
+              const duration = () => jobDurationMs(job, nowMs());
+              const eta = () => computeJobRateEta(job, nowMs());
 
               return (
-                <article class="job-card" data-job-id={job.id}>
+                <article class="job-card" data-job-id={job.id} data-status={job.status}>
                   <div class="job-card-top">
                     <div>
                       <div
@@ -248,7 +428,18 @@ export function JobsPanel(props: JobsPanelProps) {
                       <span class="mono">
                         {job.completedTasks} / {job.totalTasks} tasks complete
                       </span>
-                      <span class="mono" style={{ display: 'inline-flex', gap: '10px' }}>
+                      <span class="mono" style={{ display: 'inline-flex', 'align-items': 'center', gap: '10px', 'flex-wrap': 'wrap' }}>
+                        <Show when={eta()}>
+                          {(info) => (
+                            <span
+                              class="badge badge-accent mono tg-job-eta"
+                              title={info().title}
+                              style={{ 'font-size': '0.72rem', padding: '2px 7px' }}
+                            >
+                              {info().label}
+                            </span>
+                          )}
+                        </Show>
                         <Show when={duration() !== undefined}>
                           <span style={{ color: 'var(--text-muted)' }}>
                             Duration: {formatDuration(duration())}
@@ -276,7 +467,55 @@ export function JobsPanel(props: JobsPanelProps) {
                   </div>
 
                   <div class="job-meta" style={{ gap: '8px' }}>
-                    <span class="badge badge-muted mono">ID: {job.id.slice(0, 12)}</span>
+                    <button
+                      type="button"
+                      class={`badge mono tg-job-id-pill${isCopied() ? ' badge-success is-copied' : ' badge-muted'}`}
+                      title={isCopied() ? 'Copied to clipboard' : `Copy job ID: ${job.id}`}
+                      aria-label={isCopied() ? `Copied job ID ${job.id}` : `Copy job ID ${job.id}`}
+                      onClick={() => void copyJobId(job.id)}
+                      style={{
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        'align-items': 'center',
+                        gap: '5px',
+                        'font-family': 'var(--font-mono)'
+                      }}
+                    >
+                      <Show
+                        when={isCopied()}
+                        fallback={
+                          <svg
+                            width="11"
+                            height="11"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                          >
+                            <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                          </svg>
+                        }
+                      >
+                        <svg
+                          width="11"
+                          height="11"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2.5"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                      </Show>
+                      <span>{isCopied() ? 'Copied' : `ID: ${job.id.slice(0, 12)}`}</span>
+                    </button>
                     <span class="badge badge-muted mono">
                       Pending: {job.pendingTasks}
                     </span>
@@ -327,6 +566,44 @@ export function JobsPanel(props: JobsPanelProps) {
                           const mosaic = () => extractMandelbrotMosaic(tasks());
                           return (
                             <>
+                              <div
+                                class="tg-results-toolbar"
+                                style={{
+                                  display: 'flex',
+                                  'align-items': 'center',
+                                  'justify-content': 'space-between',
+                                  gap: '8px',
+                                  'flex-wrap': 'wrap'
+                                }}
+                              >
+                                <span
+                                  class="mono"
+                                  style={{
+                                    'font-size': '0.76rem',
+                                    color: 'var(--text-muted)'
+                                  }}
+                                >
+                                  {tasks().length} {tasks().length === 1 ? 'task result' : 'task results'}
+                                </span>
+                                <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm tg-download-json-btn"
+                                    disabled={tasks().length === 0}
+                                    onClick={() => handleDownloadJson(job.id, tasks())}
+                                  >
+                                    Download JSON
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm tg-download-ndjson-btn"
+                                    disabled={tasks().length === 0}
+                                    onClick={() => handleDownloadNdjson(job.id, tasks())}
+                                  >
+                                    Download NDJSON
+                                  </button>
+                                </div>
+                              </div>
                               <Show when={mosaic().tiles.length > 0}>
                                 <div class="mosaic-wrap">
                                   <MandelbrotMosaic

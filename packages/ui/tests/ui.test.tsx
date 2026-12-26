@@ -11,8 +11,10 @@ import type {
 } from '@tabgrid/protocol';
 import { App } from '../src/App';
 import { ActivityFeed, type ActivityEntry } from '../src/components/ActivityFeed';
+import { CommandPalette, type CommandItem } from '../src/components/CommandPalette';
 import { EnqueueModal } from '../src/components/EnqueueModal';
 import { FleetPanel } from '../src/components/FleetPanel';
+import { FleetRadar } from '../src/components/FleetRadar';
 import { HardwareGrid } from '../src/components/HardwareGrid';
 import { JobsPanel } from '../src/components/JobsPanel';
 import { TerminalJoinCard } from '../src/components/TerminalJoinCard';
@@ -238,6 +240,25 @@ describe('HardwareGrid', () => {
     const benchBtn = screen.getByRole('button', { name: /Benchmarking/i });
     expect(benchBtn).toBeDisabled();
     expect(benchBtn).toHaveAttribute('aria-busy', 'true');
+  });
+
+  it('wires aria-describedby routing hints (.tg-hw-tooltip) on all 6 hardware cards', () => {
+    const { container } = render(() => <HardwareGrid capabilities={SAMPLE_CAPS} />);
+    const resources = ['gpu', 'cpu', 'ram', 'disk', 'npu', 'flops'];
+
+    for (const kind of resources) {
+      const card = container.querySelector(`[data-resource="${kind}"]`) as HTMLElement;
+      expect(card).toBeInTheDocument();
+      const describedBy = card.getAttribute('aria-describedby');
+      expect(describedBy).toBeTruthy();
+
+      const tooltip = card.querySelector('.tg-hw-tooltip') as HTMLElement;
+      expect(tooltip).toBeInTheDocument();
+      expect(tooltip.id).toBe(describedBy);
+      expect(tooltip.textContent?.trim().length).toBeGreaterThan(5);
+    }
+
+    expect(container.querySelectorAll('.tg-hw-tooltip')).toHaveLength(6);
   });
 });
 
@@ -473,6 +494,51 @@ describe('VolunteerHero', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
     expect(onCoordinatorUrlApply).toHaveBeenCalledWith('http://192.168.1.25:8765');
   });
+
+  it('sets data-node-state and .tg-hero-panel--active when active and shows idle contribution pitch', () => {
+    const [status, setStatus] = createSignal<NodeLifecycleState>('idle');
+    const { container } = render(() => (
+      <VolunteerHero
+        status={status()}
+        workerId={status() === 'idle' ? null : 'worker-active-9'}
+        deviceName="Studio"
+        concurrency={2}
+        wakeLockEnabled={false}
+        wakeLockSupported={true}
+        wakeLockActive={false}
+        tagsInput=""
+        coordinatorUrl="http://127.0.0.1:8765"
+        activeTasks={[]}
+        completedCount={0}
+        failedCount={0}
+        avgDurationMs={null}
+        errorMessage={null}
+        capabilities={SAMPLE_CAPS}
+        onDeviceNameChange={vi.fn()}
+        onConcurrencyChange={vi.fn()}
+        onWakeLockToggle={vi.fn()}
+        onTagsInputChange={vi.fn()}
+        onCoordinatorUrlApply={vi.fn()}
+        onSubscribe={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDrain={vi.fn()}
+        onStop={vi.fn()}
+      />
+    ));
+
+    const hero = container.querySelector('.tg-hero-panel') as HTMLElement;
+    expect(hero).toHaveAttribute('data-node-state', 'idle');
+    expect(hero).not.toHaveClass('tg-hero-panel--active');
+    expect(
+      screen.getByText(/Ready to contribute 14 cores, WebGPU FP16, WebNN NPU, and 32 GiB RAM to the grid/i)
+    ).toBeInTheDocument();
+
+    setStatus('online');
+    expect(hero).toHaveAttribute('data-node-state', 'online');
+    expect(hero).toHaveClass('tg-hero-panel--active');
+    expect(screen.queryByText(/Ready to contribute/i)).not.toBeInTheDocument();
+  });
 });
 
 describe('FleetPanel', () => {
@@ -512,6 +578,142 @@ describe('FleetPanel', () => {
     render(() => <FleetPanel workers={[]} localWorkerId={null} connected={false} />);
     expect(screen.getByText(/No devices are currently registered/i)).toBeInTheDocument();
     expect(screen.getByText('Reconnecting')).toBeInTheDocument();
+  });
+
+  it('highlights the selected fleet row from radar or row click and clears selection', () => {
+    const { container } = render(() => (
+      <FleetPanel
+        workers={REMOTE_WORKERS}
+        localWorkerId="worker-mac-1234"
+        connected={true}
+      />
+    ));
+
+    const radarNode = container.querySelector(
+      '.tg-radar-node[data-worker-id="worker-deck-5678"]'
+    ) as HTMLElement;
+    expect(radarNode).toBeInTheDocument();
+    fireEvent.click(radarNode);
+
+    const selectedRow = container.querySelector(
+      'tr[data-worker-id="worker-deck-5678"]'
+    ) as HTMLElement;
+    expect(selectedRow).toHaveClass('selected-row');
+    expect(selectedRow).toHaveAttribute('data-selected', 'true');
+    expect(screen.getByTestId('radar-detail-pill')).toHaveTextContent('Steam Deck');
+    expect(screen.getByText(/Focused row:/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }));
+    expect(selectedRow).not.toHaveClass('selected-row');
+    expect(selectedRow).not.toHaveAttribute('data-selected');
+    expect(screen.queryByTestId('radar-detail-pill')).not.toBeInTheDocument();
+  });
+});
+
+describe('FleetRadar', () => {
+  const MIXED_WORKERS: WorkerRecord[] = [
+    {
+      id: 'w-gpu',
+      name: 'GPU Rig',
+      status: 'busy',
+      capabilities: {
+        ...SAMPLE_CAPS,
+        npu: false,
+        npuBackend: undefined,
+        webgpu: true
+      },
+      completedTasks: 9,
+      failedTasks: 0,
+      lastHeartbeatAt: Date.now() - 1_000,
+      connectedAt: Date.now() - 60_000
+    },
+    {
+      id: 'w-npu',
+      name: 'NPU Laptop',
+      status: 'online',
+      capabilities: {
+        ...SAMPLE_CAPS,
+        npu: true,
+        npuBackend: 'webnn-npu'
+      },
+      completedTasks: 5,
+      failedTasks: 0,
+      lastHeartbeatAt: Date.now() - 2_000,
+      connectedAt: Date.now() - 60_000
+    },
+    {
+      id: 'w-cpu',
+      name: 'CPU Box',
+      status: 'online',
+      capabilities: {
+        ...MINIMAL_CAPS,
+        cores: 8,
+        cpuGflops: 24.5
+      },
+      completedTasks: 3,
+      failedTasks: 1,
+      lastHeartbeatAt: Date.now() - 3_000,
+      connectedAt: Date.now() - 60_000
+    },
+    {
+      id: 'w-off',
+      name: 'Offline Node',
+      status: 'offline',
+      capabilities: {
+        ...MINIMAL_CAPS,
+        cores: 4
+      },
+      completedTasks: 1,
+      failedTasks: 0,
+      lastHeartbeatAt: Date.now() - 90_000,
+      connectedAt: Date.now() - 120_000
+    }
+  ];
+
+  it('renders standing-by empty state when no workers exist', () => {
+    render(() => <FleetRadar workers={[]} localWorkerId={null} />);
+    expect(screen.getByTestId('fleet-radar')).toBeInTheDocument();
+    expect(
+      screen.getByRole('img', { name: /0 devices connected, standing by/i })
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Radar standing by/i)).toBeInTheDocument();
+    expect(screen.queryByTestId('radar-detail-pill')).not.toBeInTheDocument();
+  });
+
+  it('renders WebGPU, NPU, CPU, and offline nodes and supports click + Enter selection', () => {
+    const [selectedId, setSelectedId] = createSignal<string | null>(null);
+    const { container } = render(() => (
+      <FleetRadar
+        workers={MIXED_WORKERS}
+        localWorkerId="w-gpu"
+        selectedWorkerId={selectedId()}
+        onSelectWorker={setSelectedId}
+      />
+    ));
+
+    const gpuNode = container.querySelector('.tg-radar-node[data-worker-id="w-gpu"]') as HTMLElement;
+    const npuNode = container.querySelector('.tg-radar-node[data-worker-id="w-npu"]') as HTMLElement;
+    const cpuNode = container.querySelector('.tg-radar-node[data-worker-id="w-cpu"]') as HTMLElement;
+    const offNode = container.querySelector('.tg-radar-node[data-worker-id="w-off"]') as HTMLElement;
+
+    expect(gpuNode).toHaveAttribute('data-tier', 'webgpu');
+    expect(npuNode).toHaveAttribute('data-tier', 'npu');
+    expect(cpuNode).toHaveAttribute('data-tier', 'cpu');
+    expect(offNode).toHaveAttribute('data-tier', 'offline');
+
+    fireEvent.click(gpuNode);
+    const pill = screen.getByTestId('radar-detail-pill');
+    expect(pill).toHaveTextContent('GPU Rig');
+    expect(pill).toHaveTextContent('Local node');
+    expect(gpuNode).toHaveAttribute('aria-pressed', 'true');
+
+    fireEvent.keyDown(npuNode, { key: 'Enter' });
+    expect(screen.getByTestId('radar-detail-pill')).toHaveTextContent('NPU Laptop');
+    expect(screen.getByTestId('radar-detail-pill')).toHaveTextContent('WebGPU + NPU');
+    expect(npuNode).toHaveAttribute('aria-pressed', 'true');
+
+    fireEvent.keyDown(npuNode, { key: 'Escape' });
+    expect(screen.queryByTestId('radar-detail-pill')).not.toBeInTheDocument();
   });
 });
 
@@ -625,6 +827,141 @@ describe('JobsPanel', () => {
       />
     ));
     expect(screen.getByText(/No jobs queued yet/i)).toBeInTheDocument();
+  });
+
+  it('copies job ID pill, shows live ETA badge on running job, and exports JSON & NDJSON results', async () => {
+    const origClipboard = navigator.clipboard;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText }
+    });
+    const createObjectURL = vi.fn(() => 'blob:tabgrid-test-download');
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      value: createObjectURL
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      value: revokeObjectURL
+    });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      const runningJob: JobRecord = {
+        ...SAMPLE_JOBS[0]!,
+        id: 'job-eta-copy-999',
+        status: 'running',
+        totalTasks: 10,
+        completedTasks: 5,
+        pendingTasks: 3,
+        leasedTasks: 2,
+        createdAt: Date.now() - 10_000,
+        updatedAt: Date.now() - 500
+      };
+
+      const { container } = render(() => (
+        <JobsPanel
+          jobs={[runningJob]}
+          onLaunchDemo={vi.fn()}
+          onOpenEnqueueModal={vi.fn()}
+          onCancelJob={vi.fn()}
+          onFetchJobResults={vi.fn(async () => SAMPLE_TASKS)}
+        />
+      ));
+
+      const etaBadge = container.querySelector('.tg-job-eta') as HTMLElement;
+      expect(etaBadge).toBeInTheDocument();
+      expect(etaBadge.textContent).toMatch(/left/i);
+
+      const copyPill = screen.getByRole('button', { name: /Copy job ID job-eta-copy-999/i });
+      fireEvent.click(copyPill);
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith('job-eta-copy-999');
+        expect(copyPill).toHaveTextContent('Copied');
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'View Results' }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Download JSON' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Download NDJSON' })).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Download JSON' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Download NDJSON' }));
+      expect(createObjectURL).toHaveBeenCalledTimes(2);
+      expect(anchorClickSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: origClipboard
+      });
+      Object.defineProperty(URL, 'createObjectURL', {
+        configurable: true,
+        value: origCreateObjectURL
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        configurable: true,
+        value: origRevokeObjectURL
+      });
+    }
+  });
+});
+
+describe('CommandPalette', () => {
+  it('renders grouped commands, filters fuzzily, handles empty state, ArrowDown/Enter, and Escape', () => {
+    const runNav = vi.fn();
+    const runAction = vi.fn();
+    const onClose = vi.fn();
+    const commands: CommandItem[] = [
+      {
+        id: 'go-fleet',
+        label: 'Go to Fleet',
+        group: 'Navigation',
+        shortcut: '2',
+        keywords: ['devices', 'radar'],
+        run: runNav
+      },
+      {
+        id: 'launch-mandel',
+        label: 'Launch Mandelbrot Demo',
+        group: 'Jobs',
+        hint: 'Dispatch fractal tiles',
+        run: runAction
+      }
+    ];
+
+    render(() => (
+      <CommandPalette open={true} onClose={onClose} commands={commands} />
+    ));
+
+    expect(screen.getByRole('dialog', { name: 'Command palette' })).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Navigation' })).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Jobs' })).toBeInTheDocument();
+
+    const input = screen.getByRole('combobox', { name: 'Search commands' });
+
+    fireEvent.input(input, { target: { value: 'zzzz-no-such-cmd' } });
+    expect(screen.getByText('No matching commands')).toBeInTheDocument();
+
+    fireEvent.input(input, { target: { value: 'mndb' } });
+    expect(screen.getByRole('option', { name: /Launch Mandelbrot Demo/i })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /Go to Fleet/i })).not.toBeInTheDocument();
+
+    fireEvent.input(input, { target: { value: '' } });
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(runAction).toHaveBeenCalledTimes(1);
+    expect(runNav).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -912,6 +1249,44 @@ describe('App', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Switch to dark theme/i }));
     expect(document.documentElement.dataset.theme).toBe('dark');
+  });
+
+  it('supports Ctrl+K command palette, 1-4 tab shortcuts, and ignores shortcuts inside inputs', async () => {
+    stubAppFetch();
+    render(() => <App />);
+
+    // 1-4 shortcuts switch tabs
+    fireEvent.keyDown(window, { key: '2' });
+    expect(screen.getByRole('heading', { name: /Connected Fleet/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: '3' });
+    expect(screen.getByRole('heading', { name: /Jobs & Queue/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: '4' });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /Cross-Device Observability/i })).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: '1' });
+    expect(screen.getByRole('heading', { name: /This Device \(Volunteer Node\)/i })).toBeInTheDocument();
+
+    // Typing "2" inside an <input> must NOT switch tabs
+    const tagInput = screen.getByLabelText(/Add capability tag/i);
+    tagInput.focus();
+    fireEvent.keyDown(tagInput, { key: '2' });
+    expect(screen.getByRole('heading', { name: /This Device \(Volunteer Node\)/i })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /Connected Fleet/i })).not.toBeInTheDocument();
+
+    // Ctrl+K opens Command Palette, filter + Enter runs navigation
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(screen.getByRole('dialog', { name: 'Command palette' })).toBeInTheDocument();
+
+    const paletteInput = screen.getByRole('combobox', { name: 'Search commands' });
+    fireEvent.input(paletteInput, { target: { value: 'fleet' } });
+    fireEvent.keyDown(paletteInput, { key: 'Enter' });
+
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Connected Fleet/i })).toBeInTheDocument();
   });
 });
 

@@ -139,6 +139,39 @@ function formatDeviceSummary(caps?: DeviceCapabilities | null): string | null {
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
+function joinWithAnd(items: string[]): string {
+  if (items.length <= 1) {
+    return items[0] ?? '';
+  }
+  if (items.length === 2) {
+    return `${items[0]} and ${items[1]}`;
+  }
+  return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+}
+
+function formatContributionPitch(caps?: DeviceCapabilities | null): string | null {
+  if (!caps) {
+    return null;
+  }
+  const highlights: string[] = [];
+  if (caps.cores > 0) {
+    highlights.push(`${caps.cores} ${caps.cores === 1 ? 'core' : 'cores'}`);
+  }
+  if (caps.webgpu) {
+    highlights.push(caps.shaderF16 ? 'WebGPU FP16' : 'WebGPU');
+  }
+  if (caps.npu) {
+    highlights.push('WebNN NPU');
+  }
+  if (caps.memoryGb > 0) {
+    highlights.push(`${caps.memoryGb} GiB RAM`);
+  }
+  if (highlights.length === 0) {
+    return null;
+  }
+  return `Ready to contribute ${joinWithAnd(highlights)} to the grid`;
+}
+
 function compactUrlLabel(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
@@ -276,7 +309,10 @@ export function VolunteerHero(props: VolunteerHeroProps) {
 
   const tags = createMemo(() => parseTagsInput(props.tagsInput));
   const deviceSummary = createMemo(() => formatDeviceSummary(props.capabilities));
+  const contributionPitch = createMemo(() => formatContributionPitch(props.capabilities));
   const sparklineSamples = createMemo(() => props.throughputSamples ?? localSamples());
+
+  const isActive = () => props.status === 'online' || props.status === 'busy';
 
   const isSubscribed = () =>
     props.status === 'online' ||
@@ -320,7 +356,12 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   };
 
   return (
-    <section class="panel tg-hero-panel" aria-label="Volunteer Node Controls">
+    <section
+      class={`panel tg-hero-panel${isActive() ? ' tg-hero-panel--active is-running' : ''}`}
+      data-node-state={props.status}
+      data-status={props.status}
+      aria-label="Volunteer Node Controls"
+    >
       <div class="hero-top">
         <div style={{ 'min-width': '0', flex: '1 1 260px' }}>
           <div style={{ display: 'flex', 'align-items': 'center', gap: '10px', 'flex-wrap': 'wrap' }}>
@@ -330,23 +371,39 @@ export function VolunteerHero(props: VolunteerHeroProps) {
               <span>{statusLabel(props.status)}</span>
             </span>
           </div>
-          <p class="panel-subtitle" style={{ 'margin-top': '4px' }}>
-            <Show
-              when={deviceSummary()}
-              fallback={<span>Share this tab&apos;s idle compute with the grid.</span>}
-            >
-              {(summary) => (
-                <span class="tg-device-summary" style={TABULAR_NUMS}>
-                  {summary()}
-                </span>
-              )}
-            </Show>
-            <Show when={props.workerId}>
-              <span class="mono" style={{ 'margin-left': '8px', 'font-size': '0.78rem', color: 'var(--text-dim)' }}>
-                ID: {props.workerId}
-              </span>
-            </Show>
-          </p>
+          <Show
+            when={props.status === 'idle' && contributionPitch()}
+            fallback={
+              <p class="panel-subtitle" style={{ 'margin-top': '4px' }}>
+                <Show
+                  when={deviceSummary()}
+                  fallback={<span>Share this tab&apos;s idle compute with the grid.</span>}
+                >
+                  {(summary) => (
+                    <span class="tg-device-summary" style={TABULAR_NUMS}>
+                      {summary()}
+                    </span>
+                  )}
+                </Show>
+                <Show when={props.workerId}>
+                  <span class="mono" style={{ 'margin-left': '8px', 'font-size': '0.78rem', color: 'var(--text-dim)' }}>
+                    ID: {props.workerId}
+                  </span>
+                </Show>
+              </p>
+            }
+          >
+            {(pitch) => (
+              <p class="panel-subtitle tg-contribution-pitch" style={{ 'margin-top': '4px', ...TABULAR_NUMS }}>
+                <span>{pitch()}</span>
+                <Show when={props.workerId}>
+                  <span class="mono" style={{ 'margin-left': '8px', 'font-size': '0.78rem', color: 'var(--text-dim)' }}>
+                    ID: {props.workerId}
+                  </span>
+                </Show>
+              </p>
+            )}
+          </Show>
         </div>
 
         <div class="hero-actions tg-hero-actions">

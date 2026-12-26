@@ -1,6 +1,7 @@
-import { For, Show, createMemo } from 'solid-js';
+import { For, Show, createMemo, createSignal } from 'solid-js';
 import type { WorkerRecord } from '@tabgrid/protocol';
 import { formatBytes, formatGflops, formatRelativeTime } from '../utils/format';
+import { FleetRadar } from './FleetRadar';
 
 export interface FleetPanelProps {
   workers: WorkerRecord[];
@@ -21,6 +22,24 @@ function workerBadgeClass(status: WorkerRecord['status']): string {
 }
 
 export function FleetPanel(props: FleetPanelProps) {
+  const [selectedId, setSelectedId] = createSignal<string | null>(null);
+
+  const effectiveSelectedId = createMemo(() => {
+    const id = selectedId();
+    if (!id) {
+      return null;
+    }
+    return props.workers.some((worker) => worker.id === id) ? id : null;
+  });
+
+  const selectedWorker = createMemo(() => {
+    const id = effectiveSelectedId();
+    if (!id) {
+      return null;
+    }
+    return props.workers.find((worker) => worker.id === id) ?? null;
+  });
+
   const summary = createMemo(() => {
     let online = 0;
     let busy = 0;
@@ -108,6 +127,13 @@ export function FleetPanel(props: FleetPanelProps) {
         </Show>
       </div>
 
+      <FleetRadar
+        workers={props.workers}
+        localWorkerId={props.localWorkerId}
+        selectedWorkerId={effectiveSelectedId()}
+        onSelectWorker={setSelectedId}
+      />
+
       <Show
         when={props.workers.length > 0}
         fallback={
@@ -117,6 +143,39 @@ export function FleetPanel(props: FleetPanelProps) {
           </div>
         }
       >
+        <Show when={selectedWorker()}>
+          {(worker) => (
+            <div
+              class="fleet-selection-bar"
+              style={{
+                display: 'flex',
+                'flex-wrap': 'wrap',
+                'align-items': 'center',
+                'justify-content': 'space-between',
+                gap: '8px',
+                'margin-bottom': '10px',
+                padding: '6px 10px',
+                'border-radius': 'var(--radius-sm, 9px)',
+                background: 'var(--accent-primary-soft, rgba(56, 189, 248, 0.12))',
+                border: '1px solid var(--accent-primary-border, rgba(56, 189, 248, 0.3))',
+                'font-size': 'var(--text-xs, 0.75rem)'
+              }}
+            >
+              <span>
+                Focused row: <strong>{worker().name || worker().id}</strong>
+              </span>
+              <button
+                type="button"
+                class="badge badge-accent"
+                style={{ cursor: 'pointer' }}
+                onClick={() => setSelectedId(null)}
+              >
+                Clear selection
+              </button>
+            </div>
+          )}
+        </Show>
+
         <div class="table-wrap">
           <table class="data-table fleet-table">
             <thead>
@@ -140,8 +199,34 @@ export function FleetPanel(props: FleetPanelProps) {
                   const caps = () => worker.capabilities;
                   const isLocal = () =>
                     props.localWorkerId !== null && worker.id === props.localWorkerId;
+                  const isSelected = () => effectiveSelectedId() === worker.id;
+                  const rowClasses = () => {
+                    const classes: string[] = [];
+                    if (isLocal()) classes.push('local-row');
+                    if (isSelected()) classes.push('selected-row');
+                    return classes.join(' ');
+                  };
                   return (
-                    <tr class={isLocal() ? 'local-row' : ''}>
+                    <tr
+                      class={rowClasses()}
+                      data-worker-id={worker.id}
+                      data-selected={isSelected() ? 'true' : undefined}
+                      style={{
+                        cursor: 'pointer',
+                        ...(isSelected()
+                          ? {
+                              background:
+                                'var(--accent-primary-soft, rgba(56, 189, 248, 0.14))',
+                              outline:
+                                '1px solid var(--accent-primary-border, rgba(56, 189, 248, 0.45))',
+                              'outline-offset': '-1px'
+                            }
+                          : {})
+                      }}
+                      onClick={() =>
+                        setSelectedId(isSelected() ? null : worker.id)
+                      }
+                    >
                       <td data-label="Device">
                         <div style={{ 'font-weight': 700 }}>
                           {worker.name || worker.id}

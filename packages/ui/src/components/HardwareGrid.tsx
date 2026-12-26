@@ -1,4 +1,4 @@
-import { Show } from 'solid-js';
+import { Show, createUniqueId } from 'solid-js';
 import type { DeviceCapabilities } from '@tabgrid/protocol';
 import { formatBytes, formatGflops } from '../utils/format';
 
@@ -19,6 +19,53 @@ const RESOURCE_ACCENTS = {
   npu: '#e879f9',
   flops: '#fb923c'
 } as const;
+
+const RESOURCE_HINTS: Record<keyof typeof RESOURCE_ACCENTS, string> = {
+  gpu: 'Routes WebGPU & shader-f16 tasks',
+  cpu: 'Parallel WASM SIMD & JS worker lanes',
+  ram: 'Enforces minMemoryGb task requirements',
+  disk: 'Caches large model/WASM assets in OPFS',
+  npu: 'Enables WebNN neural accelerator routing',
+  flops: 'Ranks nodes for minCpuGflops / minGpuGflops'
+};
+
+function RoutingHint(props: { id: string; kind: keyof typeof RESOURCE_ACCENTS }) {
+  const text = () => RESOURCE_HINTS[props.kind];
+  return (
+    <span
+      id={props.id}
+      class="tg-hw-tooltip"
+      title={text()}
+      style={{
+        display: 'inline-flex',
+        'align-items': 'center',
+        gap: '5px',
+        'margin-top': 'auto',
+        'padding-top': '6px',
+        'font-size': '0.72rem',
+        'line-height': '1.3',
+        color: 'var(--text-dim)'
+      }}
+    >
+      <svg
+        width="12"
+        height="12"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+        style={{ 'flex-shrink': '0', opacity: '0.75' }}
+      >
+        <circle cx="8" cy="8" r="6" />
+        <path d="M8 7.2v3.6M8 4.8h.01" />
+      </svg>
+      <span>{text()}</span>
+    </span>
+  );
+}
 
 function CardIcon(props: { kind: keyof typeof RESOURCE_ACCENTS }) {
   const stroke = () => RESOURCE_ACCENTS[props.kind];
@@ -114,6 +161,8 @@ function computeBarPercent(value: number, maxValue: number): number {
 }
 
 export function HardwareGrid(props: HardwareGridProps) {
+  const idPrefix = createUniqueId();
+  const hintId = (kind: keyof typeof RESOURCE_ACCENTS) => `${idPrefix}-hw-tip-${kind}`;
   const caps = () => props.capabilities;
 
   const isWorking = () => Boolean(props.probing || props.benchmarking);
@@ -198,6 +247,8 @@ export function HardwareGrid(props: HardwareGridProps) {
             <article
               class={`hw-card tg-hw-card tg-hw-card--gpu ${c().webgpu ? 'hw-capable' : ''}`}
               data-resource="gpu"
+              title={RESOURCE_HINTS.gpu}
+              aria-describedby={hintId('gpu')}
               style={cardStyle('gpu', c().webgpu)}
             >
               <div class="hw-card-top">
@@ -232,12 +283,15 @@ export function HardwareGrid(props: HardwareGridProps) {
                   {c().maxBufferSize > 0 ? formatBytes(c().maxBufferSize) : 'N/A'}
                 </span>
               </div>
+              <RoutingHint id={hintId('gpu')} kind="gpu" />
             </article>
 
             {/* CPU & CORES */}
             <article
               class="hw-card tg-hw-card tg-hw-card--cpu hw-capable"
               data-resource="cpu"
+              title={RESOURCE_HINTS.cpu}
+              aria-describedby={hintId('cpu')}
               style={cardStyle('cpu', true)}
             >
               <div class="hw-card-top">
@@ -259,12 +313,15 @@ export function HardwareGrid(props: HardwareGridProps) {
                 <span>Platform: {c().platform || 'Unknown'}</span>
                 <span>Wake Lock: {c().wakeLock ? 'Available' : 'Unsupported'}</span>
               </div>
+              <RoutingHint id={hintId('cpu')} kind="cpu" />
             </article>
 
             {/* RAM */}
             <article
               class={`hw-card tg-hw-card tg-hw-card--ram ${c().memoryGb > 0 ? 'hw-capable' : ''}`}
               data-resource="ram"
+              title={RESOURCE_HINTS.ram}
+              aria-describedby={hintId('ram')}
               style={cardStyle('ram', c().memoryGb > 0)}
             >
               <div class="hw-card-top">
@@ -289,12 +346,15 @@ export function HardwareGrid(props: HardwareGridProps) {
                     : 'Browser omits navigator.deviceMemory for privacy'}
                 </span>
               </div>
+              <RoutingHint id={hintId('ram')} kind="ram" />
             </article>
 
             {/* DISK */}
             <article
               class={`hw-card tg-hw-card tg-hw-card--disk ${c().opfs ? 'hw-capable' : ''}`}
               data-resource="disk"
+              title={RESOURCE_HINTS.disk}
+              aria-describedby={hintId('disk')}
               style={cardStyle('disk', c().opfs)}
             >
               <div class="hw-card-top">
@@ -358,12 +418,15 @@ export function HardwareGrid(props: HardwareGridProps) {
                 </span>
                 <span>Origin Private File System asset cache</span>
               </div>
+              <RoutingHint id={hintId('disk')} kind="disk" />
             </article>
 
             {/* NPU */}
             <article
               class={`hw-card tg-hw-card tg-hw-card--npu ${c().npu ? 'hw-capable' : ''}`}
               data-resource="npu"
+              title={RESOURCE_HINTS.npu}
+              aria-describedby={hintId('npu')}
               style={cardStyle('npu', Boolean(c().npu))}
             >
               <div class="hw-card-top">
@@ -388,12 +451,15 @@ export function HardwareGrid(props: HardwareGridProps) {
                     : 'WebNN NPU not exposed in this browser'}
                 </span>
               </div>
+              <RoutingHint id={hintId('npu')} kind="npu" />
             </article>
 
             {/* FLOPS */}
             <article
               class={`hw-card tg-hw-card tg-hw-card--flops ${flopsMetrics().hasAny ? 'hw-capable' : ''}`}
               data-resource="flops"
+              title={RESOURCE_HINTS.flops}
+              aria-describedby={hintId('flops')}
               style={cardStyle('flops', flopsMetrics().hasAny)}
             >
               <div class="hw-card-top">
@@ -481,6 +547,7 @@ export function HardwareGrid(props: HardwareGridProps) {
               <div class="hw-detail" style={TABULAR_NUMS}>
                 <span>Startup micro-benchmark throughput</span>
               </div>
+              <RoutingHint id={hintId('flops')} kind="flops" />
             </article>
           </div>
         )}
