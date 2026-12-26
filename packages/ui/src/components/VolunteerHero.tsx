@@ -77,10 +77,12 @@ const CONCURRENCY_OPTIONS = [1, 2, 4, 6, 8] as const;
 const MAX_LOCAL_SAMPLES = 24;
 const BUSY_DWELL_MS = 650;
 const DEFAULT_VISIBLE_RUNS = 4;
+const ROW_HEIGHT_PX = 38;
+const ROW_GAP_PX = 6;
+const ROW_STRIDE_PX = ROW_HEIGHT_PX + ROW_GAP_PX;
 const COLLAPSE_DURATION_MS = 440;
-const FEED_ENTER_PAINT_MS = 24;
-const FEED_ENTER_STAGGER_MS = 220;
-const FEED_EXIT_MS = 680;
+const FEED_ENTER_STAGGER_MS = 160;
+const FEED_EXIT_MS = 520;
 const FAST_TASK_MIN_ACTIVE_MS = 400;
 
 type FeedRowPhase = 'entering' | 'open' | 'exiting';
@@ -110,6 +112,8 @@ interface FeedRowHandle {
   setItem: (next: UnifiedFeedItem) => void;
   phase: () => FeedRowPhase;
   setPhase: (next: FeedRowPhase) => void;
+  slotIndex: () => number;
+  setSlotIndex: (next: number) => void;
 }
 
 function sameFeedItem(a: UnifiedFeedItem, b: UnifiedFeedItem): boolean {
@@ -383,7 +387,6 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   const fastFinishPending = new Map<string, UnifiedFeedItem>();
   const activeFirstSeenAt = new Map<string, number>();
   let hasInitialFeedMount = false;
-  let nextRevealAt = 0;
 
   const cancelRowEnter = (slotId: string) => {
     const timer = enterTimers.get(slotId);
@@ -442,33 +445,50 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     prevPrimaryFinishedIds.clear();
   };
 
-  const scheduleRowEnter = (handle: FeedRowHandle) => {
+  const openOnNextFrame = (handle: FeedRowHandle, doubleFrame: boolean) => {
+    if (typeof requestAnimationFrame !== 'function') {
+      if (handle.phase() === 'entering') {
+        handle.setPhase('open');
+      }
+      return;
+    }
+    const raf1 = requestAnimationFrame(() => {
+      enterRafs.delete(handle.slotId);
+      if (handle.phase() !== 'entering') {
+        return;
+      }
+      if (!doubleFrame) {
+        handle.setPhase('open');
+        return;
+      }
+      const raf2 = requestAnimationFrame(() => {
+        enterRafs.delete(handle.slotId);
+        if (handle.phase() === 'entering') {
+          handle.setPhase('open');
+        }
+      });
+      enterRafs.set(handle.slotId, raf2);
+    });
+    enterRafs.set(handle.slotId, raf1);
+  };
+
+  const scheduleRowEnter = (handle: FeedRowHandle, burstIndex: number) => {
     cancelRowEnter(handle.slotId);
     if (prefersReducedMotion()) {
       handle.setPhase('open');
       return;
     }
-    const now = Date.now();
-    const targetAt = Math.max(now + FEED_ENTER_PAINT_MS, nextRevealAt);
-    nextRevealAt = targetAt + FEED_ENTER_STAGGER_MS;
-    const delayMs = Math.max(FEED_ENTER_PAINT_MS, targetAt - now);
+    if (burstIndex <= 0) {
+      openOnNextFrame(handle, true);
+      return;
+    }
     const timer = setTimeout(() => {
       enterTimers.delete(handle.slotId);
       if (handle.phase() !== 'entering') {
         return;
       }
-      if (typeof requestAnimationFrame === 'function') {
-        const raf = requestAnimationFrame(() => {
-          enterRafs.delete(handle.slotId);
-          if (handle.phase() === 'entering') {
-            handle.setPhase('open');
-          }
-        });
-        enterRafs.set(handle.slotId, raf);
-      } else {
-        handle.setPhase('open');
-      }
-    }, delayMs);
+      openOnNextFrame(handle, false);
+    }, burstIndex * FEED_ENTER_STAGGER_MS);
     enterTimers.set(handle.slotId, timer);
   };
 
@@ -746,7 +766,16 @@ export function VolunteerHero(props: VolunteerHeroProps) {
       }
       const [item, setItem] = createSignal<UnifiedFeedItem>(nextItem);
       const [phase, setPhase] = createSignal<FeedRowPhase>('open');
-      const handle: FeedRowHandle = { slotId, item, setItem, phase, setPhase };
+      const [slotIndex, setSlotIndex] = createSignal<number>(0);
+      const handle: FeedRowHandle = {
+        slotId,
+        item,
+        setItem,
+        phase,
+        setPhase,
+        slotIndex,
+        setSlotIndex
+      };
       rowCache.set(slotId, handle);
       newlyCreatedIds.add(slotId);
       return handle;
@@ -850,10 +879,12 @@ export function VolunteerHero(props: VolunteerHeroProps) {
 
     // Animate newly arriving rows in the primary visible list (after initial mount)
     if (hasInitialFeedMount && !reducedMotion) {
+      let burstIndex = 0;
       for (const handle of basePrimary) {
         if (newlyCreatedIds.has(handle.slotId)) {
           handle.setPhase('entering');
-          scheduleRowEnter(handle);
+          scheduleRowEnter(handle, burstIndex);
+          burstIndex += 1;
         }
       }
     }
@@ -905,8 +936,21 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     hasInitialFeedMount = true;
 
     const primary = [...basePrimary, ...exitingMap.values()];
+    primary.forEach((handle, idx) => {
+      if (handle.slotIndex() !== idx) {
+        handle.setSlotIndex(idx);
+      }
+    });
     const overflow = baseOverflow.filter((h) => !exitingMap.has(h.slotId));
-    return { primary, overflow };
+    return { primary, overflow, visibleCount: basePrimary.length };
+  });
+
+  const feedListHeightPx = createMemo(() => {
+    const count = unifiedFeed().visibleCount;
+    if (count <= 0) {
+      return 0;
+    }
+    return count * ROW_STRIDE_PX - ROW_GAP_PX;
   });
 
   createEffect(() => {
@@ -920,7 +964,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     props.status === 'reconnecting' ||
     showErrorBanner();
 
-  const renderFeedRow = (handle: FeedRowHandle) => {
+  const renderFeedRow = (handle: FeedRowHandle, isPrimary: boolean) => {
     const item = handle.item;
     const finishedItem = () => {
       const current = item();
@@ -945,97 +989,103 @@ export function VolunteerHero(props: VolunteerHeroProps) {
 
     return (
       <li
-        class="tg-feed-slot"
+        class={isPrimary ? 'tg-feed-slot' : 'tg-feed-overflow-slot'}
+        style={
+          isPrimary
+            ? { '--tg-slot-index': String(handle.slotIndex()) }
+            : undefined
+        }
         data-phase={handle.phase()}
+        data-slot-index={isPrimary ? String(handle.slotIndex()) : undefined}
         data-row-state={
           isRowActive() ? 'active' : isCompleted() ? 'completed' : 'failed'
         }
         data-task-id={item().taskId}
         aria-hidden={handle.phase() === 'exiting' ? 'true' : undefined}
       >
-        <div class="tg-feed-slot-inner">
-          <div
-            class={`tg-task-row relative flex h-9 items-center justify-between gap-3 px-3 ${
-              isRowActive() ? 'bg-accent/[0.04]' : 'bg-transparent'
-            }`}
-          >
-            <div class="flex min-w-0 items-center gap-2">
-              <Show
-                when={isRowActive()}
-                fallback={
-                  <>
-                    <span
-                      class={`inline-flex h-3 w-3 shrink-0 items-center justify-center text-[11px] font-semibold ${
-                        isCompleted() ? 'text-ok' : 'text-err'
-                      }`}
-                      aria-hidden="true"
-                    >
-                      {isCompleted() ? '\u2713' : '\u2715'}
-                    </span>
-                    <span class="sr-only">
-                      {isCompleted() ? 'completed' : 'failed'}
-                    </span>
-                  </>
-                }
-              >
-                <span
-                  class="relative inline-flex h-3 w-3 shrink-0 items-center justify-center"
-                  aria-hidden="true"
-                >
-                  <span class="absolute inline-flex h-2.5 w-2.5 animate-pulse-ring rounded-full bg-accent opacity-45" />
-                  <span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-accent" />
-                </span>
-                <span class="sr-only">running</span>
-              </Show>
-              <span class="truncate text-xs font-medium text-ink">{item().key}</span>
-            </div>
-
+        <div
+          class={`tg-task-row relative flex h-[38px] items-center justify-between gap-3 overflow-hidden whitespace-nowrap rounded-lg border px-3 ${
+            isRowActive()
+              ? 'border-accent/25 bg-accent/[0.06]'
+              : 'border-border/50 bg-surface/65'
+          }`}
+        >
+          <div class="flex min-w-0 items-center gap-2">
             <Show
               when={isRowActive()}
               fallback={
-                <Show when={finishedItem()}>
-                  {(run) => (
-                    <div class="flex shrink-0 items-center gap-1.5 text-[11px] text-dim tabular-nums">
-                      <Show
-                        when={
-                          run().durationMs !== undefined &&
-                          Number.isFinite(run().durationMs)
-                        }
-                      >
-                        <span>{formatDuration(run().durationMs)}</span>
-                        <span aria-hidden="true">·</span>
-                      </Show>
-                      <span>{formatRelativeTime(run().finishedAt, nowMs())}</span>
-                    </div>
-                  )}
-                </Show>
+                <>
+                  <span
+                    class={`inline-flex h-3 w-3 shrink-0 items-center justify-center text-[11px] font-semibold ${
+                      isCompleted() ? 'text-ok' : 'text-err'
+                    }`}
+                    aria-hidden="true"
+                  >
+                    {isCompleted() ? '\u2713' : '\u2715'}
+                  </span>
+                  <span class="sr-only">
+                    {isCompleted() ? 'completed' : 'failed'}
+                  </span>
+                </>
               }
             >
-              <span class="shrink-0 text-[11px] font-medium text-accent tabular-nums">
-                {activeStatusLabel()}
-              </span>
-            </Show>
-
-            <Show when={isRowActive()}>
-              <div
-                class="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-border/40"
-                role="progressbar"
-                aria-label="Task progress"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={progressPct()}
+              <span
+                class="relative inline-flex h-3 w-3 shrink-0 items-center justify-center"
+                aria-hidden="true"
               >
-                <div
-                  class={`tg-bar-smooth h-full bg-accent/85 ${
-                    progressPct() === 0 ? 'animate-pulse' : ''
-                  }`}
-                  style={{
-                    width: `${progressPct() === 0 ? 12 : Math.max(2, progressPct())}%`
-                  }}
-                />
-              </div>
+                <span class="absolute inline-flex h-2.5 w-2.5 animate-pulse-ring rounded-full bg-accent opacity-45" />
+                <span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-accent" />
+              </span>
+              <span class="sr-only">running</span>
             </Show>
+            <span class="truncate text-xs font-medium text-ink">{item().key}</span>
           </div>
+
+          <Show
+            when={isRowActive()}
+            fallback={
+              <Show when={finishedItem()}>
+                {(run) => (
+                  <div class="flex shrink-0 items-center gap-1.5 text-[11px] text-dim tabular-nums">
+                    <Show
+                      when={
+                        run().durationMs !== undefined &&
+                        Number.isFinite(run().durationMs)
+                      }
+                    >
+                      <span>{formatDuration(run().durationMs)}</span>
+                      <span aria-hidden="true">·</span>
+                    </Show>
+                    <span>{formatRelativeTime(run().finishedAt, nowMs())}</span>
+                  </div>
+                )}
+              </Show>
+            }
+          >
+            <span class="shrink-0 text-[11px] font-medium text-accent tabular-nums">
+              {activeStatusLabel()}
+            </span>
+          </Show>
+
+          <Show when={isRowActive()}>
+            <div
+              class="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-border/40"
+              role="progressbar"
+              aria-label="Task progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progressPct()}
+            >
+              <div
+                class={`tg-bar-smooth h-full bg-accent/85 ${
+                  progressPct() === 0 ? 'animate-pulse' : ''
+                }`}
+                style={{
+                  width: `${progressPct() === 0 ? 12 : Math.max(2, progressPct())}%`
+                }}
+              />
+            </div>
+          </Show>
         </div>
       </li>
     );
@@ -1210,13 +1260,18 @@ export function VolunteerHero(props: VolunteerHeroProps) {
         {/* Single unified, calm task feed (active tasks + recent completed/failed) */}
         <Show when={unifiedFeed().primary.length > 0 || unifiedFeed().overflow.length > 0}>
           <div class="mt-4 w-full max-w-md overflow-hidden rounded-xl border border-border/75 bg-subtle/40 text-left text-xs tabular-nums transition-colors duration-200">
-            <ul
-              class="divide-y divide-border/60"
-              aria-label="Recent task runs"
-              data-testid="recent-local-runs"
-            >
-              <For each={unifiedFeed().primary}>{renderFeedRow}</For>
-            </ul>
+            <div class="p-1.5">
+              <ol
+                class="tg-feed-list"
+                style={{ height: `${feedListHeightPx()}px` }}
+                aria-label="Recent task runs"
+                data-testid="recent-local-runs"
+              >
+                <For each={unifiedFeed().primary}>
+                  {(handle) => renderFeedRow(handle, true)}
+                </For>
+              </ol>
+            </div>
 
             <Show when={unifiedFeed().overflow.length > 0}>
               <div
@@ -1228,10 +1283,12 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                 <div class="tg-collapse-inner">
                   <ul
                     id="older-local-runs"
-                    class="divide-y divide-border/60 border-t border-border/60"
+                    class="tg-feed-overflow-list space-y-1.5 border-t border-border/60 p-1.5"
                     aria-label="Older task runs"
                   >
-                    <For each={unifiedFeed().overflow}>{renderFeedRow}</For>
+                    <For each={unifiedFeed().overflow}>
+                      {(handle) => renderFeedRow(handle, false)}
+                    </For>
                   </ul>
                 </div>
               </div>

@@ -4519,6 +4519,9 @@ describe('UX-9 smoothness, stability, and mobile layout regressions', () => {
       expect(collapse).toHaveAttribute('aria-hidden', 'true');
       expect(collapse).toHaveAttribute('inert');
 
+      // Flush any pending feed-row enter rAFs before testing Settings double-rAF
+      rafMap.clear();
+
       // Open -> triggers double-rAF
       fireEvent.click(summary);
       expect(rafMap.size).toBe(1);
@@ -4755,27 +4758,40 @@ describe('UX-9 smoothness, stability, and mobile layout regressions', () => {
         />
       ));
 
-      // Initial mount row starts open immediately
+      // Initial mount row starts open immediately at slot index 0 inside <ol class="tg-feed-list">
+      const primaryList = screen.getByTestId('recent-local-runs') as HTMLOListElement;
+      expect(primaryList.tagName).toBe('OL');
+      expect(primaryList).toHaveClass('tg-feed-list');
+      expect(primaryList.style.height).toBe('38px');
+
       const initialRow = container.querySelector('li[data-task-id="initial-1"]') as HTMLLIElement;
       expect(initialRow).toHaveClass('tg-feed-slot');
       expect(initialRow).toHaveAttribute('data-phase', 'open');
+      expect(initialRow.style.getPropertyValue('--tg-slot-index')).toBe('0');
+      const taskRowInner = initialRow.querySelector('.tg-task-row') as HTMLElement;
+      expect(taskRowInner).toHaveClass('h-[38px]', 'overflow-hidden', 'whitespace-nowrap');
 
-      // Burst of 2 new rows arrives simultaneously
+      // Burst of 2 new rows arrives simultaneously; existing row glides 0 -> 2 via --tg-slot-index
       setRuns([makeRun('burst-2'), makeRun('burst-1'), makeRun('initial-1')]);
 
+      expect(primaryList.style.height).toBe('126px');
       const rowBurst2 = container.querySelector('li[data-task-id="burst-2"]') as HTMLLIElement;
       const rowBurst1 = container.querySelector('li[data-task-id="burst-1"]') as HTMLLIElement;
       expect(rowBurst2).toHaveAttribute('data-phase', 'entering');
       expect(rowBurst1).toHaveAttribute('data-phase', 'entering');
+      expect(rowBurst2.style.getPropertyValue('--tg-slot-index')).toBe('0');
+      expect(rowBurst1.style.getPropertyValue('--tg-slot-index')).toBe('1');
+      expect(initialRow.style.getPropertyValue('--tg-slot-index')).toBe('2');
 
-      // First row opens after paint delay + rAF; second stays entering due to 220ms stagger
-      vi.advanceTimersByTime(30);
+      // First row opens via double-rAF with zero setTimeout delay; second stays entering due to 160ms stagger
+      flushRaf();
+      expect(rowBurst2).toHaveAttribute('data-phase', 'entering');
       flushRaf();
       expect(rowBurst2).toHaveAttribute('data-phase', 'open');
       expect(rowBurst1).toHaveAttribute('data-phase', 'entering');
 
-      // Second row opens after the 220ms burst stagger + rAF
-      vi.advanceTimersByTime(220);
+      // Second row opens after the 160ms burst stagger + rAF
+      vi.advanceTimersByTime(160);
       flushRaf();
       expect(rowBurst1).toHaveAttribute('data-phase', 'open');
     } finally {
@@ -4848,28 +4864,41 @@ describe('UX-9 smoothness, stability, and mobile layout regressions', () => {
         />
       ));
 
+      const primaryList = screen.getByTestId('recent-local-runs') as HTMLOListElement;
+      expect(primaryList.style.height).toBe('170px');
+
       const agedNodeBefore = container.querySelector('li[data-task-id="run-4"]') as HTMLLIElement;
       expect(agedNodeBefore).toHaveAttribute('data-phase', 'open');
+      expect(agedNodeBefore.style.getPropertyValue('--tg-slot-index')).toBe('3');
 
-      // Push a 5th newer run -> run-4 ages past DEFAULT_VISIBLE_RUNS (4)
+      // Push a 5th newer run -> run-4 ages past DEFAULT_VISIBLE_RUNS (4), container height stays 170px
       setRuns([makeRun('run-5', 0), ...initial]);
 
-      // Exact same DOM node stays in primary list in exiting phase (zero duplication in overflow)
-      const primaryList = screen.getByTestId('recent-local-runs');
+      // Exact same DOM node stays in primary list in exiting phase at slot index 4 (zero duplication in overflow)
+      expect(primaryList.style.height).toBe('170px');
       const agedInPrimary = primaryList.querySelector('li[data-task-id="run-4"]') as HTMLLIElement;
       expect(agedInPrimary).toBe(agedNodeBefore);
       expect(agedInPrimary).toHaveAttribute('data-phase', 'exiting');
+      expect(agedInPrimary.style.getPropertyValue('--tg-slot-index')).toBe('4');
       expect(agedInPrimary).toHaveAttribute('aria-hidden', 'true');
+      expect(
+        (primaryList.querySelector('li[data-task-id="run-1"]') as HTMLLIElement).style.getPropertyValue(
+          '--tg-slot-index'
+        )
+      ).toBe('1');
       expect(container.querySelectorAll('li[data-task-id="run-4"]')).toHaveLength(1);
       expect(screen.queryByTestId('toggle-more-runs')).not.toBeInTheDocument();
 
-      // After 680ms exit envelope completes, run-4 unmounts from primary and moves to overflow
-      vi.advanceTimersByTime(680);
+      // After 520ms exit envelope completes, run-4 unmounts from primary and moves to static overflow
+      vi.advanceTimersByTime(520);
+      expect(primaryList.style.height).toBe('170px');
       expect(primaryList.querySelector('li[data-task-id="run-4"]')).toBeNull();
       expect(screen.getByTestId('toggle-more-runs')).toHaveTextContent('Show 1 more');
       const olderList = document.getElementById('older-local-runs') as HTMLElement;
       const agedInOverflow = olderList.querySelector('li[data-task-id="run-4"]') as HTMLLIElement;
       expect(agedInOverflow).toBeTruthy();
+      expect(agedInOverflow).toHaveClass('tg-feed-overflow-slot');
+      expect(agedInOverflow.style.getPropertyValue('--tg-slot-index')).toBe('');
       expect(agedInOverflow).toHaveAttribute('data-phase', 'open');
 
       // Clicking "Show N more" mid-exit flushes exiting row into overflow with zero duplicates
@@ -5057,13 +5086,13 @@ describe('UX-9 smoothness, stability, and mobile layout regressions', () => {
       expect(container.querySelector('li[data-task-id="t-rm-fast"]')).toBe(fastNode);
       expect(fastNode).toHaveAttribute('data-row-state', 'completed');
 
-      // New row enters immediately as open, and aged row moves immediately to overflow (never exiting)
+      // New row enters immediately as open at slot 0, existing rows shift --tg-slot-index, aged row moves immediately to overflow (never exiting)
       setRuns([makeRun('rm-new', 0), ...runs()]);
-      const primaryList = screen.getByTestId('recent-local-runs');
-      expect(primaryList.querySelector('li[data-task-id="rm-new"]')).toHaveAttribute(
-        'data-phase',
-        'open'
-      );
+      const primaryList = screen.getByTestId('recent-local-runs') as HTMLOListElement;
+      const newRow = primaryList.querySelector('li[data-task-id="rm-new"]') as HTMLLIElement;
+      expect(newRow).toHaveAttribute('data-phase', 'open');
+      expect(newRow.style.getPropertyValue('--tg-slot-index')).toBe('0');
+      expect(fastNode.style.getPropertyValue('--tg-slot-index')).toBe('1');
       expect(primaryList.querySelector('li[data-task-id="rm-3"]')).toBeNull();
       expect(screen.getByTestId('toggle-more-runs')).toHaveTextContent('Show 1 more');
     } finally {

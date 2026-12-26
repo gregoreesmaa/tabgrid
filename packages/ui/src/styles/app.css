@@ -200,34 +200,55 @@
   min-height: 0;
 }
 
-.tg-feed-slot {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  transform: translateY(-6px);
-  transition:
-    grid-template-rows 680ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 620ms cubic-bezier(0.22, 1, 0.36, 1),
-    margin-bottom 680ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.tg-feed-slot[data-phase="open"] {
-  grid-template-rows: 1fr;
-  opacity: 1;
-  transform: translateY(0);
-}
-
-.tg-feed-slot[data-phase="exiting"] {
-  grid-template-rows: 0fr;
-  opacity: 0;
-  transform: translateY(6px);
-  pointer-events: none;
-}
-
-.tg-feed-slot-inner {
+ol.tg-feed-list {
+  position: relative;
+  margin: 0;
+  padding: 0;
+  list-style: none;
   overflow: hidden;
-  min-height: 0;
+  contain: layout style;
+}
+
+ol.tg-feed-list > .tg-feed-slot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 38px;
+  will-change: transform, opacity;
+  opacity: 1;
+  transform: translate3d(0, calc(var(--tg-slot-index, 0) * 44px), 0) scale(1);
+  transition:
+    transform 560ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 520ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+ol.tg-feed-list > .tg-feed-slot[data-phase="entering"] {
+  opacity: 0;
+  transform: translate3d(0, -14px, 0) scale(0.985);
+}
+
+ol.tg-feed-list > .tg-feed-slot[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, calc(var(--tg-slot-index, 0) * 44px), 0) scale(1);
+}
+
+ol.tg-feed-list > .tg-feed-slot[data-phase="exiting"] {
+  opacity: 0;
+  transform: translate3d(0, calc(var(--tg-slot-index, 0) * 44px), 0) scale(1);
+  pointer-events: none;
+  transition:
+    transform 520ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 520ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tg-feed-overflow-list {
+  margin: 0;
+  list-style: none;
+}
+
+.tg-feed-overflow-slot {
+  position: static;
 }
 
 .tg-row-enter {
@@ -314,10 +335,13 @@
     transition: none !important;
   }
 
-  .tg-feed-slot[data-phase="open"] {
-    grid-template-rows: 1fr !important;
+  ol.tg-feed-list > .tg-feed-slot {
+    will-change: auto;
+  }
+
+  ol.tg-feed-list > .tg-feed-slot[data-phase="open"] {
     opacity: 1 !important;
-    transform: none !important;
+    transform: translate3d(0, calc(var(--tg-slot-index, 0) * 44px), 0) !important;
   }
 
   .tg-row-enter,
