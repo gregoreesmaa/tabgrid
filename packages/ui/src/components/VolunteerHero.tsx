@@ -84,8 +84,10 @@ const COLLAPSE_DURATION_MS = 440;
 const FEED_ENTER_STAGGER_MS = 160;
 const FEED_EXIT_MS = 520;
 const FAST_TASK_MIN_ACTIVE_MS = 400;
+const FEED_SETTLE_MS = 820;
 
 type FeedRowPhase = 'entering' | 'open' | 'exiting';
+type FeedRowSettled = 'completed' | 'failed' | null;
 
 type UnifiedFeedItem =
   | {
@@ -114,6 +116,8 @@ interface FeedRowHandle {
   setPhase: (next: FeedRowPhase) => void;
   slotIndex: () => number;
   setSlotIndex: (next: number) => void;
+  settled: () => FeedRowSettled;
+  setSettled: (next: FeedRowSettled) => void;
 }
 
 function sameFeedItem(a: UnifiedFeedItem, b: UnifiedFeedItem): boolean {
@@ -385,6 +389,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   const exitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const fastFinishTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const fastFinishPending = new Map<string, UnifiedFeedItem>();
+  const settleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const activeFirstSeenAt = new Map<string, number>();
   let hasInitialFeedMount = false;
 
@@ -420,6 +425,33 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     fastFinishPending.delete(slotId);
   };
 
+  const cancelRowSettle = (slotId: string) => {
+    const timer = settleTimers.get(slotId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      settleTimers.delete(slotId);
+    }
+  };
+
+  const triggerRowSettle = (
+    handle: FeedRowHandle,
+    status: 'completed' | 'failed'
+  ) => {
+    cancelRowSettle(handle.slotId);
+    if (prefersReducedMotion()) {
+      handle.setSettled(null);
+      return;
+    }
+    handle.setSettled(status);
+    const timer = setTimeout(() => {
+      settleTimers.delete(handle.slotId);
+      if (rowCache.get(handle.slotId) === handle) {
+        handle.setSettled(null);
+      }
+    }, FEED_SETTLE_MS);
+    settleTimers.set(handle.slotId, timer);
+  };
+
   const clearFeedTimers = () => {
     for (const timer of enterTimers.values()) {
       clearTimeout(timer);
@@ -440,6 +472,10 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     }
     fastFinishTimers.clear();
     fastFinishPending.clear();
+    for (const timer of settleTimers.values()) {
+      clearTimeout(timer);
+    }
+    settleTimers.clear();
     exitingMap.clear();
     activeFirstSeenAt.clear();
     prevPrimaryFinishedIds.clear();
@@ -706,6 +742,8 @@ export function VolunteerHero(props: VolunteerHeroProps) {
         const current = existing.item();
         if (nextItem.kind === 'active') {
           cancelFastFinish(slotId);
+          cancelRowSettle(slotId);
+          existing.setSettled(null);
           if (!activeFirstSeenAt.has(slotId)) {
             activeFirstSeenAt.set(
               slotId,
@@ -737,6 +775,9 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                 activeFirstSeenAt.delete(slotId);
                 if (pending && rowCache.get(slotId) === existing) {
                   existing.setItem(pending);
+                  if (pending.kind === 'finished') {
+                    triggerRowSettle(existing, pending.status);
+                  }
                 }
               }, remaining);
               fastFinishTimers.set(slotId, timer);
@@ -745,6 +786,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
             cancelFastFinish(slotId);
             activeFirstSeenAt.delete(slotId);
             existing.setItem(nextItem);
+            triggerRowSettle(existing, nextItem.status);
           }
         } else {
           cancelFastFinish(slotId);
@@ -767,6 +809,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
       const [item, setItem] = createSignal<UnifiedFeedItem>(nextItem);
       const [phase, setPhase] = createSignal<FeedRowPhase>('open');
       const [slotIndex, setSlotIndex] = createSignal<number>(0);
+      const [settled, setSettled] = createSignal<FeedRowSettled>(null);
       const handle: FeedRowHandle = {
         slotId,
         item,
@@ -774,7 +817,9 @@ export function VolunteerHero(props: VolunteerHeroProps) {
         phase,
         setPhase,
         slotIndex,
-        setSlotIndex
+        setSlotIndex,
+        settled,
+        setSettled
       };
       rowCache.set(slotId, handle);
       newlyCreatedIds.add(slotId);
@@ -854,6 +899,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
         cancelRowEnter(cachedId);
         cancelRowExit(cachedId);
         cancelFastFinish(cachedId);
+        cancelRowSettle(cachedId);
         exitingMap.delete(cachedId);
         activeFirstSeenAt.delete(cachedId);
         rowCache.delete(cachedId);
@@ -872,6 +918,8 @@ export function VolunteerHero(props: VolunteerHeroProps) {
       const pending = fastFinishPending.get(slotId);
       if (pending) {
         cancelFastFinish(slotId);
+        cancelRowSettle(slotId);
+        handle.setSettled(null);
         activeFirstSeenAt.delete(slotId);
         handle.setItem(pending);
       }
@@ -976,6 +1024,13 @@ export function VolunteerHero(props: VolunteerHeroProps) {
       const current = item();
       return current.kind === 'active' ? clampProgressPct(current.progress) : 0;
     };
+    const barScaleX = () => {
+      if (!isRowActive()) {
+        return 1;
+      }
+      const pct = progressPct();
+      return (pct === 0 ? 12 : Math.max(2, pct)) / 100;
+    };
     const activeStatusLabel = () => {
       const current = item();
       if (current.kind !== 'active') {
@@ -1009,6 +1064,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
               ? 'border-accent/25 bg-accent/[0.06]'
               : 'border-border/50 bg-surface/65'
           }`}
+          data-settled={handle.settled() ?? undefined}
         >
           <div class="flex min-w-0 items-center gap-2">
             <Show
@@ -1016,12 +1072,43 @@ export function VolunteerHero(props: VolunteerHeroProps) {
               fallback={
                 <>
                   <span
-                    class={`inline-flex h-3 w-3 shrink-0 items-center justify-center text-[11px] font-semibold ${
+                    class={`tg-settle-badge inline-flex h-3 w-3 shrink-0 items-center justify-center ${
                       isCompleted() ? 'text-ok' : 'text-err'
                     }`}
                     aria-hidden="true"
                   >
-                    {isCompleted() ? '\u2713' : '\u2715'}
+                    <Show
+                      when={isCompleted()}
+                      fallback={
+                        <svg
+                          class="h-3 w-3"
+                          viewBox="0 0 12 12"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.75"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <path class="tg-settle-cross-a" d="M3 3L9 9" />
+                          <path class="tg-settle-cross-b" d="M9 3L3 9" />
+                        </svg>
+                      }
+                    >
+                      <svg
+                        class="h-3 w-3"
+                        viewBox="0 0 12 12"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.75"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path
+                          class="tg-settle-check"
+                          d="M2.25 6.4L4.85 9L9.75 3.25"
+                        />
+                      </svg>
+                    </Show>
                   </span>
                   <span class="sr-only">
                     {isCompleted() ? 'completed' : 'failed'}
@@ -1046,7 +1133,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
             fallback={
               <Show when={finishedItem()}>
                 {(run) => (
-                  <div class="flex shrink-0 items-center gap-1.5 text-[11px] text-dim tabular-nums">
+                  <div class="tg-settle-meta flex shrink-0 items-center gap-1.5 text-[11px] text-dim tabular-nums">
                     <Show
                       when={
                         run().durationMs !== undefined &&
@@ -1067,21 +1154,26 @@ export function VolunteerHero(props: VolunteerHeroProps) {
             </span>
           </Show>
 
-          <Show when={isRowActive()}>
+          <Show when={isRowActive() || handle.settled() !== null}>
             <div
-              class="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-border/40"
-              role="progressbar"
-              aria-label="Task progress"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={progressPct()}
+              class="tg-bar-track pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-border/40"
+              role={isRowActive() ? 'progressbar' : undefined}
+              aria-label={isRowActive() ? 'Task progress' : undefined}
+              aria-valuemin={isRowActive() ? 0 : undefined}
+              aria-valuemax={isRowActive() ? 100 : undefined}
+              aria-valuenow={isRowActive() ? progressPct() : undefined}
+              aria-hidden={!isRowActive() ? 'true' : undefined}
             >
               <div
-                class={`tg-bar-smooth h-full bg-accent/85 ${
-                  progressPct() === 0 ? 'animate-pulse' : ''
+                class={`tg-bar-fill tg-bar-smooth h-full w-full origin-left ${
+                  isRowActive()
+                    ? `bg-accent/85 ${progressPct() === 0 ? 'animate-pulse' : ''}`
+                    : handle.settled() === 'failed'
+                      ? 'bg-err/85'
+                      : 'bg-ok/85'
                 }`}
                 style={{
-                  width: `${progressPct() === 0 ? 12 : Math.max(2, progressPct())}%`
+                  transform: `scaleX(${barScaleX()})`
                 }}
               />
             </div>

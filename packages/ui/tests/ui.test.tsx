@@ -5101,3 +5101,548 @@ describe('UX-9 smoothness, stability, and mobile layout regressions', () => {
     }
   });
 });
+
+describe('VolunteerHero task settle animations', () => {
+  const mockMatchMedia = (reduced: boolean) => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn((query: string) => ({
+      matches: reduced && query === '(prefers-reduced-motion: reduce)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    })) as unknown as typeof window.matchMedia;
+    return () => {
+      window.matchMedia = origMatchMedia;
+    };
+  };
+
+  it('settles live active -> completed rows in place with checkmark SVG, progress bar resolve, and 820ms cleanup', () => {
+    vi.useFakeTimers();
+    const restoreMatchMedia = mockMatchMedia(false);
+
+    try {
+      const slowTask: TaskRecord = {
+        ...SAMPLE_TASKS[0]!,
+        id: 't-settle-ok-slow',
+        key: 'tile-slow-ok'
+      };
+      const fastTask: TaskRecord = {
+        ...SAMPLE_TASKS[0]!,
+        id: 't-settle-ok-fast',
+        key: 'tile-fast-ok'
+      };
+      const startTs = Date.now();
+      const [activeTasks, setActiveTasks] = createSignal<ActiveTaskView[]>([
+        { task: slowTask, progress: 0.4, startedAt: startTs },
+        { task: fastTask, progress: 0.25, startedAt: startTs }
+      ]);
+      const [recentRuns, setRecentRuns] = createSignal<RecentRunView[]>([]);
+
+      const { container } = render(() => (
+        <VolunteerHero
+          status="busy"
+          workerId="w-1"
+          deviceName="Mac"
+          concurrency={2}
+          wakeLockEnabled={false}
+          wakeLockSupported={false}
+          wakeLockActive={false}
+          tagsInput=""
+          coordinatorUrl="http://127.0.0.1:8765"
+          activeTasks={activeTasks()}
+          recentRuns={recentRuns()}
+          completedCount={recentRuns().length}
+          failedCount={0}
+          avgDurationMs={250}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+
+      const fastLi = container.querySelector('li[data-task-id="t-settle-ok-fast"]') as HTMLLIElement;
+      const slowLi = container.querySelector('li[data-task-id="t-settle-ok-slow"]') as HTMLLIElement;
+      expect(fastLi).toHaveAttribute('data-row-state', 'active');
+      expect(slowLi).toHaveAttribute('data-row-state', 'active');
+
+      // 1) Fast task finishes at 60ms (< 400ms FAST_TASK_MIN_ACTIVE_MS): holds active until 400ms
+      vi.advanceTimersByTime(60);
+      setRecentRuns([
+        {
+          taskId: 't-settle-ok-fast',
+          key: 'tile-fast-ok',
+          executor: 'webgpu-compute',
+          status: 'completed',
+          durationMs: 60,
+          finishedAt: Date.now()
+        }
+      ]);
+      setActiveTasks([{ task: slowTask, progress: 0.7, startedAt: startTs }]);
+
+      const fastRow = fastLi.querySelector('.tg-task-row') as HTMLElement;
+      expect(fastRow).not.toHaveAttribute('data-settled');
+      expect(fastLi).toHaveAttribute('data-row-state', 'active');
+
+      // Advance remaining 340ms -> fast task settles at 400ms with zero DOM teardown
+      vi.advanceTimersByTime(340);
+      expect(container.querySelector('li[data-task-id="t-settle-ok-fast"]')).toBe(fastLi);
+      expect(fastLi).toHaveAttribute('data-row-state', 'completed');
+      expect(fastRow).toHaveAttribute('data-settled', 'completed');
+      expect(fastRow.querySelector('.tg-settle-check')).toBeInTheDocument();
+      expect(fastRow.querySelector('.sr-only')).toHaveTextContent('completed');
+
+      const fastBarTrack = fastRow.querySelector('.tg-bar-track') as HTMLElement;
+      expect(fastBarTrack).toBeInTheDocument();
+      expect(fastBarTrack).toHaveAttribute('aria-hidden', 'true');
+      expect(fastBarTrack).not.toHaveAttribute('role');
+      const fastBarFill = fastRow.querySelector('.tg-bar-fill') as HTMLElement;
+      expect(fastBarFill).toBeInTheDocument();
+      expect(fastBarFill.style.transform).toBe('scaleX(1)');
+      expect(fastBarFill).toHaveClass('bg-ok/85');
+
+      // 2) Slow task finishes at 450ms (>= 400ms): settles immediately with zero delay
+      vi.advanceTimersByTime(50);
+      setRecentRuns((prev) => [
+        {
+          taskId: 't-settle-ok-slow',
+          key: 'tile-slow-ok',
+          executor: 'webgpu-compute',
+          status: 'completed',
+          durationMs: 450,
+          finishedAt: Date.now()
+        },
+        ...prev
+      ]);
+      setActiveTasks([]);
+
+      const slowRow = slowLi.querySelector('.tg-task-row') as HTMLElement;
+      expect(container.querySelector('li[data-task-id="t-settle-ok-slow"]')).toBe(slowLi);
+      expect(slowLi).toHaveAttribute('data-row-state', 'completed');
+      expect(slowRow).toHaveAttribute('data-settled', 'completed');
+      expect(slowRow.querySelector('.tg-settle-check')).toBeInTheDocument();
+      const slowBarTrack = slowRow.querySelector('.tg-bar-track') as HTMLElement;
+      expect(slowBarTrack).toBeInTheDocument();
+      expect(slowBarTrack).toHaveAttribute('aria-hidden', 'true');
+      expect(slowBarTrack).not.toHaveAttribute('role');
+      expect((slowRow.querySelector('.tg-bar-fill') as HTMLElement).style.transform).toBe(
+        'scaleX(1)'
+      );
+
+      // 770ms later (820ms after fast task settled): fast task clears data-settled & unmounts bar; slow task still settling
+      vi.advanceTimersByTime(770);
+      expect(fastRow).not.toHaveAttribute('data-settled');
+      expect(fastRow.querySelector('.tg-bar-track')).toBeNull();
+      expect(fastRow.querySelector('.tg-settle-check')).toBeInTheDocument();
+      expect(slowRow).toHaveAttribute('data-settled', 'completed');
+      expect(slowRow.querySelector('.tg-bar-track')).toBeInTheDocument();
+
+      // 50ms later (820ms after slow task settled): slow task clears data-settled & unmounts bar
+      vi.advanceTimersByTime(50);
+      expect(slowRow).not.toHaveAttribute('data-settled');
+      expect(slowRow.querySelector('.tg-bar-track')).toBeNull();
+      expect(slowRow.querySelector('.tg-settle-check')).toBeInTheDocument();
+    } finally {
+      restoreMatchMedia();
+      vi.useRealTimers();
+    }
+  });
+
+  it('settles live active -> failed rows with cross SVG paths, sr-only label, error bar styling, and 820ms cleanup', () => {
+    vi.useFakeTimers();
+    const restoreMatchMedia = mockMatchMedia(false);
+
+    try {
+      const failTask: TaskRecord = {
+        ...SAMPLE_TASKS[0]!,
+        id: 't-settle-err',
+        key: 'tile-fail'
+      };
+      const startTs = Date.now();
+      const [activeTasks, setActiveTasks] = createSignal<ActiveTaskView[]>([
+        { task: failTask, progress: 0.55, startedAt: startTs }
+      ]);
+      const [recentRuns, setRecentRuns] = createSignal<RecentRunView[]>([]);
+
+      const { container } = render(() => (
+        <VolunteerHero
+          status="busy"
+          workerId="w-1"
+          deviceName="Mac"
+          concurrency={2}
+          wakeLockEnabled={false}
+          wakeLockSupported={false}
+          wakeLockActive={false}
+          tagsInput=""
+          coordinatorUrl="http://127.0.0.1:8765"
+          activeTasks={activeTasks()}
+          recentRuns={recentRuns()}
+          completedCount={0}
+          failedCount={recentRuns().length}
+          avgDurationMs={null}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+
+      const li = container.querySelector('li[data-task-id="t-settle-err"]') as HTMLLIElement;
+      expect(li).toHaveAttribute('data-row-state', 'active');
+
+      // Runs >= 400ms then fails
+      vi.advanceTimersByTime(450);
+      setRecentRuns([
+        {
+          taskId: 't-settle-err',
+          key: 'tile-fail',
+          executor: 'webgpu-compute',
+          status: 'failed',
+          durationMs: 450,
+          finishedAt: Date.now()
+        }
+      ]);
+      setActiveTasks([]);
+
+      expect(container.querySelector('li[data-task-id="t-settle-err"]')).toBe(li);
+      expect(li).toHaveAttribute('data-row-state', 'failed');
+      const row = li.querySelector('.tg-task-row') as HTMLElement;
+      expect(row).toHaveAttribute('data-settled', 'failed');
+      expect(row.querySelector('.tg-settle-cross-a')).toBeInTheDocument();
+      expect(row.querySelector('.tg-settle-cross-b')).toBeInTheDocument();
+      expect(row.querySelector('.sr-only')).toHaveTextContent('failed');
+
+      const barTrack = row.querySelector('.tg-bar-track') as HTMLElement;
+      expect(barTrack).toBeInTheDocument();
+      expect(barTrack).toHaveAttribute('aria-hidden', 'true');
+      expect(barTrack).not.toHaveAttribute('role');
+      const barFill = row.querySelector('.tg-bar-fill') as HTMLElement;
+      expect(barFill).toBeInTheDocument();
+      expect(barFill.className).toContain('bg-err');
+      expect(barFill.style.transform).toBe('scaleX(1)');
+
+      // Still settling at 819ms
+      vi.advanceTimersByTime(819);
+      expect(row).toHaveAttribute('data-settled', 'failed');
+      expect(row.querySelector('.tg-bar-track')).toBeInTheDocument();
+
+      // Cleared cleanly at 820ms
+      vi.advanceTimersByTime(1);
+      expect(row).not.toHaveAttribute('data-settled');
+      expect(row.querySelector('.tg-bar-track')).toBeNull();
+      expect(row.querySelector('.tg-settle-cross-a')).toBeInTheDocument();
+      expect(row.querySelector('.tg-settle-cross-b')).toBeInTheDocument();
+    } finally {
+      restoreMatchMedia();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not attach data-settled or mount .tg-bar-track for initial-mount or historical finished rows', () => {
+    vi.useFakeTimers();
+    const restoreMatchMedia = mockMatchMedia(false);
+
+    try {
+      const now = Date.now();
+      const [recentRuns, setRecentRuns] = createSignal<RecentRunView[]>([
+        {
+          taskId: 'hist-ok',
+          key: 'hist-ok',
+          executor: 'builtin-demo',
+          status: 'completed',
+          durationMs: 90,
+          finishedAt: now - 3000
+        },
+        {
+          taskId: 'hist-err',
+          key: 'hist-err',
+          executor: 'builtin-demo',
+          status: 'failed',
+          durationMs: 110,
+          finishedAt: now - 5000
+        }
+      ]);
+
+      const { container } = render(() => (
+        <VolunteerHero
+          status="online"
+          workerId="w-1"
+          deviceName="Mac"
+          concurrency={2}
+          wakeLockEnabled={false}
+          wakeLockSupported={false}
+          wakeLockActive={false}
+          tagsInput=""
+          coordinatorUrl="http://127.0.0.1:8765"
+          activeTasks={[]}
+          recentRuns={recentRuns()}
+          completedCount={1}
+          failedCount={1}
+          avgDurationMs={90}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+
+      const okRow = container.querySelector('li[data-task-id="hist-ok"] .tg-task-row') as HTMLElement;
+      const errRow = container.querySelector('li[data-task-id="hist-err"] .tg-task-row') as HTMLElement;
+
+      expect(okRow).not.toHaveAttribute('data-settled');
+      expect(okRow.querySelector('.tg-bar-track')).toBeNull();
+      expect(okRow.querySelector('.tg-settle-check')).toBeInTheDocument();
+
+      expect(errRow).not.toHaveAttribute('data-settled');
+      expect(errRow.querySelector('.tg-bar-track')).toBeNull();
+      expect(errRow.querySelector('.tg-settle-cross-a')).toBeInTheDocument();
+      expect(errRow.querySelector('.tg-settle-cross-b')).toBeInTheDocument();
+
+      // Newly arriving historical finished row (never active) also skips settle & bar
+      setRecentRuns((prev) => [
+        {
+          taskId: 'hist-new-ok',
+          key: 'hist-new-ok',
+          executor: 'builtin-demo',
+          status: 'completed',
+          durationMs: 42,
+          finishedAt: Date.now()
+        },
+        ...prev
+      ]);
+      const newHistRow = container.querySelector(
+        'li[data-task-id="hist-new-ok"] .tg-task-row'
+      ) as HTMLElement;
+      expect(newHistRow).not.toHaveAttribute('data-settled');
+      expect(newHistRow.querySelector('.tg-bar-track')).toBeNull();
+    } finally {
+      restoreMatchMedia();
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels pending settle timer on rapid slotId re-activation and cleans up cleanly on unmount', () => {
+    vi.useFakeTimers();
+    const restoreMatchMedia = mockMatchMedia(false);
+
+    try {
+      const reusedTask: TaskRecord = {
+        ...SAMPLE_TASKS[0]!,
+        id: 't-reuse',
+        key: 'reusable-slot'
+      };
+      const startTs = Date.now();
+      const [activeTasks, setActiveTasks] = createSignal<ActiveTaskView[]>([
+        { task: reusedTask, progress: 0.5, startedAt: startTs }
+      ]);
+      const [recentRuns, setRecentRuns] = createSignal<RecentRunView[]>([]);
+
+      const { container, unmount } = render(() => (
+        <VolunteerHero
+          status="busy"
+          workerId="w-1"
+          deviceName="Mac"
+          concurrency={2}
+          wakeLockEnabled={false}
+          wakeLockSupported={false}
+          wakeLockActive={false}
+          tagsInput=""
+          coordinatorUrl="http://127.0.0.1:8765"
+          activeTasks={activeTasks()}
+          recentRuns={recentRuns()}
+          completedCount={recentRuns().length}
+          failedCount={0}
+          avgDurationMs={420}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+
+      const li = container.querySelector('li[data-task-id="t-reuse"]') as HTMLLIElement;
+      const row = li.querySelector('.tg-task-row') as HTMLElement;
+
+      // Finish after 450ms -> enters 820ms settle window
+      vi.advanceTimersByTime(450);
+      setRecentRuns([
+        {
+          taskId: 't-reuse',
+          key: 'reusable-slot',
+          executor: 'webgpu-compute',
+          status: 'completed',
+          durationMs: 450,
+          finishedAt: Date.now()
+        }
+      ]);
+      setActiveTasks([]);
+      expect(row).toHaveAttribute('data-settled', 'completed');
+
+      // Re-activate the exact same slotId mid-settle (at 300ms)
+      vi.advanceTimersByTime(300);
+      setActiveTasks([{ task: reusedTask, progress: 0.2, startedAt: Date.now() }]);
+      expect(container.querySelector('li[data-task-id="t-reuse"]')).toBe(li);
+      expect(li).toHaveAttribute('data-row-state', 'active');
+      expect(row).not.toHaveAttribute('data-settled');
+      expect(within(li).getByRole('progressbar')).toHaveAttribute('aria-valuenow', '20');
+
+      // Advance past the original 820ms deadline -> cancelled timer must not affect active state
+      vi.advanceTimersByTime(600);
+      expect(li).toHaveAttribute('data-row-state', 'active');
+      expect(row).not.toHaveAttribute('data-settled');
+      expect(within(li).getByRole('progressbar')).toBeInTheDocument();
+
+      // Finish a second time -> starts a fresh settle timer, then unmount mid-settle
+      setRecentRuns([
+        {
+          taskId: 't-reuse',
+          key: 'reusable-slot',
+          executor: 'webgpu-compute',
+          status: 'failed',
+          durationMs: 600,
+          finishedAt: Date.now()
+        }
+      ]);
+      setActiveTasks([]);
+      expect(row).toHaveAttribute('data-settled', 'failed');
+
+      unmount();
+      // Advancing timers after unmount must not throw or leave leaked timers
+      expect(() => vi.advanceTimersByTime(2000)).not.toThrow();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      restoreMatchMedia();
+      vi.useRealTimers();
+    }
+  });
+
+  it('bypasses data-settled and renders static SVG icons immediately under prefers-reduced-motion: reduce', () => {
+    vi.useFakeTimers();
+    const restoreMatchMedia = mockMatchMedia(true);
+
+    try {
+      const okTask: TaskRecord = {
+        ...SAMPLE_TASKS[0]!,
+        id: 't-rm-settle-ok',
+        key: 'rm-settle-ok'
+      };
+      const errTask: TaskRecord = {
+        ...SAMPLE_TASKS[0]!,
+        id: 't-rm-settle-err',
+        key: 'rm-settle-err'
+      };
+      const startTs = Date.now();
+      const [activeTasks, setActiveTasks] = createSignal<ActiveTaskView[]>([
+        { task: okTask, progress: 0.3, startedAt: startTs },
+        { task: errTask, progress: 0.4, startedAt: startTs }
+      ]);
+      const [recentRuns, setRecentRuns] = createSignal<RecentRunView[]>([]);
+
+      const { container } = render(() => (
+        <VolunteerHero
+          status="busy"
+          workerId="w-1"
+          deviceName="Mac"
+          concurrency={2}
+          wakeLockEnabled={false}
+          wakeLockSupported={false}
+          wakeLockActive={false}
+          tagsInput=""
+          coordinatorUrl="http://127.0.0.1:8765"
+          activeTasks={activeTasks()}
+          recentRuns={recentRuns()}
+          completedCount={1}
+          failedCount={1}
+          avgDurationMs={50}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+
+      const okLi = container.querySelector('li[data-task-id="t-rm-settle-ok"]') as HTMLLIElement;
+      const errLi = container.querySelector('li[data-task-id="t-rm-settle-err"]') as HTMLLIElement;
+
+      // Finish both tasks immediately (no settle delay, no data-settled)
+      setRecentRuns([
+        {
+          taskId: 't-rm-settle-ok',
+          key: 'rm-settle-ok',
+          executor: 'webgpu-compute',
+          status: 'completed',
+          durationMs: 20,
+          finishedAt: Date.now()
+        },
+        {
+          taskId: 't-rm-settle-err',
+          key: 'rm-settle-err',
+          executor: 'webgpu-compute',
+          status: 'failed',
+          durationMs: 25,
+          finishedAt: Date.now()
+        }
+      ]);
+      setActiveTasks([]);
+
+      const okRow = okLi.querySelector('.tg-task-row') as HTMLElement;
+      expect(container.querySelector('li[data-task-id="t-rm-settle-ok"]')).toBe(okLi);
+      expect(okLi).toHaveAttribute('data-row-state', 'completed');
+      expect(okRow).not.toHaveAttribute('data-settled');
+      expect(okRow.querySelector('.tg-bar-track')).toBeNull();
+      expect(okRow.querySelector('.tg-settle-check')).toBeInTheDocument();
+      expect(okRow.querySelector('.sr-only')).toHaveTextContent('completed');
+
+      const errRow = errLi.querySelector('.tg-task-row') as HTMLElement;
+      expect(container.querySelector('li[data-task-id="t-rm-settle-err"]')).toBe(errLi);
+      expect(errLi).toHaveAttribute('data-row-state', 'failed');
+      expect(errRow).not.toHaveAttribute('data-settled');
+      expect(errRow.querySelector('.tg-bar-track')).toBeNull();
+      expect(errRow.querySelector('.tg-settle-cross-a')).toBeInTheDocument();
+      expect(errRow.querySelector('.tg-settle-cross-b')).toBeInTheDocument();
+      expect(errRow.querySelector('.sr-only')).toHaveTextContent('failed');
+    } finally {
+      restoreMatchMedia();
+      vi.useRealTimers();
+    }
+  });
+});
