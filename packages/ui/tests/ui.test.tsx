@@ -4539,4 +4539,396 @@ describe('UX-9 smoothness, stability, and mobile layout regressions', () => {
     expect(guideCollapse).toHaveAttribute('aria-hidden', 'true');
     expect(guideCollapse).toHaveAttribute('inert');
   });
+
+  it('smoothly staggers entering -> open phases for newly arriving tasks in VolunteerHero', () => {
+    vi.useFakeTimers();
+    const origRaf = window.requestAnimationFrame;
+    const origCancelRaf = window.cancelAnimationFrame;
+    const origMatchMedia = window.matchMedia;
+    let nextRafId = 1;
+    const rafMap = new Map<number, FrameRequestCallback>();
+    const flushRaf = () => {
+      const callbacks = [...rafMap.values()];
+      rafMap.clear();
+      for (const cb of callbacks) {
+        cb(performance.now());
+      }
+    };
+
+    window.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafMap.set(id, cb);
+      return id;
+    });
+    window.cancelAnimationFrame = vi.fn((id: number) => {
+      rafMap.delete(id);
+    });
+    window.matchMedia = vi.fn(() => ({
+      matches: false,
+      media: '',
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      const makeRun = (id: string): RecentRunView => ({
+        taskId: id,
+        key: id,
+        executor: 'builtin-demo',
+        status: 'completed',
+        durationMs: 25,
+        finishedAt: Date.now()
+      });
+
+      const [runs, setRuns] = createSignal<RecentRunView[]>([makeRun('initial-1')]);
+      const { container } = render(() => (
+        <VolunteerHero
+          status="online"
+          workerId="w-1"
+          deviceName="Mac"
+          concurrency={2}
+          wakeLockEnabled={false}
+          wakeLockSupported={false}
+          wakeLockActive={false}
+          tagsInput=""
+          coordinatorUrl="http://127.0.0.1:8765"
+          activeTasks={[]}
+          recentRuns={runs()}
+          completedCount={runs().length}
+          failedCount={0}
+          avgDurationMs={25}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+
+      // Initial mount row starts open immediately
+      const initialRow = container.querySelector('li[data-task-id="initial-1"]') as HTMLLIElement;
+      expect(initialRow).toHaveClass('tg-feed-slot');
+      expect(initialRow).toHaveAttribute('data-phase', 'open');
+
+      // Burst of 2 new rows arrives simultaneously
+      setRuns([makeRun('burst-2'), makeRun('burst-1'), makeRun('initial-1')]);
+
+      const rowBurst2 = container.querySelector('li[data-task-id="burst-2"]') as HTMLLIElement;
+      const rowBurst1 = container.querySelector('li[data-task-id="burst-1"]') as HTMLLIElement;
+      expect(rowBurst2).toHaveAttribute('data-phase', 'entering');
+      expect(rowBurst1).toHaveAttribute('data-phase', 'entering');
+
+      // First row opens after paint delay + rAF; second stays entering due to 220ms stagger
+      vi.advanceTimersByTime(30);
+      flushRaf();
+      expect(rowBurst2).toHaveAttribute('data-phase', 'open');
+      expect(rowBurst1).toHaveAttribute('data-phase', 'entering');
+
+      // Second row opens after the 220ms burst stagger + rAF
+      vi.advanceTimersByTime(220);
+      flushRaf();
+      expect(rowBurst1).toHaveAttribute('data-phase', 'open');
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCancelRaf;
+      window.matchMedia = origMatchMedia;
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers smooth exit for finished rows aging past DEFAULT_VISIBLE_RUNS before moving to overflow', () => {
+    vi.useFakeTimers();
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn(() => ({
+      matches: false,
+      media: '',
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      const makeRun = (id: string, offsetMs: number): RecentRunView => ({
+        taskId: id,
+        key: id,
+        executor: 'builtin-demo',
+        status: 'completed',
+        durationMs: 30,
+        finishedAt: Date.now() - offsetMs
+      });
+
+      const initial = [
+        makeRun('run-1', 1000),
+        makeRun('run-2', 2000),
+        makeRun('run-3', 3000),
+        makeRun('run-4', 4000)
+      ];
+      const [runs, setRuns] = createSignal<RecentRunView[]>(initial);
+
+      const { container } = render(() => (
+        <VolunteerHero
+          status="online"
+          workerId="w-1"
+          deviceName="Mac"
+          concurrency={2}
+          wakeLockEnabled={false}
+          wakeLockSupported={false}
+          wakeLockActive={false}
+          tagsInput=""
+          coordinatorUrl="http://127.0.0.1:8765"
+          activeTasks={[]}
+          recentRuns={runs()}
+          completedCount={runs().length}
+          failedCount={0}
+          avgDurationMs={30}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+
+      const agedNodeBefore = container.querySelector('li[data-task-id="run-4"]') as HTMLLIElement;
+      expect(agedNodeBefore).toHaveAttribute('data-phase', 'open');
+
+      // Push a 5th newer run -> run-4 ages past DEFAULT_VISIBLE_RUNS (4)
+      setRuns([makeRun('run-5', 0), ...initial]);
+
+      // Exact same DOM node stays in primary list in exiting phase (zero duplication in overflow)
+      const primaryList = screen.getByTestId('recent-local-runs');
+      const agedInPrimary = primaryList.querySelector('li[data-task-id="run-4"]') as HTMLLIElement;
+      expect(agedInPrimary).toBe(agedNodeBefore);
+      expect(agedInPrimary).toHaveAttribute('data-phase', 'exiting');
+      expect(agedInPrimary).toHaveAttribute('aria-hidden', 'true');
+      expect(container.querySelectorAll('li[data-task-id="run-4"]')).toHaveLength(1);
+      expect(screen.queryByTestId('toggle-more-runs')).not.toBeInTheDocument();
+
+      // After 680ms exit envelope completes, run-4 unmounts from primary and moves to overflow
+      vi.advanceTimersByTime(680);
+      expect(primaryList.querySelector('li[data-task-id="run-4"]')).toBeNull();
+      expect(screen.getByTestId('toggle-more-runs')).toHaveTextContent('Show 1 more');
+      const olderList = document.getElementById('older-local-runs') as HTMLElement;
+      const agedInOverflow = olderList.querySelector('li[data-task-id="run-4"]') as HTMLLIElement;
+      expect(agedInOverflow).toBeTruthy();
+      expect(agedInOverflow).toHaveAttribute('data-phase', 'open');
+
+      // Clicking "Show N more" mid-exit flushes exiting row into overflow with zero duplicates
+      setRuns([makeRun('run-6', 0), makeRun('run-5', 500), ...initial]);
+      expect(primaryList.querySelector('li[data-task-id="run-3"]')).toHaveAttribute(
+        'data-phase',
+        'exiting'
+      );
+      fireEvent.click(screen.getByTestId('toggle-more-runs'));
+      expect(primaryList.querySelector('li[data-task-id="run-3"]')).toBeNull();
+      expect(container.querySelectorAll('li[data-task-id="run-3"]')).toHaveLength(1);
+      expect(
+        (document.getElementById('older-local-runs') as HTMLElement).querySelector(
+          'li[data-task-id="run-3"]'
+        )
+      ).toHaveAttribute('data-phase', 'open');
+    } finally {
+      window.matchMedia = origMatchMedia;
+      vi.useRealTimers();
+    }
+  });
+
+  it('prevents ultra-fast active tasks (< 400ms) from strobing and preserves DOM node on morph', () => {
+    vi.useFakeTimers();
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn(() => ({
+      matches: false,
+      media: '',
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      const fastTask: TaskRecord = {
+        ...SAMPLE_TASKS[0]!,
+        id: 't-fast',
+        key: 'fast-shard'
+      };
+      const startTs = Date.now();
+      const [activeTasks, setActiveTasks] = createSignal<ActiveTaskView[]>([
+        { task: fastTask, progress: 0.3, startedAt: startTs }
+      ]);
+      const [recentRuns, setRecentRuns] = createSignal<RecentRunView[]>([]);
+
+      const { container } = render(() => (
+        <VolunteerHero
+          status="busy"
+          workerId="w-1"
+          deviceName="Mac"
+          concurrency={2}
+          wakeLockEnabled={false}
+          wakeLockSupported={false}
+          wakeLockActive={false}
+          tagsInput=""
+          coordinatorUrl="http://127.0.0.1:8765"
+          activeTasks={activeTasks()}
+          recentRuns={recentRuns()}
+          completedCount={recentRuns().length}
+          failedCount={0}
+          avgDurationMs={50}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+
+      const originalNode = container.querySelector('li[data-task-id="t-fast"]') as HTMLLIElement;
+      expect(originalNode).toHaveAttribute('data-row-state', 'active');
+
+      // Finishes in 50ms (< 400ms)
+      vi.advanceTimersByTime(50);
+      setRecentRuns([
+        {
+          taskId: 't-fast',
+          key: 'fast-shard',
+          executor: 'webgpu-compute',
+          status: 'completed',
+          durationMs: 50,
+          finishedAt: Date.now()
+        }
+      ]);
+      setActiveTasks([]);
+
+      // Holds calmly at 100% active state on the exact same DOM node until 400ms
+      expect(container.querySelector('li[data-task-id="t-fast"]')).toBe(originalNode);
+      expect(originalNode).toHaveAttribute('data-row-state', 'active');
+      expect(within(originalNode).getByRole('progressbar')).toHaveAttribute('aria-valuenow', '100');
+
+      // After remaining 350ms, morphs smoothly in place to completed with zero DOM teardown
+      vi.advanceTimersByTime(350);
+      expect(container.querySelector('li[data-task-id="t-fast"]')).toBe(originalNode);
+      expect(originalNode).toHaveAttribute('data-row-state', 'completed');
+      expect(within(originalNode).queryByRole('progressbar')).not.toBeInTheDocument();
+      expect(originalNode).toHaveTextContent('50 ms');
+    } finally {
+      window.matchMedia = origMatchMedia;
+      vi.useRealTimers();
+    }
+  });
+
+  it('renders feed enter, exit, and fast morph immediately under prefers-reduced-motion: reduce', () => {
+    vi.useFakeTimers();
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn((query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      const makeRun = (id: string, offsetMs: number): RecentRunView => ({
+        taskId: id,
+        key: id,
+        executor: 'builtin-demo',
+        status: 'completed',
+        durationMs: 15,
+        finishedAt: Date.now() - offsetMs
+      });
+
+      const fastTask: TaskRecord = {
+        ...SAMPLE_TASKS[0]!,
+        id: 't-rm-fast',
+        key: 'rm-fast'
+      };
+      const [activeTasks, setActiveTasks] = createSignal<ActiveTaskView[]>([
+        { task: fastTask, progress: 0.2, startedAt: Date.now() }
+      ]);
+      const [runs, setRuns] = createSignal<RecentRunView[]>([
+        makeRun('rm-1', 1000),
+        makeRun('rm-2', 2000),
+        makeRun('rm-3', 3000)
+      ]);
+
+      const { container } = render(() => (
+        <VolunteerHero
+          status="busy"
+          workerId="w-1"
+          deviceName="Mac"
+          concurrency={2}
+          wakeLockEnabled={false}
+          wakeLockSupported={false}
+          wakeLockActive={false}
+          tagsInput=""
+          coordinatorUrl="http://127.0.0.1:8765"
+          activeTasks={activeTasks()}
+          recentRuns={runs()}
+          completedCount={runs().length}
+          failedCount={0}
+          avgDurationMs={15}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+
+      // Ultra-fast task finishes immediately under reduced motion
+      const fastNode = container.querySelector('li[data-task-id="t-rm-fast"]') as HTMLLIElement;
+      setRuns([makeRun('t-rm-fast', 0), ...runs()]);
+      setActiveTasks([]);
+      expect(container.querySelector('li[data-task-id="t-rm-fast"]')).toBe(fastNode);
+      expect(fastNode).toHaveAttribute('data-row-state', 'completed');
+
+      // New row enters immediately as open, and aged row moves immediately to overflow (never exiting)
+      setRuns([makeRun('rm-new', 0), ...runs()]);
+      const primaryList = screen.getByTestId('recent-local-runs');
+      expect(primaryList.querySelector('li[data-task-id="rm-new"]')).toHaveAttribute(
+        'data-phase',
+        'open'
+      );
+      expect(primaryList.querySelector('li[data-task-id="rm-3"]')).toBeNull();
+      expect(screen.getByTestId('toggle-more-runs')).toHaveTextContent('Show 1 more');
+    } finally {
+      window.matchMedia = origMatchMedia;
+      vi.useRealTimers();
+    }
+  });
 });

@@ -77,7 +77,13 @@ const CONCURRENCY_OPTIONS = [1, 2, 4, 6, 8] as const;
 const MAX_LOCAL_SAMPLES = 24;
 const BUSY_DWELL_MS = 650;
 const DEFAULT_VISIBLE_RUNS = 4;
-const COLLAPSE_DURATION_MS = 240;
+const COLLAPSE_DURATION_MS = 440;
+const FEED_ENTER_PAINT_MS = 24;
+const FEED_ENTER_STAGGER_MS = 220;
+const FEED_EXIT_MS = 680;
+const FAST_TASK_MIN_ACTIVE_MS = 400;
+
+type FeedRowPhase = 'entering' | 'open' | 'exiting';
 
 type UnifiedFeedItem =
   | {
@@ -102,6 +108,8 @@ interface FeedRowHandle {
   slotId: string;
   item: () => UnifiedFeedItem;
   setItem: (next: UnifiedFeedItem) => void;
+  phase: () => FeedRowPhase;
+  setPhase: (next: FeedRowPhase) => void;
 }
 
 function sameFeedItem(a: UnifiedFeedItem, b: UnifiedFeedItem): boolean {
@@ -357,6 +365,8 @@ export function VolunteerHero(props: VolunteerHeroProps) {
       (props.status === 'online' || props.status === 'busy')
   );
 
+  const [exitTick, setExitTick] = createSignal(0);
+
   let busyDwellTimer: ReturnType<typeof setTimeout> | undefined;
   let settingsCloseTimer: ReturnType<typeof setTimeout> | undefined;
   let settingsOpenRaf1: number | undefined;
@@ -364,6 +374,103 @@ export function VolunteerHero(props: VolunteerHeroProps) {
 
   const rowCache = new Map<string, FeedRowHandle>();
   let prevActiveKeyToSlotId = new Map<string, string>();
+  let prevPrimaryFinishedIds = new Set<string>();
+  const exitingMap = new Map<string, FeedRowHandle>();
+  const enterTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const enterRafs = new Map<string, number>();
+  const exitTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const fastFinishTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const fastFinishPending = new Map<string, UnifiedFeedItem>();
+  const activeFirstSeenAt = new Map<string, number>();
+  let hasInitialFeedMount = false;
+  let nextRevealAt = 0;
+
+  const cancelRowEnter = (slotId: string) => {
+    const timer = enterTimers.get(slotId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      enterTimers.delete(slotId);
+    }
+    const raf = enterRafs.get(slotId);
+    if (raf !== undefined) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(raf);
+      }
+      enterRafs.delete(slotId);
+    }
+  };
+
+  const cancelRowExit = (slotId: string) => {
+    const timer = exitTimers.get(slotId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      exitTimers.delete(slotId);
+    }
+  };
+
+  const cancelFastFinish = (slotId: string) => {
+    const timer = fastFinishTimers.get(slotId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      fastFinishTimers.delete(slotId);
+    }
+    fastFinishPending.delete(slotId);
+  };
+
+  const clearFeedTimers = () => {
+    for (const timer of enterTimers.values()) {
+      clearTimeout(timer);
+    }
+    enterTimers.clear();
+    if (typeof cancelAnimationFrame === 'function') {
+      for (const raf of enterRafs.values()) {
+        cancelAnimationFrame(raf);
+      }
+    }
+    enterRafs.clear();
+    for (const timer of exitTimers.values()) {
+      clearTimeout(timer);
+    }
+    exitTimers.clear();
+    for (const timer of fastFinishTimers.values()) {
+      clearTimeout(timer);
+    }
+    fastFinishTimers.clear();
+    fastFinishPending.clear();
+    exitingMap.clear();
+    activeFirstSeenAt.clear();
+    prevPrimaryFinishedIds.clear();
+  };
+
+  const scheduleRowEnter = (handle: FeedRowHandle) => {
+    cancelRowEnter(handle.slotId);
+    if (prefersReducedMotion()) {
+      handle.setPhase('open');
+      return;
+    }
+    const now = Date.now();
+    const targetAt = Math.max(now + FEED_ENTER_PAINT_MS, nextRevealAt);
+    nextRevealAt = targetAt + FEED_ENTER_STAGGER_MS;
+    const delayMs = Math.max(FEED_ENTER_PAINT_MS, targetAt - now);
+    const timer = setTimeout(() => {
+      enterTimers.delete(handle.slotId);
+      if (handle.phase() !== 'entering') {
+        return;
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        const raf = requestAnimationFrame(() => {
+          enterRafs.delete(handle.slotId);
+          if (handle.phase() === 'entering') {
+            handle.setPhase('open');
+          }
+        });
+        enterRafs.set(handle.slotId, raf);
+      } else {
+        handle.setPhase('open');
+      }
+    }, delayMs);
+    enterTimers.set(handle.slotId, timer);
+  };
 
   const clearBusyDwellTimer = () => {
     if (busyDwellTimer !== undefined) {
@@ -390,6 +497,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   onCleanup(() => {
     clearBusyDwellTimer();
     clearSettingsTimers();
+    clearFeedTimers();
     rowCache.clear();
     prevActiveKeyToSlotId.clear();
   });
@@ -560,6 +668,9 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     props.status === 'error' || Boolean(props.errorMessage);
 
   const unifiedFeed = createMemo(() => {
+    exitTick();
+    const isExpanded = showMoreRuns();
+    const reducedMotion = prefersReducedMotion();
     const activeEntries = props.activeTasks;
     const recentEntries = props.recentRuns ?? [];
 
@@ -567,18 +678,77 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     const activeKeys = new Set<string>();
     const nextActiveKeyToSlotId = new Map<string, string>();
     const claimedSlotIds = new Set<string>();
+    const newlyCreatedIds = new Set<string>();
 
     const acquireHandle = (slotId: string, nextItem: UnifiedFeedItem): FeedRowHandle => {
       const existing = rowCache.get(slotId);
       if (existing) {
-        if (!sameFeedItem(existing.item(), nextItem)) {
-          existing.setItem(nextItem);
+        const current = existing.item();
+        if (nextItem.kind === 'active') {
+          cancelFastFinish(slotId);
+          if (!activeFirstSeenAt.has(slotId)) {
+            activeFirstSeenAt.set(
+              slotId,
+              Number.isFinite(nextItem.startedAt)
+                ? Math.min(Date.now(), nextItem.startedAt)
+                : Date.now()
+            );
+          }
+          if (!sameFeedItem(current, nextItem)) {
+            existing.setItem(nextItem);
+          }
+        } else if (current.kind === 'active' && !reducedMotion) {
+          const startedAt = Number.isFinite(current.startedAt)
+            ? current.startedAt
+            : Date.now();
+          const firstSeen = activeFirstSeenAt.get(slotId) ?? startedAt;
+          const elapsed = Date.now() - Math.min(startedAt, firstSeen);
+          const remaining = FAST_TASK_MIN_ACTIVE_MS - elapsed;
+          if (remaining > 0) {
+            fastFinishPending.set(slotId, nextItem);
+            if (current.progress < 1) {
+              existing.setItem({ ...current, progress: 1 });
+            }
+            if (!fastFinishTimers.has(slotId)) {
+              const timer = setTimeout(() => {
+                fastFinishTimers.delete(slotId);
+                const pending = fastFinishPending.get(slotId);
+                fastFinishPending.delete(slotId);
+                activeFirstSeenAt.delete(slotId);
+                if (pending && rowCache.get(slotId) === existing) {
+                  existing.setItem(pending);
+                }
+              }, remaining);
+              fastFinishTimers.set(slotId, timer);
+            }
+          } else {
+            cancelFastFinish(slotId);
+            activeFirstSeenAt.delete(slotId);
+            existing.setItem(nextItem);
+          }
+        } else {
+          cancelFastFinish(slotId);
+          activeFirstSeenAt.delete(slotId);
+          if (!sameFeedItem(current, nextItem)) {
+            existing.setItem(nextItem);
+          }
         }
         return existing;
       }
+
+      if (nextItem.kind === 'active') {
+        activeFirstSeenAt.set(
+          slotId,
+          Number.isFinite(nextItem.startedAt)
+            ? Math.min(Date.now(), nextItem.startedAt)
+            : Date.now()
+        );
+      }
       const [item, setItem] = createSignal<UnifiedFeedItem>(nextItem);
-      const handle: FeedRowHandle = { slotId, item, setItem };
+      const [phase, setPhase] = createSignal<FeedRowPhase>('open');
+      const handle: FeedRowHandle = { slotId, item, setItem, phase, setPhase };
       rowCache.set(slotId, handle);
+      newlyCreatedIds.add(slotId);
       return handle;
     };
 
@@ -650,18 +820,93 @@ export function VolunteerHero(props: VolunteerHeroProps) {
       );
     }
 
-    for (const cachedId of rowCache.keys()) {
+    for (const cachedId of [...rowCache.keys()]) {
       if (!claimedSlotIds.has(cachedId)) {
+        cancelRowEnter(cachedId);
+        cancelRowExit(cachedId);
+        cancelFastFinish(cachedId);
+        exitingMap.delete(cachedId);
+        activeFirstSeenAt.delete(cachedId);
         rowCache.delete(cachedId);
       }
     }
     prevActiveKeyToSlotId = nextActiveKeyToSlotId;
 
     const historySlots = Math.max(0, DEFAULT_VISIBLE_RUNS - activeHandles.length);
-    return {
-      primary: [...activeHandles, ...historyHandles.slice(0, historySlots)],
-      overflow: historyHandles.slice(historySlots)
-    };
+    const basePrimary = [...activeHandles, ...historyHandles.slice(0, historySlots)];
+    const baseOverflow = historyHandles.slice(historySlots);
+    const basePrimaryIds = new Set(basePrimary.map((h) => h.slotId));
+    const baseOverflowMap = new Map(baseOverflow.map((h) => [h.slotId, h]));
+
+    // Flush pending fast-finish holds for rows that already moved into overflow
+    for (const [slotId, handle] of baseOverflowMap) {
+      const pending = fastFinishPending.get(slotId);
+      if (pending) {
+        cancelFastFinish(slotId);
+        activeFirstSeenAt.delete(slotId);
+        handle.setItem(pending);
+      }
+    }
+
+    // Animate newly arriving rows in the primary visible list (after initial mount)
+    if (hasInitialFeedMount && !reducedMotion) {
+      for (const handle of basePrimary) {
+        if (newlyCreatedIds.has(handle.slotId)) {
+          handle.setPhase('entering');
+          scheduleRowEnter(handle);
+        }
+      }
+    }
+
+    // Reconcile deferred-exit rows when older finished rows age past DEFAULT_VISIBLE_RUNS
+    if (reducedMotion || isExpanded) {
+      for (const [slotId, handle] of exitingMap) {
+        cancelRowExit(slotId);
+        handle.setPhase('open');
+      }
+      exitingMap.clear();
+    } else {
+      for (const [slotId, handle] of [...exitingMap.entries()]) {
+        if (basePrimaryIds.has(slotId)) {
+          cancelRowExit(slotId);
+          exitingMap.delete(slotId);
+          handle.setPhase('open');
+        } else if (!baseOverflowMap.has(slotId)) {
+          cancelRowExit(slotId);
+          exitingMap.delete(slotId);
+        }
+      }
+
+      if (hasInitialFeedMount) {
+        for (const prevSlotId of prevPrimaryFinishedIds) {
+          const agedHandle = baseOverflowMap.get(prevSlotId);
+          if (agedHandle && !exitingMap.has(prevSlotId)) {
+            cancelRowEnter(prevSlotId);
+            agedHandle.setPhase('exiting');
+            exitingMap.set(prevSlotId, agedHandle);
+            const timer = setTimeout(() => {
+              exitTimers.delete(prevSlotId);
+              if (exitingMap.delete(prevSlotId)) {
+                agedHandle.setPhase('open');
+                setExitTick((tick) => tick + 1);
+              }
+            }, FEED_EXIT_MS);
+            exitTimers.set(prevSlotId, timer);
+          }
+        }
+      }
+    }
+
+    prevPrimaryFinishedIds = new Set(
+      basePrimary
+        .filter((h) => h.item().kind === 'finished' || fastFinishPending.has(h.slotId))
+        .map((h) => h.slotId)
+    );
+    hasInitialFeedMount = true;
+
+    const primary = [...basePrimary, ...exitingMap.values()];
+    const overflow = baseOverflow.filter((h) => !exitingMap.has(h.slotId));
+    return { primary, overflow };
   });
 
   createEffect(() => {
@@ -700,90 +945,98 @@ export function VolunteerHero(props: VolunteerHeroProps) {
 
     return (
       <li
-        class={`tg-task-row tg-row-enter relative flex h-9 items-center justify-between gap-3 px-3 ${
-          isRowActive() ? 'bg-accent/[0.04]' : 'bg-transparent'
-        }`}
+        class="tg-feed-slot"
+        data-phase={handle.phase()}
         data-row-state={
           isRowActive() ? 'active' : isCompleted() ? 'completed' : 'failed'
         }
         data-task-id={item().taskId}
+        aria-hidden={handle.phase() === 'exiting' ? 'true' : undefined}
       >
-        <div class="flex min-w-0 items-center gap-2">
-          <Show
-            when={isRowActive()}
-            fallback={
-              <>
+        <div class="tg-feed-slot-inner">
+          <div
+            class={`tg-task-row relative flex h-9 items-center justify-between gap-3 px-3 ${
+              isRowActive() ? 'bg-accent/[0.04]' : 'bg-transparent'
+            }`}
+          >
+            <div class="flex min-w-0 items-center gap-2">
+              <Show
+                when={isRowActive()}
+                fallback={
+                  <>
+                    <span
+                      class={`inline-flex h-3 w-3 shrink-0 items-center justify-center text-[11px] font-semibold ${
+                        isCompleted() ? 'text-ok' : 'text-err'
+                      }`}
+                      aria-hidden="true"
+                    >
+                      {isCompleted() ? '\u2713' : '\u2715'}
+                    </span>
+                    <span class="sr-only">
+                      {isCompleted() ? 'completed' : 'failed'}
+                    </span>
+                  </>
+                }
+              >
                 <span
-                  class={`inline-flex h-3 w-3 shrink-0 items-center justify-center text-[11px] font-semibold ${
-                    isCompleted() ? 'text-ok' : 'text-err'
-                  }`}
+                  class="relative inline-flex h-3 w-3 shrink-0 items-center justify-center"
                   aria-hidden="true"
                 >
-                  {isCompleted() ? '\u2713' : '\u2715'}
+                  <span class="absolute inline-flex h-2.5 w-2.5 animate-pulse-ring rounded-full bg-accent opacity-45" />
+                  <span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-accent" />
                 </span>
-                <span class="sr-only">
-                  {isCompleted() ? 'completed' : 'failed'}
-                </span>
-              </>
-            }
-          >
-            <span
-              class="relative inline-flex h-3 w-3 shrink-0 items-center justify-center"
-              aria-hidden="true"
+                <span class="sr-only">running</span>
+              </Show>
+              <span class="truncate text-xs font-medium text-ink">{item().key}</span>
+            </div>
+
+            <Show
+              when={isRowActive()}
+              fallback={
+                <Show when={finishedItem()}>
+                  {(run) => (
+                    <div class="flex shrink-0 items-center gap-1.5 text-[11px] text-dim tabular-nums">
+                      <Show
+                        when={
+                          run().durationMs !== undefined &&
+                          Number.isFinite(run().durationMs)
+                        }
+                      >
+                        <span>{formatDuration(run().durationMs)}</span>
+                        <span aria-hidden="true">·</span>
+                      </Show>
+                      <span>{formatRelativeTime(run().finishedAt, nowMs())}</span>
+                    </div>
+                  )}
+                </Show>
+              }
             >
-              <span class="absolute inline-flex h-2.5 w-2.5 animate-pulse-ring rounded-full bg-accent opacity-45" />
-              <span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-accent" />
-            </span>
-            <span class="sr-only">running</span>
-          </Show>
-          <span class="truncate text-xs font-medium text-ink">{item().key}</span>
-        </div>
-
-        <Show
-          when={isRowActive()}
-          fallback={
-            <Show when={finishedItem()}>
-              {(run) => (
-                <div class="flex shrink-0 items-center gap-1.5 text-[11px] text-dim tabular-nums">
-                  <Show
-                    when={
-                      run().durationMs !== undefined &&
-                      Number.isFinite(run().durationMs)
-                    }
-                  >
-                    <span>{formatDuration(run().durationMs)}</span>
-                    <span aria-hidden="true">·</span>
-                  </Show>
-                  <span>{formatRelativeTime(run().finishedAt, nowMs())}</span>
-                </div>
-              )}
+              <span class="shrink-0 text-[11px] font-medium text-accent tabular-nums">
+                {activeStatusLabel()}
+              </span>
             </Show>
-          }
-        >
-          <span class="shrink-0 text-[11px] font-medium text-accent tabular-nums">
-            {activeStatusLabel()}
-          </span>
-        </Show>
 
-        <Show when={isRowActive()}>
-          <div
-            class="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-border/40"
-            role="progressbar"
-            aria-label="Task progress"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={progressPct()}
-          >
-            <div
-              class={`tg-bar-smooth h-full bg-accent/85 transition-[width] duration-300 ease-out ${
-                progressPct() === 0 ? 'animate-pulse' : ''
-              }`}
-              style={{
-                width: `${progressPct() === 0 ? 12 : Math.max(2, progressPct())}%`
-              }}
-            />
+            <Show when={isRowActive()}>
+              <div
+                class="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-border/40"
+                role="progressbar"
+                aria-label="Task progress"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={progressPct()}
+              >
+                <div
+                  class={`tg-bar-smooth h-full bg-accent/85 ${
+                    progressPct() === 0 ? 'animate-pulse' : ''
+                  }`}
+                  style={{
+                    width: `${progressPct() === 0 ? 12 : Math.max(2, progressPct())}%`
+                  }}
+                />
+              </div>
+            </Show>
           </div>
-        </Show>
+        </div>
       </li>
     );
   };

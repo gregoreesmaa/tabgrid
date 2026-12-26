@@ -185,8 +185,8 @@
   opacity: 0;
   pointer-events: none;
   transition:
-    grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 200ms ease;
+    grid-template-rows 440ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 380ms ease;
 }
 
 .tg-collapse[data-open="true"] {
@@ -200,16 +200,46 @@
   min-height: 0;
 }
 
+.tg-feed-slot {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(-6px);
+  transition:
+    grid-template-rows 680ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 520ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 620ms cubic-bezier(0.22, 1, 0.36, 1),
+    margin-bottom 680ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tg-feed-slot[data-phase="open"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.tg-feed-slot[data-phase="exiting"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+}
+
+.tg-feed-slot-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
 .tg-row-enter {
   animation: tg-row-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .tg-task-row {
   transition:
-    background-color 240ms ease,
-    border-color 240ms ease,
-    color 220ms ease,
-    opacity 220ms ease;
+    background-color 480ms ease,
+    border-color 480ms ease,
+    color 480ms ease,
+    opacity 480ms ease;
 }
 
 .tg-tab-panel,
@@ -219,9 +249,9 @@
 
 .tg-bar-smooth {
   transition:
-    width 320ms cubic-bezier(0.22, 1, 0.36, 1),
-    height 280ms ease-out,
-    opacity 200ms ease;
+    width 560ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 420ms ease-out,
+    opacity 380ms ease;
 }
 
 /* Topology map: calm hairline styling */
@@ -278,9 +308,16 @@
   }
 
   .tg-collapse,
+  .tg-feed-slot,
   .tg-task-row,
   .tg-bar-smooth {
     transition: none !important;
+  }
+
+  .tg-feed-slot[data-phase="open"] {
+    grid-template-rows: 1fr !important;
+    opacity: 1 !important;
+    transform: none !important;
   }
 
   .tg-row-enter,
