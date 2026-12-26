@@ -317,7 +317,10 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     }
     const completed = props.completedCount;
     const activeLanes = props.activeTasks.length;
-    const avgMs = props.avgDurationMs ?? 0;
+    const avgMs =
+      typeof props.avgDurationMs === 'number' && Number.isFinite(props.avgDurationMs)
+        ? props.avgDurationMs
+        : 0;
     const now = Date.now();
     if (completed < prevCompleted) {
       prevCompleted = completed;
@@ -384,7 +387,9 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   });
 
   const reconnectAttemptCount = () =>
-    typeof props.reconnectAttempts === 'number' && props.reconnectAttempts > 0
+    typeof props.reconnectAttempts === 'number' &&
+    Number.isFinite(props.reconnectAttempts) &&
+    props.reconnectAttempts > 0
       ? props.reconnectAttempts
       : 1;
 

@@ -70,6 +70,7 @@ const HIDDEN_VIDEO_STYLE =
 export class WakeLockManager {
   private enabled = false;
   private sentinel: WakeLockSentinelLike | null = null;
+  private sentinelReleaseListener: (() => void) | null = null;
   private videoEl: VideoElementLike | null = null;
   private videoActive = false;
   private needsGestureFlag = false;
@@ -87,10 +88,12 @@ export class WakeLockManager {
     }
   }
 
-  private readonly onSentinelRelease = (): void => {
-    this.sentinel = null;
-    this.emitStateIfChanged();
-  };
+  private detachSentinelListener(sentinel: WakeLockSentinelLike | null): void {
+    if (sentinel && this.sentinelReleaseListener) {
+      sentinel.removeEventListener?.('release', this.sentinelReleaseListener);
+    }
+    this.sentinelReleaseListener = null;
+  }
 
   private readonly onVideoPauseOrEnd = (): void => {
     this.videoActive = false;
@@ -365,9 +368,25 @@ export class WakeLockManager {
 
         if (nativeAttempted) {
           if (sentinel) {
-            this.sentinel = sentinel;
-            sentinel.addEventListener?.('release', this.onSentinelRelease);
+            if (this.sentinel) {
+              this.detachSentinelListener(this.sentinel);
+            }
+            const acquiredSentinel = sentinel;
+            const onRelease = (): void => {
+              if (this.sentinel !== acquiredSentinel) {
+                return;
+              }
+              this.detachSentinelListener(acquiredSentinel);
+              this.sentinel = null;
+              this.emitStateIfChanged();
+            };
+            this.sentinel = acquiredSentinel;
+            this.sentinelReleaseListener = onRelease;
+            acquiredSentinel.addEventListener?.('release', onRelease);
           } else if (!this.hasActiveSentinel()) {
+            if (this.sentinel) {
+              this.detachSentinelListener(this.sentinel);
+            }
             this.sentinel = null;
           }
         }
@@ -432,8 +451,8 @@ export class WakeLockManager {
 
     const current = this.sentinel;
     this.sentinel = null;
+    this.detachSentinelListener(current);
     if (current) {
-      current.removeEventListener?.('release', this.onSentinelRelease);
       try {
         await current.release();
       } catch {

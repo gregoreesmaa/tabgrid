@@ -148,6 +148,9 @@ CREATE INDEX IF NOT EXISTS idx_worker_telemetry_worker_id
 
 CREATE INDEX IF NOT EXISTS idx_diagnostic_events_time
   ON diagnostic_events (timestamp DESC);
+
+CREATE INDEX IF NOT EXISTS idx_diagnostic_events_cat_time
+  ON diagnostic_events (category, timestamp DESC);
 `;
 
 const TASK_MIGRATIONS: ReadonlyArray<{ name: string; definition: string }> = [

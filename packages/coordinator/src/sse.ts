@@ -96,7 +96,9 @@ export class SseBroker {
       data: initialSnapshot
     };
 
-    if (!this.safeWrite(res, formatEvent(snapshotEvent))) {
+    const frame = formatEvent(snapshotEvent);
+    const frameBytes = Buffer.byteLength(frame, 'utf8');
+    if (!this.safeWrite(res, frame, frameBytes)) {
       this.clients.delete(res);
       return false;
     }
@@ -111,8 +113,9 @@ export class SseBroker {
       return;
     }
     const frame = formatEvent(event);
+    const chunkBytes = Buffer.byteLength(frame, 'utf8');
     for (const res of Array.from(this.clients)) {
-      if (!this.safeWrite(res, frame)) {
+      if (!this.safeWrite(res, frame, chunkBytes)) {
         this.clients.delete(res);
       }
     }
@@ -126,8 +129,9 @@ export class SseBroker {
       return;
     }
     const frame = ': ping\n\n';
+    const chunkBytes = Buffer.byteLength(frame, 'utf8');
     for (const res of Array.from(this.clients)) {
-      if (!this.safeWrite(res, frame)) {
+      if (!this.safeWrite(res, frame, chunkBytes)) {
         this.clients.delete(res);
       }
     }
@@ -156,12 +160,11 @@ export class SseBroker {
     }
   }
 
-  private safeWrite(res: ServerResponse, chunk: string): boolean {
+  private safeWrite(res: ServerResponse, chunk: string, chunkBytes: number): boolean {
     if (res.writableEnded || res.destroyed) {
       return false;
     }
     const buffered = typeof res.writableLength === 'number' ? res.writableLength : 0;
-    const chunkBytes = Buffer.byteLength(chunk, 'utf8');
     if (buffered + chunkBytes > this.maxBufferedBytes) {
       try {
         res.destroy();

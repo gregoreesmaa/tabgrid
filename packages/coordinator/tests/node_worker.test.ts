@@ -16,7 +16,9 @@ import {
 } from '../src/cli.js';
 import {
   detectOnnxExecutionProviders,
+  OnnxRuntimeNodeExecutor,
   probeNodeCapabilities,
+  probeNodeCapabilitiesAsync,
   reportCliDiagnostic,
   runTerminalWorker,
   type OnnxRuntimeNodeModule
@@ -936,7 +938,13 @@ describe('Unified diagnostics backend, CLI errors, and terminal worker reporting
     let released = false;
     let fetchedAssetKey: string | null = null;
     const mockOrt: OnnxRuntimeNodeModule = {
-      listSupportedBackends: () => [{ name: 'coreml' }, { name: 'cpu' }],
+      listSupportedBackends: () => [
+        { name: 'coreml' },
+        { name: 'cuda' },
+        { name: 'dml' },
+        { name: 'tensorrt' },
+        { name: 'cpu' }
+      ],
       Tensor: class MockTensor {
         readonly type: string;
         readonly dims: readonly number[];
@@ -1106,6 +1114,7 @@ describe('Unified diagnostics backend, CLI errors, and terminal worker reporting
       expect(banner).toContain('shaderF16=true');
       expect(banner).toContain('npu=true');
     } finally {
+      controller.abort();
       globalThis.fetch = origFetch;
     }
   });
@@ -1197,5 +1206,136 @@ describe('Unified diagnostics backend, CLI errors, and terminal worker reporting
     const cliParsed = parseCliArgs(['join', '--insecure']);
     expect(cliParsed.flags.insecure).toBe(true);
     expect(() => parseCliArgs(['join', '--insecure=maybe'])).toThrow(/valid boolean/i);
+  });
+
+  it('Round 5: reports npu=false for CPU-only onnxruntime-node and hardens OnnxRuntimeNodeExecutor abort/release', async () => {
+    const cpuOnlyOrt: OnnxRuntimeNodeModule = {
+      listSupportedBackends: () => [{ name: 'cpu' }],
+      Tensor: class MockTensor {
+        readonly type: string;
+        readonly dims: readonly number[];
+        readonly data: ArrayLike<unknown>;
+        constructor(type: string, data: ArrayLike<unknown> | string[] | boolean[], dims?: readonly number[]) {
+          this.type = type;
+          this.data = data;
+          this.dims = dims ?? [data.length];
+        }
+      },
+      InferenceSession: {
+        async create() {
+          return {
+            executionProvider: 'cpu',
+            async run() {
+              return {};
+            }
+          };
+        }
+      }
+    };
+
+    const probed = await probeNodeCapabilitiesAsync({
+      runBenchmark: false,
+      loadWebGpu: async () => null,
+      loadOnnxRuntime: async () => cpuOnlyOrt
+    });
+    expect(probed.ort).toBe(cpuOnlyOrt);
+    expect(probed.ortProviders).toEqual(['cpu']);
+    expect(probed.capabilities.npu).toBe(false);
+    expect(probed.capabilities.npuBackend).toBe('');
+
+    const baseCtx = (signal: AbortSignal, fetchAsset: (key: string) => Promise<ArrayBuffer>) => ({
+      task: {
+        id: 't-ort-r5',
+        jobId: 'j-ort-r5',
+        key: 'ort-r5',
+        executor: 'onnx-runtime' as const,
+        assets: [],
+        payload: {
+          modelAssetKey: 'm',
+          inputs: { x: [1, 2] }
+        },
+        status: 'leased' as const,
+        priority: 0,
+        attempts: 1,
+        maxAttempts: 1,
+        timeoutMs: 1000,
+        progress: 0,
+        createdAt: 0,
+        updatedAt: 0
+      },
+      capabilities: probeNodeCapabilities({ runBenchmark: false }),
+      fetchAsset,
+      reportProgress: () => undefined,
+      signal
+    });
+
+    // 1) Aborted during fetchAsset -> session.create is never called.
+    const acFetch = new AbortController();
+    let createCalled = false;
+    const execFetch = new OnnxRuntimeNodeExecutor({
+      ...cpuOnlyOrt,
+      InferenceSession: {
+        async create() {
+          createCalled = true;
+          throw new Error('should not be called');
+        }
+      }
+    });
+    await expect(
+      execFetch.execute(
+        baseCtx(acFetch.signal, async () => {
+          acFetch.abort(new Error('aborted during fetch'));
+          return new ArrayBuffer(4);
+        })
+      )
+    ).rejects.toThrow(/aborted during fetch/);
+    expect(createCalled).toBe(false);
+
+    // 2) Aborted during Session.create -> session.run is never called AND session.release IS called.
+    const acCreate = new AbortController();
+    let runCalled = false;
+    let releaseCalled = false;
+    const execCreate = new OnnxRuntimeNodeExecutor({
+      ...cpuOnlyOrt,
+      InferenceSession: {
+        async create() {
+          acCreate.abort(new Error('aborted during create'));
+          return {
+            async run() {
+              runCalled = true;
+              return {};
+            },
+            async release() {
+              releaseCalled = true;
+            }
+          };
+        }
+      }
+    });
+    await expect(
+      execCreate.execute(baseCtx(acCreate.signal, async () => new ArrayBuffer(4)))
+    ).rejects.toThrow(/aborted during create/);
+    expect(runCalled).toBe(false);
+    expect(releaseCalled).toBe(true);
+
+    // 3) Release error never masks the original session.run error.
+    const execMask = new OnnxRuntimeNodeExecutor({
+      ...cpuOnlyOrt,
+      InferenceSession: {
+        async create() {
+          return {
+            async run() {
+              throw new Error('original run failure');
+            },
+            async release() {
+              throw new Error('release boom');
+            }
+          };
+        }
+      }
+    });
+    await expect(
+      execMask.execute(baseCtx(new AbortController().signal, async () => new ArrayBuffer(4)))
+    ).rejects.toThrow(/original run failure/);
   });
 });

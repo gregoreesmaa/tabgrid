@@ -238,7 +238,11 @@ function validateRuntimeUrl(raw: unknown, fieldName = 'runtimeUrl'): string {
     throw new Error(`OMR task payload requires a non-empty string "${fieldName}"`);
   }
   const trimmed = raw.trim();
-  if (trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+  if (
+    trimmed.includes('\\') ||
+    /[\u0000-\u001f\u007f]/.test(trimmed) ||
+    /\s/.test(trimmed)
+  ) {
     throw new Error(
       `OMR task payload "${fieldName}" contains disallowed characters: "${trimmed}"`,
     );
@@ -255,6 +259,15 @@ function validateRuntimeUrl(raw: unknown, fieldName = 'runtimeUrl'): string {
       throw new Error(
         `OMR task payload "${fieldName}" has unsupported scheme "${scheme}:"`,
       );
+    }
+    if (scheme === 'http' || scheme === 'https') {
+      try {
+        new URL(trimmed);
+      } catch {
+        throw new Error(
+          `OMR task payload "${fieldName}" is not a valid URL: "${trimmed}"`,
+        );
+      }
     }
   }
   return trimmed;

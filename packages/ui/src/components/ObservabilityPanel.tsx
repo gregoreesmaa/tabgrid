@@ -118,15 +118,20 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
   const [hoveredBucketIdx, setHoveredBucketIdx] = createSignal<number | null>(null);
   let selectRef: HTMLSelectElement | undefined;
   let lastPointerType = 'mouse';
+  let suppressNextFocusIdx: number | null = null;
 
   const rankedDevices = createMemo<DeviceMetrics[]>(() => {
     const devices = props.metrics?.devices ?? [];
     return [...devices].sort((a, b) => {
-      if (b.completed !== a.completed) return b.completed - a.completed;
+      const aCompleted = Number.isFinite(a.completed) ? a.completed : 0;
+      const bCompleted = Number.isFinite(b.completed) ? b.completed : 0;
+      if (bCompleted !== aCompleted) return bCompleted - aCompleted;
       const aShare = Number.isFinite(a.shareOfWorkPct) ? a.shareOfWorkPct : 0;
       const bShare = Number.isFinite(b.shareOfWorkPct) ? b.shareOfWorkPct : 0;
       if (bShare !== aShare) return bShare - aShare;
-      return b.totalComputeMs - a.totalComputeMs;
+      const aCompute = Number.isFinite(a.totalComputeMs) ? a.totalComputeMs : 0;
+      const bCompute = Number.isFinite(b.totalComputeMs) ? b.totalComputeMs : 0;
+      return bCompute - aCompute;
     });
   });
 
@@ -211,10 +216,19 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
   });
 
   const executorBreakdown = createMemo<ExecutorMetrics[]>(() => {
+    const sanitizeExecutor = (entry: ExecutorMetrics): ExecutorMetrics => ({
+      ...entry,
+      completed: Number.isFinite(entry.completed) ? entry.completed : 0,
+      failed: Number.isFinite(entry.failed) ? entry.failed : 0,
+      expired: Number.isFinite(entry.expired) ? entry.expired : 0,
+      avgMs: Number.isFinite(entry.avgMs) ? entry.avgMs : 0,
+      p95Ms: Number.isFinite(entry.p95Ms) ? entry.p95Ms : 0,
+      totalComputeMs: Number.isFinite(entry.totalComputeMs) ? entry.totalComputeMs : 0
+    });
     const raw = props.metrics?.executors ?? [];
     const byKind = new Map<string, ExecutorMetrics>();
     for (const entry of raw) {
-      byKind.set(entry.executor, entry);
+      byKind.set(entry.executor, sanitizeExecutor(entry));
     }
 
     const result: ExecutorMetrics[] = KNOWN_EXECUTORS.map((kind) => {
@@ -233,7 +247,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
 
     for (const entry of raw) {
       if (!KNOWN_EXECUTORS.includes(entry.executor)) {
-        result.push(entry);
+        result.push(sanitizeExecutor(entry));
       }
     }
     return result;
@@ -245,7 +259,11 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
     const filtered = workerId
       ? recent.filter((rec) => rec.workerId === workerId)
       : recent;
-    return [...filtered].sort((a, b) => b.finishedAt - a.finishedAt);
+    return [...filtered].sort((a, b) => {
+      const aFin = Number.isFinite(a.finishedAt) ? a.finishedAt : 0;
+      const bFin = Number.isFinite(b.finishedAt) ? b.finishedAt : 0;
+      return bFin - aFin;
+    });
   });
 
   const chartLayout = createMemo(() => {
@@ -299,7 +317,9 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
       const completedCount =
         Number.isFinite(bucket.completed) && bucket.completed > 0 ? bucket.completed : 0;
       if (entries.length > 0) {
+        let workerSum = 0;
         for (const [workerId, count] of entries) {
+          workerSum += count;
           const segH = (count / yMax) * plotH;
           const segY = currentTop - segH;
           segments.push({
@@ -308,6 +328,19 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
             y: segY,
             h: segH,
             color: workerColor(workerId)
+          });
+          currentTop = segY;
+        }
+        const residual = completedCount - workerSum;
+        if (residual > 0) {
+          const segH = (residual / yMax) * plotH;
+          const segY = currentTop - segH;
+          segments.push({
+            workerId: 'unknown',
+            count: residual,
+            y: segY,
+            h: segH,
+            color: '#38bdf8'
           });
           currentTop = segY;
         }
@@ -397,7 +430,11 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
 
   const diagnosticEvents = createMemo(() => {
     const list = props.diagnostics ?? [];
-    return [...list].sort((a, b) => b.timestamp - a.timestamp);
+    return [...list].sort((a, b) => {
+      const aTs = Number.isFinite(a.timestamp) ? a.timestamp : 0;
+      const bTs = Number.isFinite(b.timestamp) ? b.timestamp : 0;
+      return bTs - aTs;
+    });
   });
 
   const diagnosticErrorCount = createMemo(
@@ -520,16 +557,32 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                   Total Executions
                 </div>
                 <div class="mt-1 text-2xl font-bold tracking-tight tabular-nums text-ink">
-                  {(snapshot()?.summary?.totalExecutions ?? 0).toLocaleString()}
+                  {(Number.isFinite(snapshot()?.summary?.totalExecutions)
+                    ? snapshot()!.summary!.totalExecutions
+                    : 0
+                  ).toLocaleString()}
                 </div>
                 <div class="tg-obs-kpi-sub mt-1 text-xs tabular-nums text-muted">
                   {formatPercent(snapshot()?.summary?.successRate ?? 0)} success (
-                  {snapshot()?.summary?.completed ?? 0} ok
-                  <Show when={(snapshot()?.summary?.failed ?? 0) > 0}>
-                    , <span class="text-err">{snapshot()?.summary?.failed ?? 0} fail</span>
+                  {Number.isFinite(snapshot()?.summary?.completed)
+                    ? snapshot()!.summary!.completed
+                    : 0}{' '}
+                  ok
+                  <Show
+                    when={
+                      Number.isFinite(snapshot()?.summary?.failed) &&
+                      snapshot()!.summary!.failed > 0
+                    }
+                  >
+                    , <span class="text-err">{snapshot()!.summary!.failed} fail</span>
                   </Show>
-                  <Show when={(snapshot()?.summary?.expired ?? 0) > 0}>
-                    , <span class="text-warn">{snapshot()?.summary?.expired ?? 0} exp</span>
+                  <Show
+                    when={
+                      Number.isFinite(snapshot()?.summary?.expired) &&
+                      snapshot()!.summary!.expired > 0
+                    }
+                  >
+                    , <span class="text-warn">{snapshot()!.summary!.expired} exp</span>
                   </Show>
                   )
                 </div>
@@ -737,7 +790,15 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                               height={chartLayout().plotH}
                               fill="transparent"
                               tabIndex={0}
-                              aria-label={`${formatTimestamp(bar.bucket.bucketStart)}: ${Number.isFinite(bar.bucket.completed) ? bar.bucket.completed : 0} completed, ${bar.bucket.failed} failed, ${bar.bucket.expired} expired, avg ${formatDuration(bar.bucket.avgDurationMs)}`}
+                              aria-label={`${formatTimestamp(bar.bucket.bucketStart)}: ${Number.isFinite(bar.bucket.completed) ? bar.bucket.completed : 0} completed, ${Number.isFinite(bar.bucket.failed) ? bar.bucket.failed : 0} failed, ${Number.isFinite(bar.bucket.expired) ? bar.bucket.expired : 0} expired, avg ${formatDuration(bar.bucket.avgDurationMs)}`}
+                              onPointerDown={() => {
+                                suppressNextFocusIdx = bar.idx;
+                              }}
+                              onPointerCancel={() => {
+                                if (suppressNextFocusIdx === bar.idx) {
+                                  suppressNextFocusIdx = null;
+                                }
+                              }}
                               onPointerEnter={(e) => {
                                 const pt = e.pointerType || '';
                                 if (pt) {
@@ -763,13 +824,28 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                   setHoveredBucketIdx(null);
                                 }
                               }}
-                              onFocus={() => setHoveredBucketIdx(bar.idx)}
-                              onBlur={() => setHoveredBucketIdx(null)}
-                              onClick={() =>
+                              onFocus={() => {
+                                if (suppressNextFocusIdx === bar.idx) {
+                                  suppressNextFocusIdx = null;
+                                  return;
+                                }
+                                suppressNextFocusIdx = null;
+                                setHoveredBucketIdx(bar.idx);
+                              }}
+                              onBlur={() => {
+                                if (suppressNextFocusIdx === bar.idx) {
+                                  suppressNextFocusIdx = null;
+                                }
+                                setHoveredBucketIdx(null);
+                              }}
+                              onClick={() => {
+                                if (suppressNextFocusIdx === bar.idx) {
+                                  suppressNextFocusIdx = null;
+                                }
                                 setHoveredBucketIdx((prev) =>
                                   prev === bar.idx ? null : bar.idx
-                                )
-                              }
+                                );
+                              }}
                             />
                           </g>
                         );
@@ -932,22 +1008,28 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                 </div>
                               </td>
                               <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-dim">
-                                <span class="font-semibold text-ok">{device.completed}</span>
-                                {' / '}
-                                <span
-                                  class={
-                                    device.failed > 0 ? 'font-semibold text-err' : 'text-dim'
-                                  }
-                                >
-                                  {device.failed}
+                                <span class="font-semibold text-ok">
+                                  {Number.isFinite(device.completed) ? device.completed : 0}
                                 </span>
                                 {' / '}
                                 <span
                                   class={
-                                    device.expired > 0 ? 'font-semibold text-warn' : 'text-dim'
+                                    Number.isFinite(device.failed) && device.failed > 0
+                                      ? 'font-semibold text-err'
+                                      : 'text-dim'
                                   }
                                 >
-                                  {device.expired}
+                                  {Number.isFinite(device.failed) ? device.failed : 0}
+                                </span>
+                                {' / '}
+                                <span
+                                  class={
+                                    Number.isFinite(device.expired) && device.expired > 0
+                                      ? 'font-semibold text-warn'
+                                      : 'text-dim'
+                                  }
+                                >
+                                  {Number.isFinite(device.expired) ? device.expired : 0}
                                 </span>
                               </td>
                               <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-ink">

@@ -2275,8 +2275,21 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
   it('detects local HTTPS origins and emits self-signed bypass only for local HTTPS in /join.sh and /join.ps1', async () => {
     for (const local of [
       'https://localhost:8443',
+      'https://sub.localhost:8443',
       'https://127.0.0.1:8443',
+      'https://127.0.0.2:8443',
+      'https://169.254.1.1:8443',
       'https://[::1]:8443',
+      'https://[fe80::1]:8443',
+      'https://[febf::1]:8443',
+      'https://[fc00::1]:8443',
+      'https://[fd12:3456::1]:8443',
+      'https://[::ffff:127.0.0.1]:8443',
+      'https://[::ffff:169.254.2.3]:8443',
+      'https://[::ffff:10.0.0.1]:8443',
+      'https://[::ffff:192.168.1.5]:8443',
+      'https://[::ffff:172.16.0.1]:8443',
+      'https://[::ffff:100.64.0.1]:8443',
       'https://macmini.local:8443',
       'https://coord.home.arpa:8443',
       'https://10.0.0.5:8443',
@@ -2294,6 +2307,11 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
       'http://192.168.1.42:8765',
       'https://grid.example.com',
       'https://evil-localhost.com',
+      'https://169.255.0.1:8443',
+      'https://[fec0::1]:8443',
+      'https://[fc::1]:8443',
+      'https://[::ffff:8.8.8.8]:8443',
+      'https://[::ffff:172.15.0.1]:8443',
       'https://172.15.0.1:8443',
       'https://172.32.0.1:8443',
       'https://100.63.0.1:8443',
@@ -2331,6 +2349,9 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
         Host: '192.168.1.50:8443',
         'X-Forwarded-Proto': 'https'
       });
+      expect(localSh).toContain('TMPDIR_RUN="$(mktemp -d "${TMPDIR:-/tmp}/tabgrid-join.XXXXXX")"');
+      expect(localSh).toContain('TMP="$TMPDIR_RUN/join.mjs"');
+      expect(localSh).toContain(`trap 'rm -rf "$TMPDIR_RUN"' EXIT INT TERM`);
       expect(localSh).toContain('curl -kfsSL "https://192.168.1.50:8443/join.mjs" -o "$TMP"');
       expect(localSh).toContain(
         'NODE_TLS_REJECT_UNAUTHORIZED=0 node "$TMP" --url "https://192.168.1.50:8443" --insecure "$@"'
@@ -2340,10 +2361,19 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
         Host: 'grid.home.arpa:8443',
         'X-Forwarded-Proto': 'https'
       });
+      expect(localPs1).toContain('$prevCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback');
+      expect(localPs1).toContain('$hadNodeTls = Test-Path Env:NODE_TLS_REJECT_UNAUTHORIZED');
+      expect(localPs1).toContain('$prevNodeTls = $env:NODE_TLS_REJECT_UNAUTHORIZED');
       expect(localPs1).toContain('ServerCertificateValidationCallback = { $true }');
       expect(localPs1).toContain('SkipCertificateCheck');
       expect(localPs1).toContain("$env:NODE_TLS_REJECT_UNAUTHORIZED = '0'");
       expect(localPs1).toContain('& node $tmp --url "https://grid.home.arpa:8443" --insecure @args');
+      expect(localPs1).toContain('[System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCallback');
+      expect(localPs1).toContain('Remove-Item Env:NODE_TLS_REJECT_UNAUTHORIZED -ErrorAction SilentlyContinue');
+
+      // Protocol-relative request URL routes cleanly to /api/health.
+      const protoRelHealth = await getWithHeaders('//api/health', {});
+      expect(JSON.parse(protoRelHealth).ok).toBe(true);
 
       const publicSh = await getWithHeaders('/join.sh', {
         Host: 'grid.example.com',

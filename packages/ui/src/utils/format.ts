@@ -1,4 +1,4 @@
-import type { DeviceCapabilities, JobSpec } from '@tabgrid/protocol';
+import type { DeviceCapabilities, JobSpec, WorkerRecord } from '@tabgrid/protocol';
 
 export function formatBytes(bytes?: number): string {
   if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) {
@@ -92,6 +92,80 @@ export function getDefaultDeviceName(caps?: DeviceCapabilities | null): string {
   const suffix = Math.random().toString(36).slice(2, 6);
   const label = platform.charAt(0).toUpperCase() + platform.slice(1);
   return `${label}-Node-${suffix}`;
+}
+
+function workerLastSeenMs(worker: WorkerRecord): number {
+  if (typeof worker.lastHeartbeatAt === 'number' && Number.isFinite(worker.lastHeartbeatAt)) {
+    return worker.lastHeartbeatAt;
+  }
+  if (typeof worker.connectedAt === 'number' && Number.isFinite(worker.connectedAt)) {
+    return worker.connectedAt;
+  }
+  return 0;
+}
+
+/**
+ * Deduplicates Fleet workers by normalized device identity (`name|platform`).
+ * - If any worker in a group is non-offline (`online`, `busy`, `reconnecting`),
+ *   all non-offline workers are kept and stale offline refreshes are dropped.
+ * - Otherwise only the single most-recently-seen offline worker is kept.
+ * Returns active workers first, then offline devices, each ordered by recency descending.
+ */
+export function deduplicateFleetWorkers(
+  workers: readonly WorkerRecord[]
+): WorkerRecord[] {
+  const groups = new Map<string, WorkerRecord[]>();
+
+  for (const worker of workers) {
+    const nameKey = (worker.name?.trim() || worker.id).toLowerCase();
+    const platformKey = worker.capabilities?.platform?.trim().toLowerCase() || 'unknown';
+    const identityKey = `${nameKey}|${platformKey}`;
+    const existing = groups.get(identityKey);
+    if (existing) {
+      existing.push(worker);
+    } else {
+      groups.set(identityKey, [worker]);
+    }
+  }
+
+  const active: WorkerRecord[] = [];
+  const offline: WorkerRecord[] = [];
+
+  for (const group of groups.values()) {
+    const nonOffline = group.filter((worker) => worker.status !== 'offline');
+    if (nonOffline.length > 0) {
+      active.push(...nonOffline);
+      continue;
+    }
+
+    let latest = group[0]!;
+    let latestSeen = workerLastSeenMs(latest);
+    for (let i = 1; i < group.length; i += 1) {
+      const candidate = group[i]!;
+      const candidateSeen = workerLastSeenMs(candidate);
+      if (
+        candidateSeen > latestSeen ||
+        (candidateSeen === latestSeen && candidate.id.localeCompare(latest.id) < 0)
+      ) {
+        latest = candidate;
+        latestSeen = candidateSeen;
+      }
+    }
+    offline.push(latest);
+  }
+
+  const compareByRecencyDesc = (a: WorkerRecord, b: WorkerRecord): number => {
+    const diff = workerLastSeenMs(b) - workerLastSeenMs(a);
+    if (diff !== 0) {
+      return diff;
+    }
+    return a.id.localeCompare(b.id);
+  };
+
+  active.sort(compareByRecencyDesc);
+  offline.sort(compareByRecencyDesc);
+
+  return [...active, ...offline];
 }
 
 export function getJobProgress(job: {

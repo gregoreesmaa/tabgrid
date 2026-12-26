@@ -278,6 +278,42 @@ describe('generate_omr_job.mjs', () => {
       }),
     ).toThrow(/http: or https:/);
 
+    expect(() =>
+      buildOmrJobSpec([{ pageId: 'p1', image: 'a.png' }], {
+        name: 'query-base',
+        assetsBaseUrl: 'http://host.local/assets?token=1',
+      }),
+    ).toThrow(/query|fragment/i);
+    expect(() =>
+      buildOmrJobSpec([{ pageId: 'p1', image: 'a.png' }], {
+        name: 'hash-base',
+        assetsBaseUrl: 'http://host.local/assets#frag',
+      }),
+    ).toThrow(/query|fragment/i);
+    expect(() =>
+      buildOmrJobSpec([{ pageId: 'p1', image: 'a.png' }], {
+        name: 'empty-query-base',
+        assetsBaseUrl: 'http://host.local/assets?',
+      }),
+    ).toThrow(/query|fragment/i);
+
+    for (const badImage of [
+      'javascript:alert(1)',
+      'data:image/png;base64,AAAA',
+      'file:///etc/passwd',
+      'pages/bad\\path.png',
+      'pages/bad\npath.png',
+      'pages/has space.png',
+      'http://[invalid',
+    ]) {
+      expect(() =>
+        buildOmrJobSpec([{ pageId: 'p1', image: badImage }], {
+          name: 'bad-image-url',
+          assetsBaseUrl: 'http://host.local/assets',
+        }),
+      ).toThrow();
+    }
+
     for (const badUrl of [
       'javascript:alert(1)',
       'data:text/javascript,alert(1)',
@@ -882,6 +918,8 @@ describe('omr_task_module.ts', () => {
       '//evil.example/r.js',
       'https://example.com/a\\b.js',
       'https://example.com/a\nb.js',
+      'https://example.com/a b.js',
+      'http://[invalid/r.js',
     ]) {
       await expect(
         run({ pageId: 'p1', runtimeUrl: badUrl }, makeCtx()),

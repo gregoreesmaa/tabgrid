@@ -10,6 +10,7 @@ import { TerminalJoinCard, buildTerminalJoinCommand } from './components/Termina
 import { ToastHost } from './components/ToastHost';
 import { VolunteerHero } from './components/VolunteerHero';
 import { createGridStore } from './state/gridStore';
+import { deduplicateFleetWorkers } from './utils/format';
 
 type ActiveTab = 'device' | 'fleet' | 'jobs' | 'metrics';
 const TAB_ORDER: ActiveTab[] = ['device', 'fleet', 'jobs', 'metrics'];
@@ -211,8 +212,10 @@ export function App() {
     void store.dispose();
   });
 
+  const fleetWorkers = createMemo(() => deduplicateFleetWorkers(store.workers()));
+
   const onlineWorkerCount = () =>
-    store.workers().filter((worker) => worker.status !== 'offline').length;
+    fleetWorkers().filter((worker) => worker.status !== 'offline').length;
 
   const activeJobCount = () =>
     store.jobs().filter((job) => job.status === 'pending' || job.status === 'running').length;
@@ -720,7 +723,7 @@ export function App() {
           class="mx-auto flex w-full max-w-5xl flex-col gap-5 animate-panel-in"
         >
           <FleetPanel
-            workers={store.workers()}
+            workers={fleetWorkers()}
             localWorkerId={store.workerId()}
             connected={store.sseConnected()}
           />

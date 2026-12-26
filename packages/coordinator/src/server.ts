@@ -190,6 +190,8 @@ function isPrivateIpv4(host: string): boolean {
     return false;
   }
   const [a, b] = octets;
+  if (a === 127) return true;
+  if (a === 169 && b === 254) return true;
   if (a === 10) return true;
   if (a === 192 && b === 168) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
@@ -197,9 +199,25 @@ function isPrivateIpv4(host: string): boolean {
   return false;
 }
 
+function extractMappedIpv4(host: string): string | null {
+  const dottedMatch = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+  if (dottedMatch) {
+    return dottedMatch[1]!;
+  }
+  const hexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (hexMatch) {
+    const hi = parseInt(hexMatch[1]!, 16);
+    const lo = parseInt(hexMatch[2]!, 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return null;
+}
+
 /**
- * Returns true when `origin` is an `https://` URL pointing at localhost,
- * link-local / mDNS / `.home.arpa`, or RFC1918 / CGNAT private IP ranges.
+ * Returns true when `origin` is an `https://` URL pointing at localhost / `*.localhost`,
+ * loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`),
+ * mDNS / `.home.arpa`, IPv6 ULA (`fc00::/7`), RFC1918 / CGNAT private IP ranges,
+ * or IPv4-mapped IPv6 (`::ffff:`) forms of those IPv4 ranges.
  */
 export function isLocalHttpsOrigin(origin: string): boolean {
   let parsed: URL;
@@ -215,11 +233,25 @@ export function isLocalHttpsOrigin(origin: string): boolean {
     .toLowerCase()
     .replace(/^\[|\]$/g, '')
     .replace(/\.+$/, '');
-  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') {
     return true;
   }
   if (host.endsWith('.local') || host.endsWith('.home.arpa')) {
     return true;
+  }
+  if (host.includes(':')) {
+    const mapped = extractMappedIpv4(host);
+    if (mapped !== null) {
+      return isPrivateIpv4(mapped);
+    }
+    const firstHextet = host.split(':')[0] ?? '';
+    if (/^[0-9a-f]{1,4}$/.test(firstHextet)) {
+      const value = parseInt(firstHextet, 16);
+      if ((value >= 0xfe80 && value <= 0xfebf) || (value >= 0xfc00 && value <= 0xfdff)) {
+        return true;
+      }
+    }
+    return false;
   }
   return isPrivateIpv4(host);
 }
@@ -743,11 +775,12 @@ export function createCoordinatorServer(
     }
 
     const rawUrl = req.url ?? '/';
-    const qIdx = rawUrl.indexOf('?');
-    const rawPathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+    const safeRawUrl = rawUrl.startsWith('//') ? '/' + rawUrl.replace(/^\/+/, '') : rawUrl;
+    const qIdx = safeRawUrl.indexOf('?');
+    const rawPathname = qIdx === -1 ? safeRawUrl : safeRawUrl.slice(0, qIdx);
     let parsedUrl: URL;
     try {
-      parsedUrl = new URL(rawUrl, 'http://localhost');
+      parsedUrl = new URL(safeRawUrl, 'http://localhost');
     } catch {
       throw new HttpError(400, 'Malformed request URL');
     }
@@ -1547,8 +1580,9 @@ export function createCoordinatorServer(
         '#!/usr/bin/env sh',
         'set -eu',
         'command -v node >/dev/null 2>&1 || { echo "Error: Node.js (>=20) is required to run TabGrid worker." >&2; exit 1; }',
-        'TMP="$(mktemp "${TMPDIR:-/tmp}/tabgrid-join.XXXXXX.mjs")"',
-        'trap \'rm -f "$TMP"\' EXIT INT TERM',
+        'TMPDIR_RUN="$(mktemp -d "${TMPDIR:-/tmp}/tabgrid-join.XXXXXX")"',
+        'TMP="$TMPDIR_RUN/join.mjs"',
+        'trap \'rm -rf "$TMPDIR_RUN"\' EXIT INT TERM',
         curlCmd,
         nodeCmd,
         ''
@@ -1576,6 +1610,9 @@ export function createCoordinatorServer(
             "$ErrorActionPreference = 'Stop'",
             'if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Error "Node.js (>=20) is required to run TabGrid worker."; exit 1 }',
             '$tmp = Join-Path ([System.IO.Path]::GetTempPath()) "tabgrid-join-$PID.mjs"',
+            '$prevCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback',
+            '$hadNodeTls = Test-Path Env:NODE_TLS_REJECT_UNAUTHORIZED',
+            '$prevNodeTls = $env:NODE_TLS_REJECT_UNAUTHORIZED',
             'try {',
             `  $irmParams = @{ Uri = "${origin}/join.mjs"; OutFile = $tmp }`,
             "  if ((Get-Command Invoke-RestMethod).Parameters.ContainsKey('SkipCertificateCheck')) {",
@@ -1587,6 +1624,12 @@ export function createCoordinatorServer(
             "  $env:NODE_TLS_REJECT_UNAUTHORIZED = '0'",
             `  & node $tmp --url "${origin}" --insecure @args`,
             '} finally {',
+            '  [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCallback',
+            '  if ($hadNodeTls) {',
+            '    $env:NODE_TLS_REJECT_UNAUTHORIZED = $prevNodeTls',
+            '  } else {',
+            '    Remove-Item Env:NODE_TLS_REJECT_UNAUTHORIZED -ErrorAction SilentlyContinue',
+            '  }',
             '  Remove-Item -Force -ErrorAction SilentlyContinue $tmp',
             '}',
             ''

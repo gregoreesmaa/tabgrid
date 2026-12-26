@@ -2382,6 +2382,219 @@ describe('VolunteerNode', () => {
     await flushMicrotasks();
     await node.stopNow();
   });
+
+  it('does not delete a re-claimed activeLanes entry when an unwinding lane finishes', async () => {
+    const failDeferred = createDeferred<TaskRecord>();
+    const lane2Deferred = createDeferred<string>();
+    const task1 = makeTask({ id: 't-reclaim', key: 'reclaim', timeoutMs: 30_000 });
+    const task2 = makeTask({ id: 't-reclaim', key: 'reclaim', timeoutMs: 30_000 });
+    const mock = createMockClient([
+      makeLease(task1, 'tok-old'),
+      null,
+      makeLease(task2, 'tok-new'),
+      null
+    ]);
+
+    let execCall = 0;
+    const listeners = new Map<string, () => void>();
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn((type: string, fn: () => void) => listeners.set(type, fn)),
+      removeEventListener: vi.fn((type: string) => listeners.delete(type))
+    });
+
+    try {
+      mock.failTask.mockReturnValueOnce(failDeferred.promise);
+
+      const node = new VolunteerNode({
+        client: mock.client,
+        maxConcurrency: 2,
+        useWakeLock: false,
+        reconnectBaseMs: 60_000,
+        reconnectMaxMs: 60_000,
+        probeFn: async () => makeCapabilities(),
+        registry: new ExecutorRegistry().register({
+          kind: 'builtin-demo',
+          execute: async () => {
+            execCall += 1;
+            if (execCall === 1) {
+              throw new Error('lane-1 boom');
+            }
+            return lane2Deferred.promise;
+          }
+        })
+      });
+
+      await node.subscribe();
+      await flushMicrotasks();
+      expect(mock.failTask).toHaveBeenCalledTimes(1);
+      expect(node.getActiveTasks()).toHaveLength(1);
+
+      // Disconnect and reconnect while lane 1 is still unwinding inside safeFailTask.
+      listeners.get('offline')!();
+      expect(node.getState()).toBe('reconnecting');
+
+      listeners.get('online')!();
+      await flushMicrotasks();
+      expect(node.getState()).toBe('running');
+      expect(execCall).toBe(2);
+      expect(node.getActiveTasks()).toHaveLength(1);
+
+      // Now let lane 1's finally block run; it MUST NOT delete lane 2 from activeLanes.
+      failDeferred.resolve(makeTask({ id: 't-reclaim', status: 'failed' }));
+      await flushMicrotasks();
+      expect(node.getActiveTasks()).toHaveLength(1);
+      expect(node.getActiveTasks()[0]?.id).toBe('t-reclaim');
+
+      lane2Deferred.resolve('reclaimed-ok');
+      await flushMicrotasks();
+      expect(mock.completeTask).toHaveBeenCalledWith(
+        expect.objectContaining({ leaseToken: 'tok-new', result: 'reclaimed-ok' }),
+        't-reclaim'
+      );
+      expect(node.getActiveTasks()).toHaveLength(0);
+
+      await node.stopNow();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('skips aborted lanes in sendHeartbeat() and stops remaining heartbeats on drainingDisconnect', async () => {
+    const t1 = makeTask({ id: 't-hb-1', key: 'hb-1', timeoutMs: 30_000 });
+    const t2 = makeTask({ id: 't-hb-2', key: 'hb-2', timeoutMs: 30_000 });
+    const d1 = createDeferred<string>();
+    const fail2Deferred = createDeferred<TaskRecord>();
+    const hb1Deferred = createDeferred<HeartbeatResponse>();
+
+    const mock = createMockClient([makeLease(t1, 'tok-hb-1'), makeLease(t2, 'tok-hb-2'), null]);
+    mock.failTask.mockReturnValueOnce(fail2Deferred.promise);
+
+    const hbTokens: string[] = [];
+    mock.heartbeat.mockImplementation(async (_workerId: string, body?: HeartbeatBody) => {
+      if (body?.leaseToken) {
+        hbTokens.push(body.leaseToken);
+      }
+      if (body?.leaseToken === 'tok-hb-1') {
+        return hb1Deferred.promise;
+      }
+      return { worker: makeWorker('w-1'), leaseExpiresAt: 99_999, rttMs: 10 };
+    });
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      maxConcurrency: 2,
+      useWakeLock: false,
+      busyHeartbeatMs: 500,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async (ctx) => {
+          if (ctx.task.id === 't-hb-2') {
+            throw new Error('lane-2 waiting in failTask');
+          }
+          return d1.promise;
+        }
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+    expect(node.getActiveTasks()).toHaveLength(2);
+    expect(mock.failTask).toHaveBeenCalledTimes(1);
+
+    // Trigger heartbeat: lane 1 starts awaiting hb1Deferred.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(hbTokens).toEqual(['tok-hb-1']);
+
+    // Cancel lane 2 while it is still present in activeLanes (awaiting fail2Deferred).
+    mock.emitEvent({
+      type: 'task.cancelled',
+      timestamp: Date.now(),
+      data: { taskId: 't-hb-2', jobId: 'j-1' }
+    });
+    expect(node.getActiveTasks()).toHaveLength(2);
+
+    // Finish lane 1's heartbeat; loop must skip aborted lane 2.
+    hb1Deferred.resolve({ worker: makeWorker('w-1'), leaseExpiresAt: 99_999, rttMs: 10 });
+    await flushMicrotasks();
+    expect(hbTokens).toEqual(['tok-hb-1']);
+
+    fail2Deferred.resolve(makeTask({ id: 't-hb-2', status: 'failed' }));
+    d1.resolve('done');
+    await flushMicrotasks();
+    await node.stopNow();
+
+    // Part 2: drainingDisconnect stops sendHeartbeat() from heartbeating remaining lanes.
+    const td1 = makeTask({ id: 't-dd-1', key: 'dd-1', timeoutMs: 30_000 });
+    const td2 = makeTask({ id: 't-dd-2', key: 'dd-2', timeoutMs: 30_000 });
+    const mockDd = createMockClient([makeLease(td1, 'tok-dd-1'), makeLease(td2, 'tok-dd-2'), null]);
+    const ddTokens: string[] = [];
+    mockDd.heartbeat.mockImplementation(async (_workerId: string, body?: HeartbeatBody) => {
+      if (body?.leaseToken) {
+        ddTokens.push(body.leaseToken);
+      }
+      throw new GridClientError('coordinator down', 503);
+    });
+
+    const ddNode = new VolunteerNode({
+      client: mockDd.client,
+      maxConcurrency: 2,
+      maxMissedHeartbeats: 1,
+      useWakeLock: false,
+      busyHeartbeatMs: 500,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: () => new Promise(() => {})
+      })
+    });
+
+    await ddNode.subscribe();
+    await flushMicrotasks();
+    expect(ddNode.getActiveTasks()).toHaveLength(2);
+
+    const drainP = ddNode.drainAndStop();
+    expect(ddNode.getState()).toBe('draining');
+
+    await vi.advanceTimersByTimeAsync(500);
+    await drainP;
+
+    expect(ddTokens).toEqual(['tok-dd-1']);
+    expect(ddNode.getState()).toBe('idle');
+  });
+
+  it('calls safeSetOffline for superseded register() when superseding subscribe() failed into error', async () => {
+    const reg1Deferred = createDeferred<WorkerRecord>();
+    const mock = createMockClient([]);
+    mock.register
+      .mockReturnValueOnce(reg1Deferred.promise)
+      .mockRejectedValueOnce(new GridClientError('register failed', 500));
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      workerId: 'w-err',
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry()
+    });
+
+    const sub1 = node.subscribe();
+    await flushMicrotasks();
+    expect(node.getState()).toBe('subscribing');
+
+    // Stop and restart cleanly so sub2 supersedes sub1 with stopRequested === false.
+    await node.stopNow();
+    expect(node.getState()).toBe('idle');
+
+    await expect(node.subscribe()).rejects.toThrow(/register failed/i);
+    expect(node.getState()).toBe('error');
+
+    // Stale sub1 register resolves while state is 'error'; must NOT skip setOffline('w-err').
+    reg1Deferred.resolve(makeWorker('w-err'));
+    await sub1;
+    await flushMicrotasks();
+    expect(mock.setOffline).toHaveBeenCalledWith('w-err');
+  });
 });
 
 describe('GridClient new resilience endpoints', () => {

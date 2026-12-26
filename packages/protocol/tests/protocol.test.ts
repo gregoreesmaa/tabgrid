@@ -1052,5 +1052,53 @@ describe('telemetry and checkpoint protocol types', () => {
         tasks: [{ executor: 'builtin-demo', payload: {} }]
       }).ok
     ).toBe(false);
+
+    // Round 5 bounds: maxAttempts <= 100, timeoutMs <= 24h, submission.metrics <= 64 keys.
+    expect(
+      validateJobSpec({
+        name: 'max-attempts-ok',
+        tasks: [{ executor: 'builtin-demo', payload: {}, maxAttempts: 100 }]
+      }).ok
+    ).toBe(true);
+    expect(
+      validateJobSpec({
+        name: 'max-attempts-too-high',
+        tasks: [{ executor: 'builtin-demo', payload: {}, maxAttempts: 101 }]
+      }).ok
+    ).toBe(false);
+
+    const maxTimeoutMs = 86_400_000;
+    expect(
+      validateJobSpec({
+        name: 'timeout-ok',
+        tasks: [{ executor: 'builtin-demo', payload: {}, timeoutMs: maxTimeoutMs }]
+      }).ok
+    ).toBe(true);
+    expect(
+      validateJobSpec({
+        name: 'timeout-too-high',
+        tasks: [{ executor: 'builtin-demo', payload: {}, timeoutMs: maxTimeoutMs + 1 }]
+      }).ok
+    ).toBe(false);
+
+    const okMetrics = Object.fromEntries(
+      Array.from({ length: 64 }, (_, i) => [`m${i}`, i])
+    );
+    expect(
+      validateTaskSubmission({
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        result: { ok: true },
+        metrics: okMetrics
+      }).ok
+    ).toBe(true);
+    expect(
+      validateTaskSubmission({
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        result: { ok: true },
+        metrics: { ...okMetrics, m64: 64 }
+      }).ok
+    ).toBe(false);
   });
 });

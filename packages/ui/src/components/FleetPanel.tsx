@@ -1,6 +1,11 @@
 import { For, Show, createMemo, createSignal } from 'solid-js';
 import type { WorkerRecord } from '@tabgrid/protocol';
-import { formatBytes, formatGflops, formatRelativeTime } from '../utils/format';
+import {
+  deduplicateFleetWorkers,
+  formatBytes,
+  formatGflops,
+  formatRelativeTime
+} from '../utils/format';
 import { FleetRadar } from './FleetRadar';
 
 export interface FleetPanelProps {
@@ -77,12 +82,14 @@ export function FleetPanel(props: FleetPanelProps) {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [radarOpen, setRadarOpen] = createSignal<boolean>(initialRadarOpen());
 
+  const visibleWorkers = createMemo(() => deduplicateFleetWorkers(props.workers));
+
   const effectiveSelectedId = createMemo(() => {
     const id = selectedId();
     if (!id) {
       return null;
     }
-    return props.workers.some((worker) => worker.id === id) ? id : null;
+    return visibleWorkers().some((worker) => worker.id === id) ? id : null;
   });
 
   const selectedWorker = createMemo(() => {
@@ -90,7 +97,7 @@ export function FleetPanel(props: FleetPanelProps) {
     if (!id) {
       return null;
     }
-    return props.workers.find((worker) => worker.id === id) ?? null;
+    return visibleWorkers().find((worker) => worker.id === id) ?? null;
   });
 
   const summary = createMemo(() => {
@@ -101,7 +108,7 @@ export function FleetPanel(props: FleetPanelProps) {
     let npuNodes = 0;
     let totalDiskBytes = 0;
 
-    for (const worker of props.workers) {
+    for (const worker of visibleWorkers()) {
       if (worker.status === 'online') {
         online += 1;
       } else if (worker.status === 'busy') {
@@ -184,7 +191,7 @@ export function FleetPanel(props: FleetPanelProps) {
             </svg>
             Topology Radar
             <span class="font-mono text-[10px] opacity-80">
-              {summary().active}/{props.workers.length}
+              {summary().active}/{visibleWorkers().length}
             </span>
           </button>
 
@@ -244,7 +251,7 @@ export function FleetPanel(props: FleetPanelProps) {
 
       <Show when={radarOpen()}>
         <FleetRadar
-          workers={props.workers}
+          workers={visibleWorkers()}
           localWorkerId={props.localWorkerId}
           selectedWorkerId={effectiveSelectedId()}
           onSelectWorker={setSelectedId}
@@ -252,7 +259,7 @@ export function FleetPanel(props: FleetPanelProps) {
       </Show>
 
       <Show
-        when={props.workers.length > 0}
+        when={visibleWorkers().length > 0}
         fallback={
           <div class="rounded-xl border border-dashed border-border-strong bg-subtle/40 px-4 py-8 text-center text-xs text-muted">
             No devices are currently registered with the coordinator. Click{' '}
@@ -290,7 +297,7 @@ export function FleetPanel(props: FleetPanelProps) {
               </tr>
             </thead>
             <tbody class="grid gap-2.5 p-2.5 md:table-row-group md:divide-y md:divide-border md:p-0">
-              <For each={props.workers}>
+              <For each={visibleWorkers()}>
                 {(worker) => {
                   const caps = () => worker.capabilities;
                   const isLocal = () =>

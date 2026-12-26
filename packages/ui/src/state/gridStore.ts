@@ -58,6 +58,29 @@ const STORAGE_KEY_TAGS = 'tabgrid.tags';
 const STORAGE_KEY_CONCURRENCY = 'tabgrid.concurrency';
 const STORAGE_KEY_URL = 'tabgrid.coordinatorUrl';
 const STORAGE_KEY_THEME = 'tabgrid.theme';
+const STORAGE_KEY_WORKER_ID = 'tabgrid.deviceWorkerId';
+
+function mintDeviceWorkerId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `wrk_${crypto.randomUUID()}`;
+    }
+  } catch {
+    // Fallback when crypto.randomUUID is unavailable.
+  }
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `wrk_${Date.now().toString(36)}_${rand}`;
+}
+
+function getOrCreateDeviceWorkerId(): string {
+  const existing = safeStorageGet(STORAGE_KEY_WORKER_ID)?.trim();
+  if (existing) {
+    return existing;
+  }
+  const created = mintDeviceWorkerId();
+  safeStorageSet(STORAGE_KEY_WORKER_ID, created);
+  return created;
+}
 
 function safeStorageGet(key: string): string | null {
   try {
@@ -87,7 +110,8 @@ function validateCoordinatorUrl(rawUrl: string): string | null {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return null;
     }
-    return parsed.href.replace(/\/+$/, '');
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
   } catch {
     return null;
   }
@@ -263,6 +287,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     Number.isFinite(savedConcurrencyRaw) && savedConcurrencyRaw >= 1
       ? Math.min(8, Math.floor(savedConcurrencyRaw))
       : 2;
+  const stableDeviceWorkerId = getOrCreateDeviceWorkerId();
 
   const [capabilities, setCapabilities] = createSignal<DeviceCapabilities | null>(
     options.initialCapabilities ?? null
@@ -339,6 +364,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   let autoResubscribeDone = false;
   let autoResubscribeCancelled = false;
   let switchingCoordinator = false;
+  let switchSeq = 0;
   let initialProbePromise: Promise<void> | null = null;
   const reloadDrainTimeoutMs = options.reloadDrainTimeoutMs ?? DEFAULT_RELOAD_DRAIN_TIMEOUT_MS;
   const navigateTo =
@@ -921,6 +947,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   function createNodeInstance(): ExtendedVolunteerNode {
     const nodeOptions: ExtendedVolunteerNodeOptions = {
       client,
+      workerId: stableDeviceWorkerId,
       workerName: deviceName().trim() || undefined,
       tags: parseTagsInput(tagsInput()),
       maxConcurrency: concurrency(),
@@ -935,18 +962,20 @@ export function createGridStore(options: GridStoreOptions = {}) {
         }
       },
       onActivity: (entry: EngineActivityEntry) => {
-        pushActivity(entry.level, 'worker', entry.message, entry.timestamp);
-        recordLocalRun(entry);
-        if (entry.level === 'error') {
-          reportClientDiagnostic(coordinatorUrl(), {
-            source: 'engine',
-            level: 'error',
-            category: 'worker.activity',
-            message: entry.error || entry.message,
-            ...(workerId() ? { workerId: workerId()! } : {}),
-            ...(entry.taskId ? { taskId: entry.taskId } : {}),
-            ...(entry.jobId ? { context: { jobId: entry.jobId } } : {})
-          });
+        if (!disposed && (instance === node || (node === null && instance === drainingNode))) {
+          pushActivity(entry.level, 'worker', entry.message, entry.timestamp);
+          recordLocalRun(entry);
+          if (entry.level === 'error') {
+            reportClientDiagnostic(coordinatorUrl(), {
+              source: 'engine',
+              level: 'error',
+              category: 'worker.activity',
+              message: entry.error || entry.message,
+              ...(workerId() ? { workerId: workerId()! } : {}),
+              ...(entry.taskId ? { taskId: entry.taskId } : {}),
+              ...(entry.jobId ? { context: { jobId: entry.jobId } } : {})
+            });
+          }
         }
       }
     };
@@ -992,18 +1021,14 @@ export function createGridStore(options: GridStoreOptions = {}) {
         unsubscribeNodeInstance(target);
       }
     }
-    if (force) {
-      for (const [staleTarget, unsub] of nodeUnsubscribes.entries()) {
-        nodeUnsubscribes.delete(staleTarget);
-        unsub();
-      }
+    if (node === null && drainingNode === null) {
+      setNodeStatus('idle');
+      setActiveTasks([]);
+      setWakeLockActive(false);
+      setWakeLockNeedsGesture(false);
+      setReconnectAttempts(0);
+      setLastGoal(null);
     }
-    setNodeStatus('idle');
-    setActiveTasks([]);
-    setWakeLockActive(false);
-    setWakeLockNeedsGesture(false);
-    setReconnectAttempts(0);
-    setLastGoal(null);
   }
 
   async function reprobeCapabilities(runBenchmark = true) {
@@ -1120,7 +1145,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     const activeNode = ensureNode();
     try {
       const worker = await activeNode.subscribe();
-      if (disposed) {
+      if (disposed || activeNode !== node) {
         return;
       }
       const label = worker.name || worker.id;
@@ -1129,7 +1154,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
       pushActivity('success', 'worker', `Subscribed to grid as ${label}`);
       pushToast('success', `Connected to grid as ${label}`, { title: 'Subscribed' });
     } catch (error) {
-      if (disposed) {
+      if (disposed || activeNode !== node) {
         return;
       }
       const msg = error instanceof Error ? error.message : 'Failed to subscribe to coordinator';
@@ -1163,14 +1188,15 @@ export function createGridStore(options: GridStoreOptions = {}) {
       await subscribe();
       return;
     }
+    const activeNode = node;
     try {
-      await node.resume();
-      if (disposed) {
+      await activeNode.resume();
+      if (disposed || activeNode !== node) {
         return;
       }
       pushToast('info', 'Volunteer resumed and accepting tasks.');
     } catch (error) {
-      if (disposed) {
+      if (disposed || activeNode !== node) {
         return;
       }
       const msg = error instanceof Error ? error.message : 'Failed to resume volunteer node';
@@ -1234,6 +1260,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
     autoResubscribeCancelled = true;
     setWakeLockNeedsGesture(false);
     await teardownNode(true);
+    if (disposed) {
+      return;
+    }
     pushActivity('warn', 'worker', 'Volunteer node stopped immediately');
     pushToast('warn', 'Volunteer node stopped immediately.', { title: 'Stopped' });
   }
@@ -1280,7 +1309,11 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   function retryWakeLockFromGesture() {
-    if (disposed) {
+    if (
+      disposed ||
+      !wakeLockEnabled() ||
+      (nodeStatus() !== 'online' && nodeStatus() !== 'busy')
+    ) {
       return;
     }
     const seq = ++wakeLockSeq;
@@ -1309,7 +1342,6 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   async function applyCoordinatorUrl(rawUrl: string) {
-    autoResubscribeCancelled = true;
     const normalized = validateCoordinatorUrl(rawUrl);
     if (!normalized) {
       if (rawUrl.trim().length > 0) {
@@ -1319,17 +1351,20 @@ export function createGridStore(options: GridStoreOptions = {}) {
       }
       return;
     }
+    autoResubscribeCancelled = true;
+    const seq = ++switchSeq;
     const isUserDraining = drainingNode !== null && node === null;
     const wasSubscribed =
       !isUserDraining && nodeStatus() !== 'idle' && nodeStatus() !== 'error';
-    client = new GridClient(normalized);
     switchingCoordinator = true;
     try {
       await teardownNode(true);
-      if (disposed) {
+      if (disposed || seq !== switchSeq) {
         return;
       }
+      client = new GridClient(normalized);
       taskMetaById.clear();
+      setWorkerId(null);
       setCoordinatorUrl(normalized);
       setServerHttpsUrl(null);
       setWorkers([]);
@@ -1353,9 +1388,11 @@ export function createGridStore(options: GridStoreOptions = {}) {
         void fetchDiagnostics();
       }
     } finally {
-      switchingCoordinator = false;
+      if (seq === switchSeq) {
+        switchingCoordinator = false;
+      }
     }
-    if (wasSubscribed && !disposed) {
+    if (wasSubscribed && !disposed && seq === switchSeq) {
       await subscribe();
     }
   }

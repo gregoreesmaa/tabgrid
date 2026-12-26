@@ -166,18 +166,55 @@ function parseNumber(raw, flagName, options = {}) {
 function joinAssetUrl(baseUrl, target) {
   const trimmedBase = baseUrl.trim();
   const trimmedTarget = target.trim();
+  if (trimmedTarget.length === 0) {
+    throw new Error('Asset URL/path must not be empty');
+  }
+  if (
+    /[\u0000-\u001f\u007f]/.test(trimmedTarget) ||
+    /\s/.test(trimmedTarget) ||
+    trimmedTarget.includes('\\')
+  ) {
+    throw new Error(`Invalid characters or whitespace in asset URL: "${trimmedTarget}"`);
+  }
   if (trimmedTarget.startsWith('//')) {
     throw new Error(`Protocol-relative asset URL is not allowed: ${trimmedTarget}`);
   }
-  if (/^https?:\/\//i.test(trimmedTarget)) {
+  const schemeMatch = /^([a-zA-Z][a-zA-Z\d+.-]*):/.exec(trimmedTarget);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') {
+      throw new Error(
+        `Asset URL must use http: or https: scheme (got "${scheme}:")`,
+      );
+    }
+    try {
+      new URL(trimmedTarget);
+    } catch {
+      throw new Error(`Invalid absolute asset URL: "${trimmedTarget}"`);
+    }
     return trimmedTarget;
+  }
+  if (
+    /[\u0000-\u001f\u007f]/.test(trimmedBase) ||
+    /\s/.test(trimmedBase) ||
+    trimmedBase.includes('\\')
+  ) {
+    throw new Error(`Invalid characters or whitespace in base URL: "${trimmedBase}"`);
   }
   if (trimmedBase.startsWith('//')) {
     throw new Error(`Protocol-relative base URL is not allowed: ${trimmedBase}`);
   }
   const cleanBase = trimmedBase.replace(/\/+$/, '');
   const cleanPath = trimmedTarget.replace(/^\/+/, '');
-  return `${cleanBase}/${cleanPath}`;
+  const joined = `${cleanBase}/${cleanPath}`;
+  if (/^https?:/i.test(joined)) {
+    try {
+      new URL(joined);
+    } catch {
+      throw new Error(`Invalid resolved asset URL: "${joined}"`);
+    }
+  }
+  return joined;
 }
 
 function validateExplicitUrl(raw, flagName) {
@@ -339,6 +376,14 @@ export function buildOmrJobSpec(entries, options) {
     throw new Error(
       `--assets-base-url must use http: or https: scheme (got "${parsedBase.protocol}")`,
     );
+  }
+  if (
+    parsedBase.search ||
+    parsedBase.hash ||
+    assetsBaseUrl.includes('?') ||
+    assetsBaseUrl.includes('#')
+  ) {
+    throw new Error('--assets-base-url must not contain query parameters or hash fragments');
   }
 
   const requireWebGpu = Boolean(options.requireWebGpu);

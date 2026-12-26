@@ -149,6 +149,15 @@ const DEFAULT_TASK_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_ACTIVITY_ENTRIES = 200;
 const DISCONNECT_ABORT_REASON = 'connection-lost';
 
+function isLiveWorkerState(state: VolunteerState): boolean {
+  return (
+    state === 'subscribing' ||
+    state === 'running' ||
+    state === 'paused' ||
+    state === 'reconnecting'
+  );
+}
+
 function isNetworkError(err: unknown): boolean {
   if (err instanceof GridClientError) {
     return err.status === 0 || err.status === 404 || err.status === 408 || err.status >= 500;
@@ -766,7 +775,7 @@ export class VolunteerNode {
     const isSupersededByLiveWorker = (registeredId: string): boolean =>
       this.subscribeEpoch !== epoch &&
       !this.stopRequested &&
-      this.state !== 'idle' &&
+      isLiveWorkerState(this.getState()) &&
       (this.workerId === registeredId || this.worker?.id === registeredId);
 
     let probed: DeviceCapabilities;
@@ -1010,6 +1019,7 @@ export class VolunteerNode {
   private shouldAbortInFlight(workerId: string): boolean {
     return (
       this.forceStopping ||
+      this.drainingDisconnect ||
       (this.stopRequested && this.state !== 'draining') ||
       this.state === 'idle' ||
       this.state === 'reconnecting' ||
@@ -1024,6 +1034,7 @@ export class VolunteerNode {
       this.state === 'idle' ||
       this.state === 'reconnecting' ||
       this.forceStopping ||
+      this.drainingDisconnect ||
       (this.stopRequested && this.state !== 'draining')
     ) {
       return;
@@ -1055,7 +1066,11 @@ export class VolunteerNode {
         if (this.shouldAbortInFlight(workerId)) {
           break;
         }
-        if (this.activeLanes.get(lane.task.id) !== lane) {
+        if (
+          this.activeLanes.get(lane.task.id) !== lane ||
+          lane.abortedForDisconnect ||
+          lane.abortedForCancel
+        ) {
           continue;
         }
         const telemetry = this.buildTelemetry();
@@ -1107,7 +1122,7 @@ export class VolunteerNode {
           });
           if (isNetworkError(err)) {
             this.recordNetworkFailure('heartbeat-failure');
-            if (this.getState() === 'reconnecting') {
+            if (this.getState() === 'reconnecting' || this.drainingDisconnect) {
               return;
             }
           }
@@ -1303,7 +1318,7 @@ export class VolunteerNode {
         const supersededByLiveWorker =
           this.subscribeEpoch !== epoch &&
           !this.stopRequested &&
-          this.getState() !== 'idle' &&
+          isLiveWorkerState(this.getState()) &&
           (this.workerId === worker.id || this.worker?.id === worker.id);
         if (!supersededByLiveWorker) {
           await this.safeSetOffline(worker.id);
@@ -1854,7 +1869,9 @@ export class VolunteerNode {
       if (!lane.abortController.signal.aborted) {
         lane.abortController.abort(laneAbortReason ?? new Error('Task lane finished'));
       }
-      this.activeLanes.delete(task.id);
+      if (this.activeLanes.get(task.id) === lane) {
+        this.activeLanes.delete(task.id);
+      }
       this.telemetry.setActiveLanes(this.activeLanes.size);
       if (this.activeLanes.size === 0 && this.state === 'running') {
         this.scheduleNextHeartbeat(this.heartbeatIntervalMs);

@@ -41,7 +41,7 @@ import {
   detectBrowserFamily,
   getResourceEnableGuidance
 } from '../src/utils/enable_guidance';
-import { buildDemoJobSpec } from '../src/utils/format';
+import { buildDemoJobSpec, deduplicateFleetWorkers } from '../src/utils/format';
 
 const originalFetch = globalThis.fetch;
 
@@ -3204,8 +3204,15 @@ describe('Round 3 UI polish & regression fixes', () => {
 describe('Local-SSL TerminalJoinCard, iOS wake-lock UX, and Round 4 UI polish', () => {
   it('detects local/LAN HTTPS URLs and emits TLS-tolerant curl / PowerShell commands plus GPU/NPU tip', () => {
     expect(isLocalHttpsUrl('https://localhost:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://app.localhost:8443')).toBe(true);
     expect(isLocalHttpsUrl('https://127.0.0.1:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://127.255.0.2:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://169.254.10.20:8443')).toBe(true);
     expect(isLocalHttpsUrl('https://[::1]:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://[fe80::1]:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://[febf::abcd]:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://[fc00::1]:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://[fd12:3456::1]:8443')).toBe(true);
     expect(isLocalHttpsUrl('https://macbook.local:8443')).toBe(true);
     expect(isLocalHttpsUrl('https://grid.home.arpa:8443')).toBe(true);
     expect(isLocalHttpsUrl('https://10.0.0.5:8443')).toBe(true);
@@ -3216,6 +3223,10 @@ describe('Local-SSL TerminalJoinCard, iOS wake-lock UX, and Round 4 UI polish', 
     expect(isLocalHttpsUrl('https://100.127.0.1:8443')).toBe(true);
 
     expect(isLocalHttpsUrl('http://192.168.1.40:8765')).toBe(false);
+    expect(isLocalHttpsUrl('https://169.255.0.1:8443')).toBe(false);
+    expect(isLocalHttpsUrl('https://[fe8::1]:8443')).toBe(false);
+    expect(isLocalHttpsUrl('https://[fec0::1]:8443')).toBe(false);
+    expect(isLocalHttpsUrl('https://[fe00::1]:8443')).toBe(false);
     expect(isLocalHttpsUrl('https://172.15.0.1:8443')).toBe(false);
     expect(isLocalHttpsUrl('https://172.32.0.1:8443')).toBe(false);
     expect(isLocalHttpsUrl('https://100.63.0.1:8443')).toBe(false);
@@ -3233,7 +3244,7 @@ describe('Local-SSL TerminalJoinCard, iOS wake-lock UX, and Round 4 UI polish', 
       "curl -kfsSL 'https://localhost:8443/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs"
     );
     expect(buildTerminalJoinCommand('powershell', 'https://192.168.1.40:8443')).toBe(
-      "[Net.ServicePointManager]::ServerCertificateValidationCallback={$true}; irm 'https://192.168.1.40:8443/join.ps1' | iex"
+      "if($PSVersionTable.PSVersion.Major -ge 7){irm -SkipCertificateCheck 'https://192.168.1.40:8443/join.ps1'|iex}else{$c=[Net.ServicePointManager]::ServerCertificateValidationCallback;try{[Net.ServicePointManager]::ServerCertificateValidationCallback={$true};irm 'https://192.168.1.40:8443/join.ps1'|iex}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$c}}"
     );
     expect(buildTerminalJoinCommand('powershell', 'https://grid.example.com')).toBe(
       "irm 'https://grid.example.com/join.ps1' | iex"
@@ -3400,5 +3411,373 @@ describe('Local-SSL TerminalJoinCard, iOS wake-lock UX, and Round 4 UI polish', 
       expect(absX).toBeGreaterThanOrEqual(55.9);
       expect(absX).toBeLessThanOrEqual(464.1);
     }
+  });
+
+  it('guards NaN cpuGflops in HardwareGrid without hiding valid gpuGflops bar and guards NaN metrics in VolunteerHero', () => {
+    render(() => (
+      <HardwareGrid
+        capabilities={{
+          ...SAMPLE_CAPS,
+          cpuGflops: Number.NaN,
+          gpuGflops: 120
+        }}
+      />
+    ));
+    const cpuBar = screen.getByRole('progressbar', { name: 'CPU benchmark throughput' });
+    const gpuBar = screen.getByRole('progressbar', { name: 'GPU benchmark throughput' });
+    expect(cpuBar).toHaveAttribute('aria-valuenow', '0');
+    expect(gpuBar).toHaveAttribute('aria-valuenow', '100');
+
+    cleanup();
+    render(() => (
+      <VolunteerHero
+        status="reconnecting"
+        workerId="w-1"
+        deviceName="Test"
+        concurrency={2}
+        wakeLockEnabled={false}
+        wakeLockSupported={false}
+        wakeLockActive={false}
+        tagsInput=""
+        coordinatorUrl="http://127.0.0.1:8765"
+        activeTasks={[]}
+        completedCount={1}
+        failedCount={0}
+        avgDurationMs={Number.NaN}
+        reconnectAttempts={Number.NaN}
+        errorMessage={null}
+        onDeviceNameChange={vi.fn()}
+        onConcurrencyChange={vi.fn()}
+        onWakeLockToggle={vi.fn()}
+        onTagsInputChange={vi.fn()}
+        onCoordinatorUrlApply={vi.fn()}
+        onSubscribe={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDrain={vi.fn()}
+        onStop={vi.fn()}
+      />
+    ));
+    expect(screen.getByRole('status')).toHaveTextContent('attempt 1');
+    expect(screen.getByRole('status').textContent).not.toContain('NaN');
+  });
+});
+
+describe('Stable device workerId persistence & Fleet deduplication', () => {
+  it('deduplicates stale offline refreshes when an active worker with the same name+platform exists', () => {
+    const now = 1_700_000_000_000;
+    const result = deduplicateFleetWorkers([
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'wrk-old-off-1',
+        name: '  work macbook pro ',
+        status: 'offline',
+        capabilities: { ...SAMPLE_CAPS, platform: 'MACOS' },
+        lastHeartbeatAt: now - 50_000,
+        connectedAt: now - 60_000
+      },
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'wrk-live',
+        name: 'Work MacBook Pro',
+        status: 'online',
+        capabilities: { ...SAMPLE_CAPS, platform: 'macos' },
+        lastHeartbeatAt: now - 1_000,
+        connectedAt: now - 10_000
+      },
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'wrk-old-off-2',
+        name: 'Work MacBook Pro',
+        status: 'offline',
+        capabilities: { ...SAMPLE_CAPS, platform: 'macos' },
+        lastHeartbeatAt: now - 20_000,
+        connectedAt: now - 30_000
+      }
+    ]);
+
+    expect(result.map((w) => w.id)).toEqual(['wrk-live']);
+  });
+
+  it('collapses multiple offline refreshes of the same offline device to the single latest entry', () => {
+    const now = 1_700_000_000_000;
+    const result = deduplicateFleetWorkers([
+      {
+        ...REMOTE_WORKERS[1]!,
+        id: 'deck-off-oldest',
+        name: 'Steam Deck',
+        status: 'offline',
+        capabilities: { ...SAMPLE_CAPS, platform: 'linux' },
+        lastHeartbeatAt: now - 120_000,
+        connectedAt: now - 130_000
+      },
+      {
+        ...REMOTE_WORKERS[1]!,
+        id: 'deck-off-newest',
+        name: 'steam deck ',
+        status: 'offline',
+        capabilities: { ...SAMPLE_CAPS, platform: 'Linux' },
+        lastHeartbeatAt: now - 15_000,
+        connectedAt: now - 40_000
+      },
+      {
+        ...REMOTE_WORKERS[1]!,
+        id: 'deck-off-mid',
+        name: 'Steam Deck',
+        status: 'offline',
+        capabilities: { ...SAMPLE_CAPS, platform: 'linux' },
+        lastHeartbeatAt: now - 60_000,
+        connectedAt: now - 70_000
+      }
+    ]);
+
+    expect(result.map((w) => w.id)).toEqual(['deck-off-newest']);
+  });
+
+  it('keeps distinct devices, concurrent online duplicates, and orders active before offline by recency', () => {
+    const now = 1_700_000_000_000;
+    const result = deduplicateFleetWorkers([
+      {
+        ...REMOTE_WORKERS[1]!,
+        id: 'off-b',
+        name: 'Old Tablet',
+        status: 'offline',
+        capabilities: { ...MINIMAL_CAPS, platform: 'android' },
+        lastHeartbeatAt: now - 90_000,
+        connectedAt: now - 100_000
+      },
+      {
+        ...REMOTE_WORKERS[1]!,
+        id: 'off-a',
+        name: 'Old iPad',
+        status: 'offline',
+        capabilities: { ...MINIMAL_CAPS, platform: 'ios' },
+        lastHeartbeatAt: now - 30_000,
+        connectedAt: now - 40_000
+      },
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'mac-win',
+        name: 'Shared Name',
+        status: 'reconnecting',
+        capabilities: { ...MINIMAL_CAPS, platform: 'windows' },
+        lastHeartbeatAt: now - 5_000,
+        connectedAt: now - 20_000
+      },
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'mac-1',
+        name: 'Shared Name',
+        status: 'busy',
+        capabilities: { ...SAMPLE_CAPS, platform: 'macos' },
+        lastHeartbeatAt: now - 2_000,
+        connectedAt: now - 10_000
+      },
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'mac-2',
+        name: 'Shared Name',
+        status: 'online',
+        capabilities: { ...SAMPLE_CAPS, platform: 'macos' },
+        lastHeartbeatAt: now - 1_000,
+        connectedAt: now - 8_000
+      },
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'mac-stale-off',
+        name: 'Shared Name',
+        status: 'offline',
+        capabilities: { ...SAMPLE_CAPS, platform: 'macos' },
+        lastHeartbeatAt: now - 500,
+        connectedAt: now - 50_000
+      }
+    ]);
+
+    expect(result.map((w) => w.id)).toEqual([
+      'mac-2',
+      'mac-1',
+      'mac-win',
+      'off-a',
+      'off-b'
+    ]);
+  });
+
+  it('handles unnamed workers without crashing or merging distinct unnamed ids', () => {
+    const now = 1_700_000_000_000;
+    const result = deduplicateFleetWorkers([
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'anon-1',
+        name: undefined,
+        status: 'offline',
+        capabilities: { ...MINIMAL_CAPS, platform: 'linux' },
+        lastHeartbeatAt: now - 20_000,
+        connectedAt: now - 30_000
+      },
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'anon-2',
+        name: '   ',
+        status: 'offline',
+        capabilities: { ...MINIMAL_CAPS, platform: 'linux' },
+        lastHeartbeatAt: now - 10_000,
+        connectedAt: now - 15_000
+      }
+    ]);
+
+    expect(result.map((w) => w.id)).toEqual(['anon-2', 'anon-1']);
+  });
+
+  it('deduplicates FleetPanel table, FleetRadar nodes, and App Fleet tab badge', async () => {
+    const now = Date.now();
+    const workers: WorkerRecord[] = [
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'wrk-mac-old-1',
+        name: 'Work MacBook Pro',
+        status: 'offline',
+        lastHeartbeatAt: now - 120_000,
+        connectedAt: now - 150_000
+      },
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'wrk-mac-live',
+        name: 'Work MacBook Pro',
+        status: 'online',
+        lastHeartbeatAt: now - 1_000,
+        connectedAt: now - 10_000
+      },
+      {
+        ...REMOTE_WORKERS[1]!,
+        id: 'wrk-deck-old-1',
+        name: 'Steam Deck',
+        status: 'offline',
+        lastHeartbeatAt: now - 90_000,
+        connectedAt: now - 120_000
+      },
+      {
+        ...REMOTE_WORKERS[1]!,
+        id: 'wrk-deck-old-2',
+        name: 'Steam Deck',
+        status: 'offline',
+        lastHeartbeatAt: now - 30_000,
+        connectedAt: now - 60_000
+      }
+    ];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/api/snapshot')) {
+        return new Response(
+          JSON.stringify({
+            timestamp: now,
+            stats: {
+              onlineWorkers: 1,
+              busyWorkers: 0,
+              totalJobs: 0,
+              activeJobs: 0,
+              pendingTasks: 0,
+              leasedTasks: 0,
+              completedTasks: 0,
+              failedTasks: 0,
+              cancelledTasks: 0
+            },
+            workers,
+            jobs: [],
+            recentTasks: []
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    const { container } = render(() => <App />);
+    await waitFor(() => {
+      const tablist = screen.getByRole('tablist', { name: /TabGrid Views/i });
+      const fleetTab = within(tablist).getByRole('tab', { name: /Fleet/i });
+      expect(fleetTab).toHaveTextContent('1');
+    });
+
+    fireEvent.click(within(screen.getByRole('tablist', { name: /TabGrid Views/i })).getByRole('tab', { name: /Fleet/i }));
+
+    await waitFor(() => {
+      const rows = container.querySelectorAll('tbody tr[data-worker-id]');
+      expect(rows).toHaveLength(2);
+      const ids = Array.from(rows).map((r) => r.getAttribute('data-worker-id'));
+      expect(ids).toEqual(['wrk-mac-live', 'wrk-deck-old-2']);
+      const radarNodes = container.querySelectorAll('.tg-radar-node[data-worker-id]');
+      expect(radarNodes).toHaveLength(2);
+      expect(screen.getByRole('button', { name: /Topology Radar/i })).toHaveTextContent('1/2');
+    });
+  });
+
+  it('persists and reuses localStorage["tabgrid.deviceWorkerId"] across gridStore instances', async () => {
+    const registeredIds: Array<string | undefined> = [];
+    const registerSpy = vi.spyOn(VolunteerNode.prototype, 'subscribe').mockImplementation(
+      async function (this: VolunteerNode) {
+        const internal = this as unknown as { workerId?: string };
+        registeredIds.push(internal.workerId);
+        return {
+          ...REMOTE_WORKERS[0]!,
+          id: internal.workerId ?? 'fallback',
+          status: 'online'
+        };
+      }
+    );
+    vi.spyOn(VolunteerNode.prototype, 'stopNow').mockResolvedValue(undefined);
+
+    const store1 = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS
+    });
+    const persisted = window.localStorage.getItem('tabgrid.deviceWorkerId');
+    expect(persisted).toMatch(/^wrk_/);
+
+    await store1.subscribe();
+    await store1.dispose();
+
+    const store2 = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS
+    });
+    expect(window.localStorage.getItem('tabgrid.deviceWorkerId')).toBe(persisted);
+
+    await store2.subscribe();
+    await store2.dispose();
+
+    expect(registerSpy).toHaveBeenCalledTimes(2);
+    expect(registeredIds).toEqual([persisted, persisted]);
+  });
+
+  it('degrades gracefully when localStorage throws in private mode', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('SecurityError');
+    });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+
+    let seenWorkerId: string | undefined;
+    vi.spyOn(VolunteerNode.prototype, 'subscribe').mockImplementation(
+      async function (this: VolunteerNode) {
+        const internal = this as unknown as { workerId?: string };
+        seenWorkerId = internal.workerId;
+        return {
+          ...REMOTE_WORKERS[0]!,
+          id: internal.workerId ?? 'fallback',
+          status: 'online'
+        };
+      }
+    );
+    vi.spyOn(VolunteerNode.prototype, 'stopNow').mockResolvedValue(undefined);
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS
+    });
+    await store.subscribe();
+    await store.dispose();
+
+    expect(seenWorkerId).toMatch(/^wrk_/);
   });
 });

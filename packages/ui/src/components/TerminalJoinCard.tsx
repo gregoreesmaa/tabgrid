@@ -78,10 +78,21 @@ export function isLocalHttpsUrl(urlStr: string): boolean {
     host === 'localhost' ||
     host === '127.0.0.1' ||
     host === '::1' ||
+    (host.endsWith('.localhost') && host.length > 10) ||
     (host.endsWith('.local') && host.length > 6) ||
     (host.endsWith('.home.arpa') && host.length > 10)
   ) {
     return true;
+  }
+  if (host.includes(':')) {
+    const firstHextet = host.split(':')[0] ?? '';
+    if (/^[0-9a-f]{1,4}$/.test(firstHextet)) {
+      const val = parseInt(firstHextet, 16);
+      // Link-local fe80::/10 (0xfe80..0xfebf)
+      if (val >= 0xfe80 && val <= 0xfebf) return true;
+      // Unique local fc00::/7 (0xfc00..0xfdff)
+      if (val >= 0xfc00 && val <= 0xfdff) return true;
+    }
   }
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (ipv4Match) {
@@ -90,6 +101,8 @@ export function isLocalHttpsUrl(urlStr: string): boolean {
     const c = Number(ipv4Match[3]);
     const d = Number(ipv4Match[4]);
     if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+      if (a === 127) return true;
+      if (a === 169 && b === 254) return true;
       if (a === 10) return true;
       if (a === 192 && b === 168) return true;
       if (a === 172 && b >= 16 && b <= 31) return true;
@@ -116,7 +129,7 @@ export function buildTerminalJoinCommand(
   switch (platform) {
     case 'powershell':
       return isLocalHttps
-        ? `[Net.ServicePointManager]::ServerCertificateValidationCallback={$true}; irm '${baseUrl}/join.ps1' | iex`
+        ? `if($PSVersionTable.PSVersion.Major -ge 7){irm -SkipCertificateCheck '${baseUrl}/join.ps1'|iex}else{$c=[Net.ServicePointManager]::ServerCertificateValidationCallback;try{[Net.ServicePointManager]::ServerCertificateValidationCallback={$true};irm '${baseUrl}/join.ps1'|iex}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$c}}`
         : `irm '${baseUrl}/join.ps1' | iex`;
     case 'node':
       return `curl ${curlFlags} '${baseUrl}/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs`;

@@ -574,6 +574,14 @@ function serializeOnnxOutputTensor(tensor: OnnxTensorLike): {
   };
 }
 
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new Error('Task execution aborted');
+  }
+}
+
 /**
  * Native terminal ONNX Runtime executor backed by optional `onnxruntime-node`.
  */
@@ -591,11 +599,7 @@ export class OnnxRuntimeNodeExecutor implements TaskExecutor {
     outputs: Record<string, { type: string; dims: number[]; data: Array<number | string | boolean> }>;
     executionProvider: string;
   }> {
-    if (ctx.signal.aborted) {
-      throw ctx.signal.reason instanceof Error
-        ? ctx.signal.reason
-        : new Error('Task execution aborted');
-    }
+    throwIfAborted(ctx.signal);
     const payload = ctx.task.payload ?? {};
     const assetKey =
       typeof payload.modelAssetKey === 'string' && payload.modelAssetKey.trim().length > 0
@@ -621,6 +625,7 @@ export class OnnxRuntimeNodeExecutor implements TaskExecutor {
     } else {
       throw new Error('onnx-runtime payload requires "modelAssetKey" or "modelUrl"');
     }
+    throwIfAborted(ctx.signal);
 
     const rawInputs = payload.inputs;
     if (typeof rawInputs !== 'object' || rawInputs === null || Array.isArray(rawInputs)) {
@@ -661,6 +666,7 @@ export class OnnxRuntimeNodeExecutor implements TaskExecutor {
     }
 
     try {
+      throwIfAborted(ctx.signal);
       const feeds: Record<string, OnnxTensorLike> = {};
       for (const [name, spec] of Object.entries(rawInputs as Record<string, unknown>)) {
         if (Array.isArray(spec)) {
@@ -695,7 +701,11 @@ export class OnnxRuntimeNodeExecutor implements TaskExecutor {
       }
       return { outputs, executionProvider: activeProvider };
     } finally {
-      await session.release?.();
+      try {
+        await session.release?.();
+      } catch {
+        // Ignore release errors so original task errors are never masked.
+      }
     }
   }
 }
@@ -791,8 +801,23 @@ export async function probeNodeCapabilitiesAsync(
       ort = ortMod;
       const detected = detectOnnxExecutionProviders(ortMod);
       ortProviders = detected.providers;
-      npu = true;
-      npuBackend = detected.primaryBackend;
+      const hasHardwareProvider = detected.providers.some((p) => {
+        const lower = p.toLowerCase();
+        return (
+          lower === 'coreml' ||
+          lower === 'dml' ||
+          lower === 'directml' ||
+          lower === 'cuda' ||
+          lower === 'tensorrt'
+        );
+      });
+      if (hasHardwareProvider) {
+        npu = true;
+        npuBackend = detected.primaryBackend;
+      } else {
+        npu = false;
+        npuBackend = '';
+      }
     }
   } catch {
     ort = null;

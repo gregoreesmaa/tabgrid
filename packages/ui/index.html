@@ -82,14 +82,17 @@
         }
 
         function readFailureCount() {
+          var ssCount = 0;
           try {
             if (window.sessionStorage) {
               var val = window.sessionStorage.getItem(FAIL_KEY);
               var parsed = parseInt(val || '0', 10);
-              return isFinite(parsed) && parsed > 0 ? parsed : 0;
+              if (isFinite(parsed) && parsed > 0) {
+                ssCount = parsed;
+              }
             }
           } catch (e) {}
-          return readQueryFailureCount();
+          return Math.max(ssCount, readQueryFailureCount());
         }
 
         function writeFailureCount(count) {
@@ -529,7 +532,8 @@
             updateStatus(getPausedMessage());
             return;
           }
-          var targetBaseUrl = recoveryPhase === 'initial_connect' ? getTargetBaseUrl() : '';
+          var reqPhase = recoveryPhase;
+          var targetBaseUrl = reqPhase === 'initial_connect' ? getTargetBaseUrl() : '';
           fetchJsonWithTimeout(
             targetBaseUrl + '/api/health?_t=' + Date.now(),
             { cache: 'no-store' },
@@ -540,11 +544,15 @@
               if (booted || !recovering) {
                 return;
               }
+              if (recoveryPhase !== reqPhase) {
+                scheduleHealthPoll();
+                return;
+              }
               if (!data || data.ok !== true) {
                 scheduleHealthPoll();
                 return;
               }
-              if (recoveryPhase === 'initial_connect') {
+              if (reqPhase === 'initial_connect') {
                 verifySnapshotAndReload(targetBaseUrl);
                 return;
               }

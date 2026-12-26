@@ -245,8 +245,14 @@ export function HardwareGrid(props: HardwareGridProps) {
 
   const flopsMetrics = () => {
     const c = caps();
-    const cpu = Math.max(0, c?.cpuGflops ?? 0);
-    const gpu = Math.max(0, c?.gpuGflops ?? 0);
+    const cpu =
+      typeof c?.cpuGflops === 'number' && Number.isFinite(c.cpuGflops)
+        ? Math.max(0, c.cpuGflops)
+        : 0;
+    const gpu =
+      typeof c?.gpuGflops === 'number' && Number.isFinite(c.gpuGflops)
+        ? Math.max(0, c.gpuGflops)
+        : 0;
     const peak = Math.max(cpu, gpu, 0);
     return {
       cpu,

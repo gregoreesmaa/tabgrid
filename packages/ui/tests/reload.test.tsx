@@ -1033,4 +1033,215 @@ describe('index.html inline boot-failure self-healing watchdog', () => {
     expect(store.wakeLockNeedsGesture()).toBe(false);
     await store.dispose();
   });
+
+  it('respects _rf=<n> query count when sessionStorage.getItem returns null without throwing', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+
+    const noopStorage = {
+      getItem: () => null,
+      setItem: () => false,
+      removeItem: () => {}
+    };
+
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/api/diagnostics') {
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const replace = vi.fn();
+    const mockWindow = {
+      sessionStorage: noopStorage,
+      localStorage: window.localStorage,
+      fetch: fetchMock,
+      location: {
+        href: 'http://127.0.0.1:8765/?_rf=4',
+        pathname: '/',
+        replace
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    } as unknown as {
+      __TABGRID_BOOT_FAIL__?: (phase: string, msg: string) => void;
+    };
+
+    const runner = new Function(
+      'window',
+      'document',
+      'setTimeout',
+      'clearTimeout',
+      'URL',
+      'Date',
+      extractWatchdogScript()
+    );
+    runner(mockWindow, document, globalThis.setTimeout, globalThis.clearTimeout, URL, Date);
+
+    mockWindow.__TABGRID_BOOT_FAIL__?.('initial_connect', 'offline');
+    await flushAsync();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await flushAsync();
+
+    // _rf=4 + 1 = 5 -> MUST pause immediately without auto-reloading.
+    expect(replace).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-tabgrid-recovery="1"]')?.textContent).toContain(
+      'Could not reach coordinator after repeated attempts – check connection or URL'
+    );
+  });
+
+  it('ignores stale same-origin pollHealth response after boot_timeout upgrades to initial_connect', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+    window.localStorage.setItem('tabgrid.coordinatorUrl', 'http://192.168.1.99:9000');
+
+    let resolveStaleHealth!: (res: Response) => void;
+    let healthCall = 0;
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn((input: string) => {
+      requestedUrls.push(input);
+      if (input === '/api/diagnostics') {
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 201 }));
+      }
+      if (input.startsWith('/api/health?_t=')) {
+        healthCall += 1;
+        if (healthCall === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveStaleHealth = resolve;
+          });
+        }
+      }
+      if (input.startsWith('http://192.168.1.99:9000/api/health?_t=')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, buildVersion: 'v9' }), { status: 200 })
+        );
+      }
+      if (input.startsWith('http://192.168.1.99:9000/api/snapshot?_t=')) {
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      }
+      return Promise.resolve(new Response('not found', { status: 404 }));
+    });
+
+    const { mockWindow, replace } = mountWatchdogInHarness({ fetchMock });
+
+    // boot_timeout fires and kicks off same-origin /api/health (kept in flight).
+    await vi.advanceTimersByTimeAsync(12_000);
+    await flushAsync();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushAsync();
+    expect(healthCall).toBe(1);
+
+    // Upgrade to initial_connect while same-origin health request is still in flight.
+    mockWindow.__TABGRID_BOOT_FAIL__?.('initial_connect', 'Custom coord unreachable');
+
+    // Now the stale same-origin health response resolves with buildVersion: 'stale-v1'.
+    resolveStaleHealth(
+      new Response(JSON.stringify({ ok: true, buildVersion: 'stale-v1' }), { status: 200 })
+    );
+    await flushAsync();
+
+    // Must NOT latch brokenBuildVersion from the stale response.
+    expect(window.sessionStorage.getItem('tabgrid.brokenBuildVersion')).toBeNull();
+    expect(replace).not.toHaveBeenCalled();
+
+    // Polling resumes cleanly for initial_connect against custom coordinator URL and reloads.
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushAsync();
+    expect(
+      requestedUrls.some((u) => u.startsWith('http://192.168.1.99:9000/api/health?_t='))
+    ).toBe(true);
+    expect(
+      requestedUrls.some((u) => u.startsWith('http://192.168.1.99:9000/api/snapshot?_t='))
+    ).toBe(true);
+    expect(replace).toHaveBeenCalledTimes(1);
+  });
+
+  it('strips query/hash in coordinatorUrl, validates before cancelling autoResubscribe, guards overlapping applyCoordinatorUrl, and gates retryWakeLockFromGesture', async () => {
+    installMockEventSource();
+    window.sessionStorage.setItem(AUTO_RESUBSCRIBE_KEY, '1');
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const subscribeSpy = vi
+      .spyOn(VolunteerNode.prototype, 'subscribe')
+      .mockResolvedValue(makeWorker('w-old'));
+    let stopCalls = 0;
+    const stopResolvers: Array<() => void> = [];
+    vi.spyOn(VolunteerNode.prototype, 'stopNow').mockImplementation(() => {
+      stopCalls += 1;
+      return new Promise<void>((resolve) => {
+        stopResolvers.push(resolve);
+      });
+    });
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS
+    });
+
+    // Invalid URL must NOT cancel pending autoResubscribe.
+    await store.applyCoordinatorUrl('ftp://invalid.local');
+    await store.init();
+    await flushAsync();
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+    expect(store.workerId()).toBe('w-old');
+
+    // Overlapping switches: first targets coord-a, second targets coord-b with query+hash.
+    const switch1 = store.applyCoordinatorUrl('http://127.0.0.1:9001/a/?x=1#frag');
+    const switch2 = store.applyCoordinatorUrl('http://127.0.0.1:9002/b/?y=2#top');
+    for (const r of stopResolvers) {
+      r();
+    }
+    await Promise.all([switch1, switch2]);
+    expect(stopCalls).toBeGreaterThanOrEqual(1);
+    expect(store.coordinatorUrl()).toBe('http://127.0.0.1:9002/b');
+    expect(window.localStorage.getItem('tabgrid.coordinatorUrl')).toBe('http://127.0.0.1:9002/b');
+
+    // Fresh switch clears old workerId before resubscribe resolves.
+    subscribeSpy.mockRejectedValueOnce(new Error('offline'));
+    const switch3 = store.applyCoordinatorUrl('http://127.0.0.1:9003/c?foo=bar#baz');
+    await flushAsync();
+    for (const r of stopResolvers) {
+      r();
+    }
+    await switch3;
+    expect(store.coordinatorUrl()).toBe('http://127.0.0.1:9003/c');
+    expect(store.workerId()).toBeNull();
+
+    // retryWakeLockFromGesture is a no-op when wakeLock disabled or node is idle.
+    const wakeLockSpy = vi.fn(async () => true);
+    const origWakeLock = Object.getOwnPropertyDescriptor(navigator, 'wakeLock');
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: wakeLockSpy }
+    });
+    try {
+      store.setWakeLockEnabled(false);
+      store.retryWakeLockFromGesture();
+      await flushAsync();
+      expect(wakeLockSpy).not.toHaveBeenCalled();
+
+      store.setWakeLockEnabled(true);
+      store.retryWakeLockFromGesture();
+      await flushAsync();
+      expect(wakeLockSpy).not.toHaveBeenCalled();
+    } finally {
+      if (origWakeLock) {
+        Object.defineProperty(navigator, 'wakeLock', origWakeLock);
+      } else {
+        delete (navigator as { wakeLock?: unknown }).wakeLock;
+      }
+    }
+
+    // stop() after dispose() does not emit a stale Stopped toast.
+    await store.dispose();
+    const toastsBefore = store.toasts().length;
+    await store.stop();
+    expect(store.toasts().length).toBe(toastsBefore);
+  });
 });

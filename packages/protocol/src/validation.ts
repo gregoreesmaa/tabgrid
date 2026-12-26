@@ -47,6 +47,9 @@ const VALID_EXECUTORS: ReadonlySet<string> = new Set<ExecutorKind>([
 const MAX_JOB_TASKS = 10_000;
 const MAX_TAGS = 64;
 const MAX_ASSETS = 128;
+const MAX_ATTEMPTS = 100;
+const MAX_TIMEOUT_MS = 86_400_000; // 24 hours in ms
+const MAX_METRICS_KEYS = 64;
 const MAX_DURATION_MS = 31_536_000_000; // 1 year in ms
 const FORBIDDEN_METRIC_KEYS: ReadonlySet<string> = new Set([
   '__proto__',
@@ -306,15 +309,20 @@ function validateTaskSpec(value: unknown, field: string): ValidationResult<TaskS
     if (
       !isFiniteNumber(value.maxAttempts) ||
       !Number.isSafeInteger(value.maxAttempts) ||
-      value.maxAttempts < 1
+      value.maxAttempts < 1 ||
+      value.maxAttempts > MAX_ATTEMPTS
     ) {
-      return err(`${field}.maxAttempts must be a safe integer >= 1`);
+      return err(`${field}.maxAttempts must be a safe integer between 1 and ${MAX_ATTEMPTS}`);
     }
     task.maxAttempts = value.maxAttempts;
   }
   if (value.timeoutMs !== undefined) {
-    if (!isFiniteNumber(value.timeoutMs) || value.timeoutMs < 1) {
-      return err(`${field}.timeoutMs must be a positive finite number`);
+    if (
+      !isFiniteNumber(value.timeoutMs) ||
+      value.timeoutMs < 1 ||
+      value.timeoutMs > MAX_TIMEOUT_MS
+    ) {
+      return err(`${field}.timeoutMs must be a finite number between 1 and ${MAX_TIMEOUT_MS}`);
     }
     task.timeoutMs = value.timeoutMs;
   }
@@ -539,8 +547,12 @@ export function validateTaskSubmission(
     if (!isRecord(input.metrics)) {
       return err('submission.metrics must be an object');
     }
+    const entries = Object.entries(input.metrics);
+    if (entries.length > MAX_METRICS_KEYS) {
+      return err(`submission.metrics must not exceed ${MAX_METRICS_KEYS} entries`);
+    }
     const metrics: Record<string, number> = {};
-    for (const [k, v] of Object.entries(input.metrics)) {
+    for (const [k, v] of entries) {
       if (FORBIDDEN_METRIC_KEYS.has(k)) {
         return err(`submission.metrics key "${k}" is forbidden`);
       }

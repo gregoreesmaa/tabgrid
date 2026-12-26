@@ -1054,6 +1054,72 @@ describe('WakeLockManager', () => {
     expect(await Promise.all([p1, p2])).toEqual([true, true]);
   });
 
+  it('detaches previous sentinel release listener and ignores stale release events', async () => {
+    const docTarget = createMockEventTarget();
+    const doc = {
+      visibilityState: 'visible',
+      addEventListener: docTarget.addEventListener,
+      removeEventListener: docTarget.removeEventListener
+    };
+    setMockDocument(doc);
+
+    const capturedReleaseCallbacks: Array<() => void> = [];
+    const makeSentinel = () => {
+      const target = createMockEventTarget();
+      const removeEventListener = vi.fn((type: string, listener: () => void) => {
+        target.removeEventListener(type, listener);
+      });
+      const addEventListener = vi.fn((type: string, listener: () => void) => {
+        if (type === 'release') {
+          capturedReleaseCallbacks.push(listener);
+        }
+        target.addEventListener(type, listener);
+      });
+      const sentinel = {
+        released: false,
+        target,
+        addEventListener,
+        removeEventListener,
+        release: vi.fn(async () => {
+          sentinel.released = true;
+          target.dispatch('release');
+        })
+      };
+      return sentinel;
+    };
+
+    const s1 = makeSentinel();
+    const s2 = makeSentinel();
+    const request = vi.fn().mockResolvedValueOnce(s1).mockResolvedValueOnce(s2);
+    setMockNavigator({ wakeLock: { request } });
+
+    const mgr = new WakeLockManager();
+    expect(await mgr.enable()).toBe(true);
+    expect(mgr.isActive()).toBe(true);
+    expect(s1.addEventListener).toHaveBeenCalledWith('release', expect.any(Function));
+
+    // Mark s1 released without dispatching yet, then re-acquire s2 on visibilitychange.
+    s1.released = true;
+    docTarget.dispatch('visibilitychange');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(s1.removeEventListener).toHaveBeenCalledWith('release', capturedReleaseCallbacks[0]);
+    expect(mgr.isActive()).toBe(true);
+
+    // Fire the stale callback captured from s1 directly; s2 must remain active.
+    capturedReleaseCallbacks[0]!();
+    expect(mgr.isActive()).toBe(true);
+
+    // Firing s2's own callback clears it properly.
+    s2.released = true;
+    capturedReleaseCallbacks[1]!();
+    expect(mgr.isActive()).toBe(false);
+
+    await mgr.disable();
+  });
+
   it('ScreenWakeLock starts native + 1x1 looping MP4 video synchronously, retries on gesture, and cleans up on disable', async () => {
     const docTarget = createMockEventTarget();
     const winTarget = createMockEventTarget();

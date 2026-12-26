@@ -123,7 +123,7 @@ describe('GridStore', () => {
     expect(tasks[0]?.requirements).toEqual({
       wasmSimd: true,
       minCores: 8,
-      tags: ['Cluster', 'Fast', 'eu-north']
+      tags: ['fast', 'eu-north', 'Cluster']
     });
     expect(tasks[0]?.assets).toEqual([
       { id: 'kernel', url: '/assets/kernel.wasm', sha256: 'aaa' },
@@ -1726,6 +1726,92 @@ describe('GridStore', () => {
       expect(store.listDiagnostics({ since: 0, limit: 500 })).toHaveLength(500);
       expect(store.listDiagnostics({ category: 'prune-check', since: 1000, limit: 500 })[0]?.message).toBe('diag-2004');
       expect(store.listDiagnostics({ category: 'nonexistent' })).toHaveLength(0);
+    } finally {
+      store.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('Round 5: caps merged assets at 128, prioritizes override tags, caps heartbeat leaseExpiresAt, syncs goal.progress, and adds diagnostic index', () => {
+    vi.useFakeTimers();
+    const startMs = Date.parse('2026-12-26T16:00:00.000Z');
+    vi.setSystemTime(startMs);
+    const store = new GridStore(':memory:', { defaultLeaseMs: 60_000 });
+    try {
+      // 1) idx_diagnostic_events_cat_time exists.
+      const diagIndexes = (store as unknown as { db: DatabaseSync }).db
+        .prepare(`PRAGMA index_list(diagnostic_events)`)
+        .all() as Array<{ name: string }>;
+      expect(diagIndexes.some((idx) => idx.name === 'idx_diagnostic_events_cat_time')).toBe(true);
+
+      // 2) mergeAssets caps combined result at 128 and keeps task-level overrides.
+      const defaultAssets = Array.from({ length: 100 }, (_, i) => ({
+        id: `base-a-${i}`,
+        url: `/assets/base-${i}.bin`
+      }));
+      const overrideAssets = Array.from({ length: 50 }, (_, i) => ({
+        id: `ovr-a-${i}`,
+        url: `/assets/ovr-${i}.bin`
+      }));
+      // 3) mergeTags prioritizes task-level overrides before defaults up to 64.
+      const defaultTags = Array.from({ length: 50 }, (_, i) => `base-t-${i}`);
+      const overrideTags = Array.from({ length: 30 }, (_, i) => `ovr-t-${i}`);
+
+      const { tasks } = store.createJob({
+        id: 'j-r5-bounds',
+        name: 'Round 5 Bounds',
+        defaultAssets,
+        defaultRequirements: { tags: defaultTags },
+        tasks: [
+          {
+            id: 't-r5-bounds',
+            executor: 'builtin-demo',
+            payload: {},
+            assets: overrideAssets,
+            requirements: { tags: overrideTags },
+            timeoutMs: 10_000
+          }
+        ]
+      });
+
+      const mergedAssets = tasks[0]!.assets;
+      expect(mergedAssets).toHaveLength(128);
+      for (let i = 0; i < 50; i++) {
+        expect(mergedAssets.some((a) => a.id === `ovr-a-${i}`)).toBe(true);
+      }
+
+      const mergedTags = tasks[0]!.requirements!.tags!;
+      expect(mergedTags).toHaveLength(64);
+      expect(mergedTags.slice(0, 30)).toEqual(overrideTags);
+      expect(mergedTags.slice(30)).toEqual(defaultTags.slice(0, 34));
+
+      // 4) heartbeatWorker caps leaseExpiresAt at started_at + timeout_ms and syncs goal_json.progress.
+      const w = store.registerWorker({
+        id: 'w-r5',
+        capabilities: makeCaps({ tags: mergedTags })
+      });
+      const grant = store.claimTask(w.id, { preferredTaskId: 't-r5-bounds' })!;
+      const taskDeadline = startMs + 10_000;
+
+      store.heartbeatWorker(w.id, {
+        leaseToken: grant.leaseToken,
+        goal: { progress: 0.2, unitsDone: 2, unitsTotal: 10, stage: 'run' }
+      });
+
+      vi.advanceTimersByTime(6_000);
+      const hb = store.heartbeatWorker(w.id, {
+        leaseToken: grant.leaseToken,
+        progress: 0.75
+      })!;
+      expect(hb.leaseExpiresAt).toBe(taskDeadline);
+
+      const updatedTask = store.getTask('t-r5-bounds')!;
+      expect(updatedTask.leaseExpiresAt).toBe(taskDeadline);
+      expect(updatedTask.progress).toBe(0.75);
+      expect(updatedTask.goal?.progress).toBe(0.75);
+      expect(updatedTask.goal?.unitsDone).toBe(2);
+      expect(updatedTask.goal?.unitsTotal).toBe(10);
+      expect(updatedTask.goal?.stage).toBe('run');
     } finally {
       store.close();
       vi.useRealTimers();

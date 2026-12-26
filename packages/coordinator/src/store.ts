@@ -210,6 +210,7 @@ const MAX_SNAPSHOT_WORKERS = 500;
 const MAX_SNAPSHOT_JOBS = 200;
 const MAX_SNAPSHOT_BLOB_BYTES = 4_096;
 const MAX_TAGS = 64;
+const MAX_ASSETS = 128;
 const DEFAULT_WORKER_TELEMETRY_LIMIT = 100;
 const MAX_WORKER_TELEMETRY_SAMPLES = 500;
 const MAX_GLOBAL_WORKER_TELEMETRY_ROWS = 25_000;
@@ -227,7 +228,7 @@ function mergeTags(base?: string[], override?: string[]): string[] | undefined {
   }
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const list of [base ?? [], override ?? []]) {
+  for (const list of [override ?? [], base ?? []]) {
     for (const raw of list) {
       if (out.length >= MAX_TAGS) {
         break;
@@ -274,7 +275,25 @@ function mergeAssets(defaults?: AssetRef[], overrides?: AssetRef[]): AssetRef[] 
   for (const asset of overrides ?? []) {
     byId.set(asset.id, asset);
   }
-  return Array.from(byId.values());
+  if (byId.size <= MAX_ASSETS) {
+    return Array.from(byId.values());
+  }
+  const overrideIds = new Set((overrides ?? []).map((a) => a.id));
+  const kept: AssetRef[] = [];
+  for (const asset of byId.values()) {
+    if (overrideIds.has(asset.id)) {
+      kept.push(asset);
+    }
+  }
+  for (const asset of byId.values()) {
+    if (kept.length >= MAX_ASSETS) {
+      break;
+    }
+    if (!overrideIds.has(asset.id)) {
+      kept.push(asset);
+    }
+  }
+  return kept.slice(0, MAX_ASSETS);
 }
 
 function mapJobRow(row: JobRow): JobRecord {
@@ -948,7 +967,11 @@ export class GridStore {
             activeTaskId = leased.id;
             activeLeaseToken = opts.leaseToken;
           }
-          leaseExpiresAt = now + this.leaseDurationFor(leased.timeout_ms);
+          const rawLeaseExpiresAt = now + this.leaseDurationFor(leased.timeout_ms);
+          leaseExpiresAt =
+            leased.started_at !== null && leased.timeout_ms !== null
+              ? Math.min(rawLeaseExpiresAt, leased.started_at + leased.timeout_ms)
+              : rawLeaseExpiresAt;
 
           const nextProgress =
             opts.progress !== undefined ? clampProgress(opts.progress) : leased.progress;
@@ -956,8 +979,16 @@ export class GridStore {
             opts.progressMessage !== undefined
               ? opts.progressMessage
               : leased.progress_message;
-          const nextTaskGoalJson =
+          let nextTaskGoalJson =
             goalJson !== undefined ? goalJson : leased.goal_json;
+          if (opts.progress !== undefined && goalJson === undefined && leased.goal_json !== null) {
+            try {
+              const parsedGoal = JSON.parse(leased.goal_json) as TaskGoalTelemetry;
+              nextTaskGoalJson = JSON.stringify({ ...parsedGoal, progress: nextProgress });
+            } catch {
+              // Keep existing goal_json if malformed.
+            }
+          }
 
           this.db
             .prepare(
@@ -2176,20 +2207,22 @@ export class GridStore {
         expiredTasks.push(task.id);
         affectedJobs.add(task.job_id);
 
-        const leaseExpired =
-          task.lease_expires_at !== null && task.lease_expires_at < now;
+        const taskTimedOut =
+          task.started_at !== null &&
+          task.timeout_ms !== null &&
+          task.started_at + task.timeout_ms < now;
         const requeue = task.attempts < task.max_attempts;
         const execWorkerId = task.worker_id ?? 'unknown';
         const execWorkerRow =
           task.worker_id !== null ? this.readWorkerRow(task.worker_id) : undefined;
-        const execError = leaseExpired
+        const execError = taskTimedOut
           ? requeue
-            ? 'Lease expired'
-            : 'Lease expired after maximum attempts'
-          : requeue
             ? 'Task timeout exceeded'
-            : 'Task timeout exceeded after maximum attempts';
-        const requeueReason = leaseExpired ? 'lease_expired' : 'task_timeout';
+            : 'Task timeout exceeded after maximum attempts'
+          : requeue
+            ? 'Lease expired'
+            : 'Lease expired after maximum attempts';
+        const requeueReason = taskTimedOut ? 'task_timeout' : 'lease_expired';
         const execDurationMs =
           task.started_at !== null ? Math.max(0, now - task.started_at) : 0;
 

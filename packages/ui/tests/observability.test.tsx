@@ -525,4 +525,191 @@ describe('ObservabilityPanel', () => {
     // Non-finite completed must not crash or render NaN rect heights.
     expect(container.querySelectorAll('.tg-obs-bar-segment')).toHaveLength(0);
   });
+
+  it('prevents pointerdown->focus->click double-toggle, keeps keyboard focus tooltip, renders residual unknown segment, and guards NaN fields', () => {
+    const now = Date.now();
+    const { container } = render(() => (
+      <ObservabilityPanel
+        metrics={{
+          generatedAt: now,
+          summary: {
+            totalExecutions: Number.NaN,
+            completed: Number.NaN,
+            failed: Number.NaN,
+            expired: Number.NaN,
+            successRate: Number.NaN,
+            totalComputeMs: Number.NaN,
+            avgMs: Number.NaN,
+            p50Ms: Number.NaN,
+            p95Ms: Number.NaN,
+            tasksPerMin: Number.NaN
+          },
+          devices: [
+            {
+              workerId: 'w-nan',
+              workerName: 'NaN Node',
+              platform: 'linux',
+              gpuRenderer: 'unknown',
+              completed: Number.NaN,
+              failed: Number.NaN,
+              expired: Number.NaN,
+              successRate: Number.NaN,
+              totalComputeMs: Number.NaN,
+              avgMs: Number.NaN,
+              p50Ms: Number.NaN,
+              p95Ms: Number.NaN,
+              minMs: Number.NaN,
+              maxMs: Number.NaN,
+              tasksPerMin: Number.NaN,
+              shareOfWorkPct: Number.NaN,
+              firstSeenAt: now - 10_000,
+              lastActiveAt: now
+            },
+            {
+              workerId: 'w-ok',
+              workerName: 'OK Node',
+              platform: 'macos',
+              gpuRenderer: 'Apple M3',
+              completed: 5,
+              failed: 1,
+              expired: 0,
+              successRate: 0.83,
+              totalComputeMs: 500,
+              avgMs: 100,
+              p50Ms: 100,
+              p95Ms: 150,
+              minMs: 80,
+              maxMs: 160,
+              tasksPerMin: 5,
+              shareOfWorkPct: 100,
+              firstSeenAt: now - 10_000,
+              lastActiveAt: now
+            }
+          ],
+          executors: [
+            {
+              executor: 'builtin-demo',
+              completed: Number.NaN,
+              failed: Number.NaN,
+              expired: Number.NaN,
+              avgMs: Number.NaN,
+              p95Ms: Number.NaN,
+              totalComputeMs: Number.NaN
+            }
+          ],
+          timeline: [
+            {
+              bucketStart: now - 60_000,
+              bucketEnd: now,
+              completed: 10,
+              failed: Number.NaN,
+              expired: Number.NaN,
+              avgDurationMs: 100,
+              totalComputeMs: 1000,
+              byWorker: { 'w-ok': 6 }
+            }
+          ],
+          recent: [
+            {
+              id: 1,
+              taskId: 't-nan',
+              jobId: 'j-1',
+              taskKey: 'nan-task',
+              executor: 'builtin-demo',
+              workerId: 'w-nan',
+              workerName: 'NaN Node',
+              platform: 'linux',
+              gpuRenderer: 'unknown',
+              status: 'completed',
+              attempt: 1,
+              startedAt: now - 1000,
+              finishedAt: Number.NaN,
+              durationMs: 100
+            },
+            {
+              id: 2,
+              taskId: 't-ok',
+              jobId: 'j-1',
+              taskKey: 'ok-task',
+              executor: 'builtin-demo',
+              workerId: 'w-ok',
+              workerName: 'OK Node',
+              platform: 'macos',
+              gpuRenderer: 'Apple M3',
+              status: 'completed',
+              attempt: 1,
+              startedAt: now - 500,
+              finishedAt: now - 200,
+              durationMs: 100
+            }
+          ]
+        }}
+        diagnostics={[
+          {
+            id: 'd-nan',
+            timestamp: Number.NaN,
+            source: 'ui',
+            level: 'warn',
+            category: 'test',
+            message: 'NaN timestamp event'
+          },
+          {
+            id: 'd-ok',
+            timestamp: now - 100,
+            source: 'ui',
+            level: 'error',
+            category: 'test',
+            message: 'Valid timestamp event'
+          }
+        ]}
+        loading={false}
+        error={null}
+        range="24h"
+        onRangeChange={vi.fn()}
+        onRefresh={vi.fn()}
+        selectedWorkerId=""
+        onSelectWorker={vi.fn()}
+      />
+    ));
+
+    // Residual unknown segment added when completed (10) > workerSum (6).
+    const segments = container.querySelectorAll('.tg-obs-bar-segment');
+    expect(segments).toHaveLength(2);
+
+    // Zero NaN text rendered anywhere in KPI strip, aria-label, leaderboard, or executors.
+    const hit = container.querySelector('.tg-obs-hit') as SVGRectElement;
+    expect(hit.getAttribute('aria-label')).toContain('10 completed, 0 failed, 0 expired');
+    expect(hit.getAttribute('aria-label')).not.toContain('NaN');
+    expect(container.querySelector('.tg-obs-kpis')?.textContent).not.toContain('NaN');
+    expect(container.querySelector('.tg-obs-executors')?.textContent).not.toContain('NaN');
+
+    // Device leaderboard ranks finite completed (5) ahead of NaN (0) without NaN output.
+    const deviceRows = container.querySelectorAll('.tg-obs-device-row');
+    expect(deviceRows[0]?.textContent).toContain('OK Node');
+    expect(deviceRows[1]?.textContent).toContain('NaN Node');
+    expect(deviceRows[1]?.textContent).toContain('0 / 0 / 0');
+
+    // Recent ledger & diagnostics sort finite timestamps ahead of NaN.
+    const ledgerRows = container.querySelectorAll('.tg-obs-ledger-row');
+    expect(ledgerRows[0]?.textContent).toContain('ok-task');
+    const diagRows = container.querySelectorAll('.tg-diag-row');
+    expect(diagRows[0]?.textContent).toContain('Valid timestamp event');
+
+    // Simulated pointer click #1 (pointerdown -> focus -> click) opens tooltip without double-toggle!
+    hit.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    fireEvent.focus(hit);
+    fireEvent.click(hit);
+    expect(container.querySelector('.tg-obs-tooltip')).toHaveTextContent('10 completed');
+
+    // Simulated pointer click #2 closes tooltip cleanly.
+    hit.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    fireEvent.click(hit);
+    expect(container.querySelector('.tg-obs-tooltip')).toBeNull();
+
+    // Pure keyboard focus (no pointerdown) still opens tooltip, blur closes it.
+    fireEvent.focus(hit);
+    expect(container.querySelector('.tg-obs-tooltip')).toHaveTextContent('10 completed');
+    fireEvent.blur(hit);
+    expect(container.querySelector('.tg-obs-tooltip')).toBeNull();
+  });
 });

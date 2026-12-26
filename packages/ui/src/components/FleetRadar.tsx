@@ -1,6 +1,6 @@
 import { For, Show, createMemo, createSignal, createUniqueId, onCleanup, onMount } from 'solid-js';
 import type { WorkerRecord } from '@tabgrid/protocol';
-import { formatGflops } from '../utils/format';
+import { deduplicateFleetWorkers, formatGflops } from '../utils/format';
 
 export interface FleetRadarProps {
   workers: WorkerRecord[];
@@ -288,6 +288,8 @@ export function FleetRadar(props: FleetRadarProps) {
     }
   });
 
+  const visibleWorkers = createMemo(() => deduplicateFleetWorkers(props.workers));
+
   const counts = createMemo(() => {
     let online = 0;
     let busy = 0;
@@ -295,7 +297,7 @@ export function FleetRadar(props: FleetRadarProps) {
     let offline = 0;
     let webgpu = 0;
     let npu = 0;
-    for (const w of props.workers) {
+    for (const w of visibleWorkers()) {
       if (w.status === 'busy') {
         busy += 1;
       } else if (w.status === 'online') {
@@ -311,7 +313,7 @@ export function FleetRadar(props: FleetRadarProps) {
       }
     }
     return {
-      total: props.workers.length,
+      total: visibleWorkers().length,
       active: online + busy,
       online,
       busy,
@@ -326,7 +328,7 @@ export function FleetRadar(props: FleetRadarProps) {
     const innerWorkers: WorkerRecord[] = [];
     const outerWorkers: WorkerRecord[] = [];
 
-    for (const w of props.workers) {
+    for (const w of visibleWorkers()) {
       if (isInnerOrbitWorker(w)) {
         innerWorkers.push(w);
       } else {
