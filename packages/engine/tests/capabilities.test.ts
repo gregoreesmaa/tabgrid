@@ -942,6 +942,85 @@ describe('OpfsAssetCache', () => {
     await Promise.resolve();
     expect(await cache.has('abort-race')).toBe(true);
   });
+
+  it('resolves relative asset URLs against baseUrl, preserves absolute/data URLs, and falls back to location.href', async () => {
+    setMockNavigator({});
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      return new Response(new TextEncoder().encode(url), { status: 200 });
+    });
+
+    const withBase = new OpfsAssetCache({
+      baseUrl: 'https://192.168.50.197:8443',
+      fetchImpl: fetchMock as unknown as typeof fetch
+    });
+
+    // Relative /assets/... URL resolves against explicit baseUrl.
+    const relBuf = await withBase.getOrFetch({ id: 'rel-json', url: '/assets/foo.json' });
+    expect(new TextDecoder().decode(relBuf)).toBe('https://192.168.50.197:8443/assets/foo.json');
+
+    // Absolute http://, https://, and data: URLs are untouched even when baseUrl is set.
+    const httpBuf = await withBase.getOrFetch({ id: 'abs-http', url: 'http://cdn.example/a.bin' });
+    expect(new TextDecoder().decode(httpBuf)).toBe('http://cdn.example/a.bin');
+
+    const httpsBuf = await withBase.getOrFetch({ id: 'abs-https', url: 'https://cdn.example/b.bin' });
+    expect(new TextDecoder().decode(httpsBuf)).toBe('https://cdn.example/b.bin');
+
+    const dataUrl = 'data:application/octet-stream;base64,AQID';
+    const dataBuf = await withBase.getOrFetch({ id: 'abs-data', url: dataUrl });
+    expect(new TextDecoder().decode(dataBuf)).toBe(dataUrl);
+
+    expect(requestedUrls).toEqual([
+      'https://192.168.50.197:8443/assets/foo.json',
+      'http://cdn.example/a.bin',
+      'https://cdn.example/b.bin',
+      dataUrl
+    ]);
+
+    // Missing baseUrl in a non-browser environment (no globalThis.location) leaves relative URL unchanged.
+    const originalLocation = (globalThis as { location?: unknown }).location;
+    delete (globalThis as { location?: unknown }).location;
+    try {
+      const noBaseFetch = vi.fn(async (input: RequestInfo | URL) => {
+        return new Response(new TextEncoder().encode(String(input)), { status: 200 });
+      });
+      const noBaseCache = new OpfsAssetCache({
+        fetchImpl: noBaseFetch as unknown as typeof fetch
+      });
+      const rawRel = await noBaseCache.getOrFetch({ id: 'no-base', url: '/assets/foo.json' });
+      expect(new TextDecoder().decode(rawRel)).toBe('/assets/foo.json');
+      expect(noBaseFetch).toHaveBeenCalledWith('/assets/foo.json', expect.any(Object));
+
+      // In browsers without explicit baseUrl, globalThis.location.href is used as fallback.
+      Object.defineProperty(globalThis, 'location', {
+        value: { href: 'https://browser.example:8443/worker' },
+        configurable: true
+      });
+      const browserFetch = vi.fn(async (input: RequestInfo | URL) => {
+        return new Response(new TextEncoder().encode(String(input)), { status: 200 });
+      });
+      const browserCache = new OpfsAssetCache({
+        fetchImpl: browserFetch as unknown as typeof fetch
+      });
+      const browserRel = await browserCache.getOrFetch({ id: 'browser-rel', url: '/assets/foo.json' });
+      expect(new TextDecoder().decode(browserRel)).toBe('https://browser.example:8443/assets/foo.json');
+      expect(browserFetch).toHaveBeenCalledWith(
+        'https://browser.example:8443/assets/foo.json',
+        expect.any(Object)
+      );
+    } finally {
+      if (originalLocation === undefined) {
+        delete (globalThis as { location?: unknown }).location;
+      } else {
+        Object.defineProperty(globalThis, 'location', {
+          value: originalLocation,
+          configurable: true
+        });
+      }
+    }
+  });
 });
 
 describe('WakeLockManager', () => {

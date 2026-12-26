@@ -15,6 +15,7 @@ import {
   BuiltinDemoExecutor,
   createDefaultRegistry,
   GridClient,
+  OpfsAssetCache,
   VolunteerNode,
   WebGpuComputeExecutor,
   type ActivityEntry,
@@ -1102,6 +1103,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     return origHeartbeat(workerId, body);
   };
   const registry = createDefaultRegistry({ baseUrl: normalizedUrl });
+  const cache = new OpfsAssetCache({ baseUrl: normalizedUrl });
   let registeredNativeOrt: OnnxRuntimeNodeModule | null = null;
   let registeredNativeGpu: GpuLike | null = null;
 
@@ -1191,6 +1193,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
   const node = new VolunteerNode({
     client,
     registry,
+    cache,
     workerId: opts.workerId,
     workerName,
     tags: opts.tags,

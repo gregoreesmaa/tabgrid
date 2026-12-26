@@ -9,6 +9,8 @@ export interface OpfsCacheStats {
 export interface OpfsAssetCacheOptions {
   directoryName?: string;
   fetchImpl?: typeof fetch;
+  /** Base URL used to resolve relative asset URLs (e.g. coordinator origin in Node). */
+  baseUrl?: string;
   maxMemoryBytes?: number;
   maxAssetBytes?: number;
 }
@@ -61,9 +63,9 @@ function validateAssetUrl(rawUrl: string): string {
   const schemeMatch = ASSET_SCHEME_RE.exec(url);
   if (schemeMatch) {
     const scheme = schemeMatch[1]!.toLowerCase();
-    if (scheme !== 'http' && scheme !== 'https') {
+    if (scheme !== 'http' && scheme !== 'https' && scheme !== 'data') {
       throw new Error(
-        `Unsupported asset URL scheme "${scheme}:". Expected http:, https:, or a relative URL.`
+        `Unsupported asset URL scheme "${scheme}:". Expected http:, https:, data:, or a relative URL.`
       );
     }
     try {
@@ -73,6 +75,23 @@ function validateAssetUrl(rawUrl: string): string {
     }
   }
   return url;
+}
+
+function resolveAssetUrl(validatedUrl: string, baseUrl?: string): string {
+  if (ASSET_SCHEME_RE.test(validatedUrl)) {
+    return validatedUrl;
+  }
+  const explicitBase = baseUrl?.trim();
+  const locHref = (globalThis as { location?: { href?: unknown } }).location?.href;
+  const fallbackBase =
+    typeof locHref === 'string' && /^https?:\/\//i.test(locHref.trim())
+      ? locHref.trim()
+      : undefined;
+  const effectiveBase = explicitBase && explicitBase.length > 0 ? explicitBase : fallbackBase;
+  if (!effectiveBase) {
+    return validatedUrl;
+  }
+  return new URL(validatedUrl, effectiveBase).toString();
 }
 
 function createAbortError(reason: unknown): Error {
@@ -259,6 +278,7 @@ interface InFlightEntry {
 export class OpfsAssetCache {
   private readonly directoryName: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly baseUrl?: string;
   private readonly maxMemoryBytes: number;
   private readonly maxAssetBytes: number;
   private readonly memory = new Map<string, ArrayBuffer>();
@@ -270,6 +290,7 @@ export class OpfsAssetCache {
   constructor(opts: OpfsAssetCacheOptions = {}) {
     this.directoryName = opts.directoryName ?? 'tabgrid-assets';
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.baseUrl = opts.baseUrl;
     this.maxMemoryBytes =
       typeof opts.maxMemoryBytes === 'number' &&
       Number.isFinite(opts.maxMemoryBytes) &&
@@ -439,6 +460,9 @@ export class OpfsAssetCache {
     }
 
     const validatedUrl = validateAssetUrl(asset.url);
+    const resolvedCandidate = resolveAssetUrl(validatedUrl, this.baseUrl);
+    const fetchUrl =
+      resolvedCandidate !== validatedUrl ? validateAssetUrl(resolvedCandidate) : validatedUrl;
     const key = resolveKey(asset);
     let expectedHash: string | undefined;
     if (asset.sha256 !== undefined) {
@@ -470,7 +494,7 @@ export class OpfsAssetCache {
       throw createAbortError(opts.signal.reason);
     }
 
-    const inFlightKey = `${key}\0${validatedUrl}\0${expectedHash ?? ''}`;
+    const inFlightKey = `${key}\0${fetchUrl}\0${expectedHash ?? ''}`;
     let entry = this.inFlight.get(inFlightKey);
     if (entry?.controller.signal.aborted) {
       entry = undefined;
@@ -479,11 +503,11 @@ export class OpfsAssetCache {
       const controller = new AbortController();
       const progressListeners = new Set<(loaded: number, total: number) => void>();
       const promise = (async (): Promise<ArrayBuffer> => {
-        const response = await this.fetchImpl(validatedUrl, { signal: controller.signal });
+        const response = await this.fetchImpl(fetchUrl, { signal: controller.signal });
         if (!response.ok) {
           await response.body?.cancel?.().catch(() => {});
           throw new Error(
-            `Failed to fetch asset "${asset.id}" (${validatedUrl}): HTTP ${response.status}`
+            `Failed to fetch asset "${asset.id}" (${fetchUrl}): HTTP ${response.status}`
           );
         }
 
