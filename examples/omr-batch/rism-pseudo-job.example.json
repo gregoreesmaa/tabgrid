@@ -14,7 +14,7 @@
   "defaultAssets": [
     {
       "id": "omr-model-wasm-int8",
-      "url": "http://coordinator.local:8765/assets/omr/models/uniomr-wasm-int8.onnx",
+      "url": "http://coordinator.local:8765/assets/omr/models/omr-model-wasm-int8.onnx",
       "sizeBytes": 147849216,
       "cacheKey": "model:omr-wasm-int8-v1"
     }

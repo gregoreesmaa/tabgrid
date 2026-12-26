@@ -48,12 +48,12 @@ function makeCtx(overrides: Partial<OmrExecutorContext> = {}): OmrExecutorContex
       assets: [
         {
           id: 'omr-model-webgpu-int4',
-          url: 'http://coordinator.local:8765/assets/omr/models/uniomr-webgpu-int4.onnx',
+          url: 'http://coordinator.local:8765/assets/omr/models/omr-model-webgpu-int4.onnx',
           sizeBytes: 90177536,
         },
         {
           id: 'omr-model-wasm-int8',
-          url: 'http://coordinator.local:8765/assets/omr/models/uniomr-wasm-int8.onnx',
+          url: 'http://coordinator.local:8765/assets/omr/models/omr-model-wasm-int8.onnx',
           sizeBytes: 147849216,
         },
         {
@@ -529,7 +529,7 @@ describe('omr_task_module.ts', () => {
         assets: [
           {
             id: 'omr-model-webgpu-int4',
-            url: 'http://coordinator.local:8765/assets/omr/models/uniomr-webgpu-int4.onnx',
+            url: 'http://coordinator.local:8765/assets/omr/models/omr-model-webgpu-int4.onnx',
           },
           {
             id: 'img-page-1',
@@ -644,7 +644,7 @@ describe('omr_task_module.ts', () => {
         assets: [
           {
             id: 'omr-model-webgpu-int4',
-            url: 'http://coordinator.local:8765/assets/omr/models/uniomr-webgpu-int4.onnx',
+            url: 'http://coordinator.local:8765/assets/omr/models/omr-model-webgpu-int4.onnx',
           },
           {
             id: 'img-page-1',
@@ -1025,7 +1025,7 @@ describe('core TabGrid boundary isolation', () => {
     expect(files.length).toBeGreaterThan(0);
 
     const forbidden =
-      /sheet-music-converter|uniomr|bekern|mscz|musicxml|northstar|\brism\b|\bomr\b/i;
+      /music-omr-app|bekern|mscz|musicxml|\brism\b|\bomr\b/i;
 
     const violations: string[] = [];
     for (const file of files) {

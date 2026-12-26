@@ -2253,9 +2253,9 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
     expect(badHost2.status).toBe(200);
     expect(badHost2.body).toContain(`curl -fsSL "${baseUrl}/join.mjs"`);
 
-    const validLanHost = await rawGet('/join.sh', { Host: 'telkutaga.home.arpa:8765' });
+    const validLanHost = await rawGet('/join.sh', { Host: 'grid.example.local:8765' });
     expect(validLanHost.status).toBe(200);
-    expect(validLanHost.body).toContain('http://telkutaga.home.arpa:8765/join.mjs');
+    expect(validLanHost.body).toContain('http://grid.example.local:8765/join.mjs');
 
     // 4) Task complete/fail body taskId mismatch returns 400.
     const w = store.registerWorker({ id: 'w-r3', capabilities: SAMPLE_CAPS });

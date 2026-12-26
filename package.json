@@ -4,7 +4,25 @@
   "private": true,
   "description": "General-purpose browser-tab distributed compute grid using WebGPU, WebAssembly, and OPFS.",
   "type": "module",
+  "author": "Gregor Eesmaa",
   "license": "MIT",
+  "homepage": "https://github.com/gregoreesmaa/tabgrid#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gregoreesmaa/tabgrid.git"
+  },
+  "bugs": {
+    "url": "https://github.com/gregoreesmaa/tabgrid/issues"
+  },
+  "keywords": [
+    "distributed-computing",
+    "webgpu",
+    "wasm",
+    "volunteer-computing",
+    "lan-cluster",
+    "typescript",
+    "solidjs"
+  ],
   "workspaces": [
     "packages/*"
   ],
@@ -13,9 +31,11 @@
   },
   "scripts": {
     "build": "npm run build --workspace=@tabgrid/protocol && npm run build --workspace=@tabgrid/engine && npm run build --workspace=@tabgrid/coordinator && npm run build --workspace=@tabgrid/ui",
+    "clean": "node -e \"import fs from 'node:fs'; import path from 'node:path'; for (const d of fs.readdirSync('packages')) { const p = path.join('packages', d); fs.rmSync(path.join(p, 'dist'), { recursive: true, force: true }); for (const f of fs.readdirSync(p)) if (f.endsWith('.tsbuildinfo')) fs.rmSync(path.join(p, f), { force: true }); } for (const f of fs.readdirSync('.')) if (f.endsWith('.tsbuildinfo')) fs.rmSync(f, { force: true });\"",
+    "tabgrid": "node packages/coordinator/dist/cli.js",
     "test": "vitest run packages/protocol packages/coordinator packages/engine examples && npm --workspace=@tabgrid/ui run test",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage",
+    "test:coverage": "vitest run --coverage && npm --workspace=@tabgrid/ui run test:coverage",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "dev:coordinator": "npm run dev --workspace=@tabgrid/coordinator",
     "dev:ui": "npm run dev --workspace=@tabgrid/ui"
@@ -23,6 +43,7 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@vitest/coverage-v8": "^5.1.2",
+    "esbuild": "^0.28.2",
     "tsx": "^4.20.0",
     "typescript": "^5.8.3",
     "vitest": "^5.1.2"

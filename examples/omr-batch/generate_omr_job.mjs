@@ -6,7 +6,7 @@
  * Example:
  *   node examples/omr-batch/generate_omr_job.mjs \
  *     --manifest pages.jsonl \
- *     --name "northstar-eval-v03" \
+ *     --name "omr-eval-example" \
  *     --assets-base-url "http://coordinator.local:8765/assets" \
  *     --require-webgpu \
  *     --min-gpu-gflops 500 \
@@ -65,8 +65,8 @@ const OPTIONAL_STRING_FLAGS = new Set([
 
 const DEFAULT_WEBGPU_MODEL_ID = 'omr-model-webgpu-int4';
 const DEFAULT_WASM_MODEL_ID = 'omr-model-wasm-int8';
-const DEFAULT_WEBGPU_MODEL_FILE = 'omr/models/uniomr-webgpu-int4.onnx';
-const DEFAULT_WASM_MODEL_FILE = 'omr/models/uniomr-wasm-int8.onnx';
+const DEFAULT_WEBGPU_MODEL_FILE = 'omr/models/omr-model-webgpu-int4.onnx';
+const DEFAULT_WASM_MODEL_FILE = 'omr/models/omr-model-wasm-int8.onnx';
 const DEFAULT_WEBGPU_MODEL_BYTES = 86 * 1024 * 1024;
 const DEFAULT_WASM_MODEL_BYTES = 141 * 1024 * 1024;
 

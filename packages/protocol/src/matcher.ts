@@ -8,9 +8,11 @@ import type {
 const GPU_REQUIREMENT_TAGS = new Set([
   'cuda',
   'local-gpu',
-  'rtx4080s',
   'nvidia',
-  'gpu'
+  'gpu',
+  'rocm',
+  'directml',
+  'vulkan'
 ]);
 
 function normalizeTag(tag: string): string {

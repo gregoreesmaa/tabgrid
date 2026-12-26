@@ -1,0 +1,57 @@
+{
+  "name": "js-module-hello-monte-carlo-pi",
+  "description": "8-shard deterministic Monte Carlo Pi estimation using TabGrid js-module",
+  "metadata": {
+    "example": "js-module-hello"
+  },
+  "tasks": [
+    {
+      "key": "shard-0",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/js-module-hello/worker.mjs",
+      "payload": { "shard": 0, "seed": 1001, "samples": 250000, "batchSize": 25000 }
+    },
+    {
+      "key": "shard-1",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/js-module-hello/worker.mjs",
+      "payload": { "shard": 1, "seed": 1002, "samples": 250000, "batchSize": 25000 }
+    },
+    {
+      "key": "shard-2",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/js-module-hello/worker.mjs",
+      "payload": { "shard": 2, "seed": 1003, "samples": 250000, "batchSize": 25000 }
+    },
+    {
+      "key": "shard-3",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/js-module-hello/worker.mjs",
+      "payload": { "shard": 3, "seed": 1004, "samples": 250000, "batchSize": 25000 }
+    },
+    {
+      "key": "shard-4",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/js-module-hello/worker.mjs",
+      "payload": { "shard": 4, "seed": 1005, "samples": 250000, "batchSize": 25000 }
+    },
+    {
+      "key": "shard-5",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/js-module-hello/worker.mjs",
+      "payload": { "shard": 5, "seed": 1006, "samples": 250000, "batchSize": 25000 }
+    },
+    {
+      "key": "shard-6",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/js-module-hello/worker.mjs",
+      "payload": { "shard": 6, "seed": 1007, "samples": 250000, "batchSize": 25000 }
+    },
+    {
+      "key": "shard-7",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/js-module-hello/worker.mjs",
+      "payload": { "shard": 7, "seed": 1008, "samples": 250000, "batchSize": 25000 }
+    }
+  ]
+}

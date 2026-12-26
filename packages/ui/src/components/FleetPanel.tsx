@@ -4,7 +4,11 @@ import {
   deduplicateFleetWorkers,
   formatBytes,
   formatGflops,
-  formatRelativeTime
+  formatGpuLabel,
+  formatRelativeTime,
+  getNativeGpuBackend,
+  hasAnyGpu,
+  hasNativeGpu
 } from '../utils/format';
 import { FleetRadar } from './FleetRadar';
 
@@ -153,6 +157,7 @@ export function FleetPanel(props: FleetPanelProps) {
     let busy = 0;
     let totalCores = 0;
     let gpuNodes = 0;
+    let nativeGpuNodes = 0;
     let npuNodes = 0;
     let totalDiskBytes = 0;
 
@@ -170,8 +175,11 @@ export function FleetPanel(props: FleetPanelProps) {
         ) {
           totalCores += worker.capabilities.cores;
         }
-        if (worker.capabilities.webgpu) {
+        if (hasAnyGpu(worker.capabilities)) {
           gpuNodes += 1;
+        }
+        if (hasNativeGpu(worker.capabilities)) {
+          nativeGpuNodes += 1;
         }
         if (worker.capabilities.npu) {
           npuNodes += 1;
@@ -192,6 +200,7 @@ export function FleetPanel(props: FleetPanelProps) {
       active: online + busy,
       totalCores,
       gpuNodes,
+      nativeGpuNodes,
       npuNodes,
       totalDiskBytes
     };
@@ -287,7 +296,9 @@ export function FleetPanel(props: FleetPanelProps) {
           <span class="text-sm font-semibold tabular-nums text-ink">{summary().totalCores}</span>
         </div>
         <div class="flex min-w-[128px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
-          <span class="text-[11px] font-medium text-muted">WebGPU Nodes</span>
+          <span class="text-[11px] font-medium text-muted">
+            {summary().nativeGpuNodes > 0 ? 'GPU Nodes' : 'WebGPU Nodes'}
+          </span>
           <span class="text-sm font-semibold tabular-nums text-ink">{summary().gpuNodes}</span>
         </div>
         <div class="flex min-w-[120px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
@@ -431,15 +442,20 @@ export function FleetPanel(props: FleetPanelProps) {
                             <div class="flex flex-col gap-1">
                               <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                                 <Show
-                                  when={caps().webgpu}
+                                  when={hasAnyGpu(caps())}
                                   fallback={<span class="text-dim">No GPU</span>}
                                 >
                                   <span class="font-medium text-ink">
-                                    {caps().gpuRenderer || caps().gpuVendor || 'WebGPU'}
+                                    {formatGpuLabel(caps())}
                                   </span>
-                                  <Show when={caps().shaderF16}>
+                                  <Show when={caps().webgpu && caps().shaderF16}>
                                     <span class="rounded border border-border bg-elevated px-1 py-px text-[10px] font-medium text-muted">
                                       FP16
+                                    </span>
+                                  </Show>
+                                  <Show when={hasNativeGpu(caps())}>
+                                    <span class="rounded border border-emerald-500/25 bg-emerald-500/[0.08] px-1.5 py-px text-[10px] font-medium text-emerald-300 light:text-emerald-700">
+                                      {getNativeGpuBackend(caps()) ?? 'Native GPU'}
                                     </span>
                                   </Show>
                                 </Show>

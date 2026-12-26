@@ -1,5 +1,5 @@
 {
-  "name": "omr-northstar-eval-example",
+  "name": "omr-eval-example",
   "description": "Example decoupled OMR benchmark evaluation job using WebGPU INT4 workers and OPFS model caching.",
   "priority": 10,
   "metadata": {
@@ -16,7 +16,7 @@
   "defaultAssets": [
     {
       "id": "omr-model-webgpu-int4",
-      "url": "http://coordinator.local:8765/assets/omr/models/uniomr-webgpu-int4.onnx",
+      "url": "http://coordinator.local:8765/assets/omr/models/omr-model-webgpu-int4.onnx",
       "sizeBytes": 90177536,
       "cacheKey": "model:omr-webgpu-int4-v1"
     }

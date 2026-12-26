@@ -3,14 +3,37 @@
   "version": "0.1.0",
   "description": "SolidJS resource-provider dashboard and browser worker UI for TabGrid.",
   "type": "module",
+  "author": "Gregor Eesmaa",
   "license": "MIT",
   "private": true,
+  "homepage": "https://github.com/gregoreesmaa/tabgrid#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gregoreesmaa/tabgrid.git",
+    "directory": "packages/ui"
+  },
+  "bugs": {
+    "url": "https://github.com/gregoreesmaa/tabgrid/issues"
+  },
+  "keywords": [
+    "distributed-computing",
+    "webgpu",
+    "wasm",
+    "volunteer-computing",
+    "lan-cluster",
+    "typescript",
+    "solidjs"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run --config vite.config.ts tests"
+    "test": "vitest run --config vite.config.ts tests",
+    "test:coverage": "vitest run --config vite.config.ts --coverage tests"
   },
   "dependencies": {
     "@tabgrid/engine": "*",

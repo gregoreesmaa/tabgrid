@@ -10,7 +10,7 @@ import { TerminalJoinCard, buildTerminalJoinCommand } from './components/Termina
 import { ToastHost } from './components/ToastHost';
 import { VolunteerHero } from './components/VolunteerHero';
 import { createGridStore } from './state/gridStore';
-import { deduplicateFleetWorkers } from './utils/format';
+import { deduplicateFleetWorkers, getNativeGpuBackend, hasNativeGpu } from './utils/format';
 
 type ActiveTab = 'device' | 'fleet' | 'jobs' | 'metrics';
 const TAB_ORDER: ActiveTab[] = ['device', 'fleet', 'jobs', 'metrics'];
@@ -348,7 +348,13 @@ export function App() {
     if (!caps) {
       return 'Probe failed';
     }
-    const accel = caps.webgpu ? 'WebGPU' : caps.wasmSimd ? 'WASM SIMD' : 'CPU';
+    const accel = caps.webgpu
+      ? 'WebGPU'
+      : hasNativeGpu(caps)
+        ? (getNativeGpuBackend(caps) ?? 'Native GPU')
+        : caps.wasmSimd
+          ? 'WASM SIMD'
+          : 'CPU';
     const parts: string[] = [accel];
     if (caps.cores > 0) {
       parts.push(`${caps.cores} ${caps.cores === 1 ? 'core' : 'cores'}`);

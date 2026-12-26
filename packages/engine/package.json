@@ -3,8 +3,30 @@
   "version": "0.1.0",
   "description": "Browser worker runtime, capability probing, OPFS caching, and executors for TabGrid.",
   "type": "module",
+  "author": "Gregor Eesmaa",
   "license": "MIT",
   "private": true,
+  "homepage": "https://github.com/gregoreesmaa/tabgrid#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gregoreesmaa/tabgrid.git",
+    "directory": "packages/engine"
+  },
+  "bugs": {
+    "url": "https://github.com/gregoreesmaa/tabgrid/issues"
+  },
+  "keywords": [
+    "distributed-computing",
+    "webgpu",
+    "wasm",
+    "volunteer-computing",
+    "lan-cluster",
+    "typescript",
+    "solidjs"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -19,7 +41,8 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run tests"
   },
   "dependencies": {
     "@tabgrid/protocol": "*"

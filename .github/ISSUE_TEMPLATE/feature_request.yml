@@ -1,0 +1,49 @@
+name: Feature Request
+description: Suggest a new capability, executor enhancement, CLI option, or WebUI improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        TabGrid core packages (`packages/*`) are intentionally domain-agnostic. Domain-specific workloads belong in external modules or `examples/`.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or limitation are you trying to solve?
+      placeholder: Describe the problem you are facing...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the feature, API, CLI flag, or UI behavior you would like to see.
+      placeholder: Describe your proposed design...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target Component
+      options:
+        - "@tabgrid/coordinator (Server / CLI / SQLite)"
+        - "@tabgrid/engine (Browser / Worker Runtime)"
+        - "@tabgrid/protocol (Types / Validators / Matcher)"
+        - "@tabgrid/ui (SolidJS WebUI)"
+        - "Docker / Self-Hosting"
+        - "Examples / Documentation"
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.
+    validations:
+      required: false

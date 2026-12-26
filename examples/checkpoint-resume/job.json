@@ -1,0 +1,39 @@
+{
+  "name": "checkpoint-resume-prime-scan",
+  "description": "Long-running resumable js-module demonstrating ctx.saveCheckpoint, ctx.checkpoint?.state restore, and clean abort handling",
+  "metadata": {
+    "example": "checkpoint-resume"
+  },
+  "tasks": [
+    {
+      "key": "range-0",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/checkpoint-resume/worker.mjs",
+      "maxAttempts": 5,
+      "timeoutMs": 120000,
+      "payload": {
+        "shard": 0,
+        "startNumber": 2,
+        "totalSteps": 20,
+        "chunkSize": 500,
+        "checkpointEvery": 5,
+        "stepDelayMs": 250
+      }
+    },
+    {
+      "key": "range-1",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/checkpoint-resume/worker.mjs",
+      "maxAttempts": 5,
+      "timeoutMs": 120000,
+      "payload": {
+        "shard": 1,
+        "startNumber": 10002,
+        "totalSteps": 20,
+        "chunkSize": 500,
+        "checkpointEvery": 5,
+        "stepDelayMs": 250
+      }
+    }
+  ]
+}

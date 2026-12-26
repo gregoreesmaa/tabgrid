@@ -3,8 +3,30 @@
   "version": "0.1.0",
   "description": "SQLite-backed HTTP/SSE task coordinator server for TabGrid.",
   "type": "module",
+  "author": "Gregor Eesmaa",
   "license": "MIT",
   "private": true,
+  "homepage": "https://github.com/gregoreesmaa/tabgrid#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gregoreesmaa/tabgrid.git",
+    "directory": "packages/coordinator"
+  },
+  "bugs": {
+    "url": "https://github.com/gregoreesmaa/tabgrid/issues"
+  },
+  "keywords": [
+    "distributed-computing",
+    "webgpu",
+    "wasm",
+    "volunteer-computing",
+    "lan-cluster",
+    "typescript",
+    "solidjs"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {

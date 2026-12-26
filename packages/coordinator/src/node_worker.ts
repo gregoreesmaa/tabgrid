@@ -99,6 +99,7 @@ export interface NvidiaGpuInfo {
 export interface ProbeNodeCapabilitiesOptions {
   tags?: string[];
   runBenchmark?: boolean;
+  benchmarkMs?: number;
   loadWebGpu?: () => Promise<NodeWebGpuModule | null>;
   loadOnnxRuntime?: () => Promise<OnnxRuntimeNodeModule | null>;
   probeNvidiaGpu?: () => Promise<NvidiaGpuInfo | null>;
@@ -978,7 +979,8 @@ export async function probeNodeCapabilitiesAsync(
   const runBenchmark = opts.runBenchmark !== false;
   const base = probeNodeCapabilities({
     tags: opts.tags,
-    runBenchmark
+    runBenchmark,
+    benchmarkMs: opts.benchmarkMs
   });
 
   const loadWebGpu = opts.loadWebGpu ?? tryLoadNodeWebGpu;
@@ -1021,10 +1023,15 @@ export async function probeNodeCapabilitiesAsync(
           }
           if (runBenchmark) {
             try {
-              gpuGflops = await benchmarkGpuGflops(
-                adapter as Parameters<typeof benchmarkGpuGflops>[0],
-                100
-              );
+              gpuGflops =
+                opts.benchmarkMs !== undefined
+                  ? await benchmarkGpuGflops(
+                      adapter as Parameters<typeof benchmarkGpuGflops>[0],
+                      opts.benchmarkMs
+                    )
+                  : await benchmarkGpuGflops(
+                      adapter as Parameters<typeof benchmarkGpuGflops>[0]
+                    );
             } catch {
               gpuGflops = 0;
             }
@@ -1121,7 +1128,12 @@ export function probeNodeCapabilities(
   const disk = probeDiskBytes(process.cwd());
   const platform = normalizePlatform(os.platform());
   const wasmSimd = detectWasmSimd();
-  const cpuGflops = opts.runBenchmark === false ? 0 : benchmarkCpuGflops(80);
+  const cpuGflops =
+    opts.runBenchmark === false
+      ? 0
+      : opts.benchmarkMs !== undefined
+        ? benchmarkCpuGflops(opts.benchmarkMs)
+        : benchmarkCpuGflops();
   const tags = normalizeTags(['node-cli', os.arch(), ...(opts.tags ?? [])]);
 
   return {

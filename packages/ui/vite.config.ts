@@ -1,9 +1,12 @@
 import tailwindcss from '@tailwindcss/vite';
-import { defineConfig } from 'vite';
 import solidPlugin from 'vite-plugin-solid';
+import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   plugins: [tailwindcss(), solidPlugin()],
+  test: {
+    environment: 'jsdom'
+  },
   server: {
     port: 5173,
     host: true,

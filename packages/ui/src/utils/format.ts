@@ -24,6 +24,91 @@ export function formatGflops(gflops?: number): string {
   return `${gflops >= 100 ? gflops.toFixed(0) : gflops.toFixed(1)} GFLOPS`;
 }
 
+const EMPTY_GPU_RENDERER_VALUES = new Set(['', 'unknown', 'none', 'n/a', 'null', 'undefined']);
+
+/**
+ * True when a worker reports a native (non-WebGPU) GPU accelerator such as
+ * CUDA, DirectML, ROCm, Metal, or Vulkan via `gpuRenderer`.
+ */
+export function hasNativeGpu(
+  caps?: Pick<DeviceCapabilities, 'webgpu' | 'gpuRenderer'> | null
+): boolean {
+  if (!caps || caps.webgpu) {
+    return false;
+  }
+  const renderer = caps.gpuRenderer?.trim() ?? '';
+  return renderer.length > 0 && !EMPTY_GPU_RENDERER_VALUES.has(renderer.toLowerCase());
+}
+
+/**
+ * True when a worker has either WebGPU or a native CLI GPU accelerator.
+ */
+export function hasAnyGpu(
+  caps?: Pick<DeviceCapabilities, 'webgpu' | 'gpuRenderer'> | null
+): boolean {
+  return Boolean(caps?.webgpu || hasNativeGpu(caps));
+}
+
+/**
+ * Detects a human-readable native GPU backend tag (e.g. 'CUDA', 'DirectML', 'Metal', 'ROCm')
+ * when a worker exposes a native GPU without WebGPU.
+ */
+export function getNativeGpuBackend(
+  caps?: Pick<DeviceCapabilities, 'gpuVendor' | 'gpuRenderer' | 'tags'> | null
+): string | null {
+  if (!caps) {
+    return null;
+  }
+  const lowerTags = new Set((caps.tags ?? []).map((t) => t.trim().toLowerCase()));
+  if (lowerTags.has('cuda')) return 'CUDA';
+  if (lowerTags.has('rocm')) return 'ROCm';
+  if (lowerTags.has('directml') || lowerTags.has('dml')) return 'DirectML';
+  if (lowerTags.has('metal')) return 'Metal';
+  if (lowerTags.has('vulkan')) return 'Vulkan';
+  const vendor = caps.gpuVendor?.trim().toLowerCase() ?? '';
+  const renderer = caps.gpuRenderer?.trim().toLowerCase() ?? '';
+  if (
+    vendor === 'nvidia' ||
+    renderer.includes('nvidia') ||
+    renderer.includes('geforce') ||
+    renderer.includes('rtx') ||
+    renderer.includes('gtx')
+  ) {
+    return 'CUDA';
+  }
+  return null;
+}
+
+/**
+ * Formats a concise, human-readable GPU label for Fleet, Radar, HardwareGrid, and Hero views.
+ * - WebGPU: `caps.gpuRenderer || caps.gpuVendor || 'WebGPU'`
+ * - Native CLI GPU (`webgpu: false`, `gpuRenderer` present): e.g. `NVIDIA GeForce RTX 4080 SUPER`
+ *   (or `NVIDIA GeForce RTX 4080 SUPER (CUDA)` when `includeBackend` is true)
+ * - Otherwise: `'No GPU'` (or custom fallback).
+ */
+export function formatGpuLabel(
+  caps?: Pick<DeviceCapabilities, 'webgpu' | 'gpuRenderer' | 'gpuVendor' | 'tags'> | null,
+  options?: { fallback?: string; includeBackend?: boolean }
+): string {
+  const fallback = options?.fallback ?? 'No GPU';
+  if (!caps) {
+    return fallback;
+  }
+  const renderer = caps.gpuRenderer?.trim() ?? '';
+  const vendor = caps.gpuVendor?.trim() ?? '';
+  if (caps.webgpu) {
+    return renderer || vendor || 'WebGPU';
+  }
+  if (hasNativeGpu(caps)) {
+    const backend = options?.includeBackend ? getNativeGpuBackend(caps) : null;
+    if (backend && !renderer.toLowerCase().includes(backend.toLowerCase())) {
+      return `${renderer} (${backend})`;
+    }
+    return renderer;
+  }
+  return fallback;
+}
+
 export function formatDuration(ms?: number): string {
   if (ms === undefined || !Number.isFinite(ms) || ms < 0) {
     return '-';

@@ -1,6 +1,14 @@
 import { For, Show, createMemo } from 'solid-js';
 import type { WorkerRecord } from '@tabgrid/protocol';
-import { compareFleetWorkers, deduplicateFleetWorkers, formatGflops } from '../utils/format';
+import {
+  compareFleetWorkers,
+  deduplicateFleetWorkers,
+  formatGflops,
+  formatGpuLabel,
+  getNativeGpuBackend,
+  hasAnyGpu,
+  hasNativeGpu
+} from '../utils/format';
 
 export interface FleetRadarProps {
   workers: WorkerRecord[];
@@ -72,6 +80,7 @@ interface TopologyNodeLayout {
   displayLabel: string;
   tier: NodeTier;
   meta: TierMeta;
+  tierLabel: string;
   statusColor: string;
   hasDualAccel: boolean;
   isInnerOrbit: boolean;
@@ -90,7 +99,7 @@ function classifyWorkerTier(worker: WorkerRecord): NodeTier {
   if (worker.capabilities.npu) {
     return 'npu';
   }
-  if (worker.capabilities.webgpu) {
+  if (hasAnyGpu(worker.capabilities)) {
     return 'webgpu';
   }
   return 'cpu';
@@ -123,7 +132,7 @@ function isInnerOrbitWorker(worker: WorkerRecord): boolean {
   if (worker.status === 'offline') {
     return false;
   }
-  return worker.capabilities.webgpu || Boolean(worker.capabilities.npu);
+  return hasAnyGpu(worker.capabilities) || Boolean(worker.capabilities.npu);
 }
 
 function computeOrbitPosition(
@@ -157,8 +166,8 @@ function computeArcPath(x: number, y: number, index: number): string {
 function formatHardwareSummary(worker: WorkerRecord): string {
   const caps = worker.capabilities;
   const parts: string[] = [];
-  if (caps.webgpu) {
-    parts.push(caps.gpuRenderer || caps.gpuVendor || 'WebGPU');
+  if (hasAnyGpu(caps)) {
+    parts.push(formatGpuLabel(caps, { includeBackend: true }));
   }
   if (caps.npu) {
     parts.push(caps.npuBackend || 'WebNN NPU');
@@ -271,6 +280,7 @@ export function FleetRadar(props: FleetRadarProps) {
     let reconnecting = 0;
     let offline = 0;
     let webgpu = 0;
+    let nativeGpu = 0;
     let npu = 0;
     for (const w of visibleWorkers()) {
       if (w.status === 'busy') {
@@ -284,6 +294,7 @@ export function FleetRadar(props: FleetRadarProps) {
       }
       if (w.status !== 'offline') {
         if (w.capabilities.webgpu) webgpu += 1;
+        else if (hasNativeGpu(w.capabilities)) nativeGpu += 1;
         if (w.capabilities.npu) npu += 1;
       }
     }
@@ -295,6 +306,7 @@ export function FleetRadar(props: FleetRadarProps) {
       reconnecting,
       offline,
       webgpu,
+      nativeGpu,
       npu
     };
   });
@@ -334,15 +346,22 @@ export function FleetRadar(props: FleetRadarProps) {
       const isLocal = Boolean(props.localWorkerId && worker.id === props.localWorkerId);
       const rawName = worker.name || worker.id.slice(0, 12);
       const shortName = truncateText(rawName, 14);
-      const tagSuffix =
-        worker.capabilities.webgpu && worker.capabilities.npu && !isOffline
-          ? 'GPU+NPU'
-          : meta.shortTag;
+      const hasGpu = hasAnyGpu(worker.capabilities);
+      const nativeBackend = hasNativeGpu(worker.capabilities)
+        ? (getNativeGpuBackend(worker.capabilities) ?? 'GPU')
+        : null;
+      const hasDualAccel = !isOffline && hasGpu && Boolean(worker.capabilities.npu);
+      const tierLabel = hasDualAccel
+        ? `${nativeBackend ?? 'WebGPU'} + NPU`
+        : !isOffline && tier === 'webgpu' && nativeBackend
+          ? nativeBackend
+          : meta.label;
+      const tagSuffix = hasDualAccel ? 'GPU+NPU' : meta.shortTag;
       const displayLabel = `${shortName} \u00b7 ${tagSuffix}`;
       const labelX = Math.max(56, Math.min(VIEWBOX_W - 56, pos.x));
       const labelY = pos.y > HUB_Y + 62 ? pos.y - 20 : pos.y + 23;
       const arcPath = computeArcPath(pos.x, pos.y, arcIndex);
-      const ariaLabel = `${rawName}, ${meta.label}, ${worker.status}${isLocal ? ', local device' : ''}, ${worker.completedTasks} tasks completed`;
+      const ariaLabel = `${rawName}, ${tierLabel}, ${worker.status}${isLocal ? ', local device' : ''}, ${worker.completedTasks} tasks completed`;
 
       return {
         worker,
@@ -353,9 +372,9 @@ export function FleetRadar(props: FleetRadarProps) {
         displayLabel,
         tier,
         meta,
+        tierLabel,
         statusColor: statusDotColor(worker.status),
-        hasDualAccel:
-          !isOffline && worker.capabilities.webgpu && Boolean(worker.capabilities.npu),
+        hasDualAccel,
         isInnerOrbit,
         isBusy,
         isReconnecting,
@@ -413,6 +432,7 @@ export function FleetRadar(props: FleetRadarProps) {
       c.busy > 0 ? `${c.busy} busy` : null,
       c.reconnecting > 0 ? `${c.reconnecting} reconnecting` : null,
       c.webgpu > 0 ? `${c.webgpu} WebGPU` : null,
+      c.nativeGpu > 0 ? `${c.nativeGpu} native GPU` : null,
       c.npu > 0 ? `${c.npu} NPU` : null
     ].filter(Boolean);
     return parts.join(', ');
@@ -780,7 +800,7 @@ export function FleetRadar(props: FleetRadarProps) {
                   <span
                     class={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors duration-300 ${node().meta.badgeClass}`}
                   >
-                    {node().hasDualAccel ? 'WebGPU + NPU' : node().meta.label}
+                    {node().tierLabel}
                   </span>
                   <span
                     class={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize transition-colors duration-300 ${statusBadgeClass(node().worker.status)}`}

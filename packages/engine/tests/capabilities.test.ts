@@ -3,6 +3,7 @@ import type { AssetRef, DeviceCapabilities } from '@tabgrid/protocol';
 import {
   benchmarkCpuGflops,
   benchmarkGpuGflops,
+  computeRobustMedian,
   formatDeviceSummary,
   probeCapabilities,
   type GpuAdapterLike
@@ -395,6 +396,131 @@ describe('capabilities', () => {
     expect(await benchmarkGpuGflops(scopedAdapter, 10)).toBe(0);
     expect(pushErrorScope).toHaveBeenCalledWith('validation');
     expect(popErrorScope).toHaveBeenCalledTimes(1);
+  });
+
+  it('computeRobustMedian rejects 10x GC spike and fast timer-clamp outliers cleanly', () => {
+    // 7-trial CPU case with a 10x slower GC pause (1.0 vs ~10.1)
+    expect(computeRobustMedian([10.1, 10.2, 10.0, 1.0, 10.3, 10.1, 10.2])).toBeCloseTo(10.1, 5);
+    // 5-trial GPU case with both a 10x slow GC outlier and a 10x fast timer-clamp outlier
+    expect(computeRobustMedian([1.0, 10.0, 10.1, 10.2, 100.0])).toBeCloseTo(10.1, 5);
+    // Edge cases: empty, non-positive/NaN, 1, 2, 3, and even-length arrays
+    expect(computeRobustMedian([])).toBe(0);
+    expect(computeRobustMedian([0, -5, Number.NaN, Number.POSITIVE_INFINITY])).toBe(0);
+    expect(computeRobustMedian([4.2])).toBeCloseTo(4.2, 5);
+    expect(computeRobustMedian([4.0, 6.0])).toBeCloseTo(5.0, 5);
+    expect(computeRobustMedian([1.0, 5.0, 50.0])).toBeCloseTo(5.0, 5);
+    expect(computeRobustMedian([1.0, 10.0, 12.0, 100.0])).toBeCloseTo(11.0, 5);
+  });
+
+  it('benchmarkCpuGflops rejects synthetic outlier trials and achieves low CV (< 20%) across 3 real runs', () => {
+    // Deterministic synthetic clock: 7 timed rounds with a 10x slow GC spike (0.01 ms)
+    // and a 10x fast spike (0.0001 ms) around nominal 0.001 ms rounds.
+    const roundDurationsMs = [0.001, 0.01, 0.001, 0.0001, 0.001, 0.001, 0.001];
+    let t = 0;
+    let step = 0;
+    const fakeClock = (): number => {
+      const idx = Math.floor(step / 2);
+      const isEnd = step % 2 === 1;
+      step++;
+      if (isEnd) {
+        t += roundDurationsMs[idx] ?? 0.001;
+      }
+      return t;
+    };
+
+    const exactGflops = benchmarkCpuGflops({
+      warmupRounds: 0,
+      rounds: 7,
+      batchesPerRound: 5,
+      innerIters: 64,
+      nowMs: fakeClock
+    });
+    // 5 * 64 * 32 = 10,240 FLOPs in 0.001 ms (1e-6 s) = 10.24 GFLOPS
+    expect(exactGflops).toBe(10.24);
+
+    // Real repeatability test: 3 consecutive default calls must have CV < 20%.
+    const runs = [benchmarkCpuGflops(), benchmarkCpuGflops(), benchmarkCpuGflops()];
+    for (const r of runs) {
+      expect(r).toBeGreaterThan(0);
+    }
+    const mean = runs.reduce((acc, v) => acc + v, 0) / runs.length;
+    const variance = runs.reduce((acc, v) => acc + (v - mean) ** 2, 0) / runs.length;
+    const cv = Math.sqrt(variance) / mean;
+    expect(cv).toBeLessThan(0.2);
+  });
+
+  it('benchmarkGpuGflops warms up, auto-scales workgroups on fast GPUs, clamps sub-ms timers, and takes median of 5 trials', async () => {
+    const dispatchedWorkgroups: number[] = [];
+    const adapter: GpuAdapterLike = {
+      limits: { maxBufferSize: 2_147_483_648 },
+      requestDevice: vi.fn().mockResolvedValue({
+        queue: {
+          writeBuffer: vi.fn(),
+          submit: vi.fn(),
+          onSubmittedWorkDone: vi.fn().mockResolvedValue(undefined)
+        },
+        createShaderModule: vi.fn().mockReturnValue({}),
+        createBuffer: vi.fn().mockReturnValue({ destroy: vi.fn() }),
+        createComputePipeline: vi.fn().mockReturnValue({
+          getBindGroupLayout: vi.fn().mockReturnValue({})
+        }),
+        createBindGroup: vi.fn().mockReturnValue({}),
+        createCommandEncoder: vi.fn().mockReturnValue({
+          beginComputePass: vi.fn().mockReturnValue({
+            setPipeline: vi.fn(),
+            setBindGroup: vi.fn(),
+            dispatchWorkgroups: vi.fn((x: number) => {
+              dispatchedWorkgroups.push(x);
+            }),
+            end: vi.fn()
+          }),
+          finish: vi.fn().mockReturnValue({})
+        }),
+        destroy: vi.fn()
+      })
+    };
+
+    // 2 warmup dispatches (first is 1 ms < 4 ms -> triggers scale up; second is 8 ms)
+    // followed by 5 timed dispatches: [0 ms (clamped to 0.5 ms), 10 ms, 10 ms, 10 ms, 100 ms (outlier)]
+    const dispatchDurationsMs = [1, 8, 0, 10, 10, 10, 100];
+    let t = 0;
+    let step = 0;
+    const fakeClock = (): number => {
+      const idx = Math.floor(step / 2);
+      const isEnd = step % 2 === 1;
+      step++;
+      if (isEnd) {
+        t += dispatchDurationsMs[idx] ?? 10;
+      }
+      return t;
+    };
+
+    const gflops = await benchmarkGpuGflops(adapter, { nowMs: fakeClock });
+    // 2 warmups + 5 timed = 7 total dispatches
+    expect(dispatchedWorkgroups).toHaveLength(7);
+    expect(dispatchedWorkgroups[0]).toBe(64);
+    // Warmup 1 was 1 ms < 4 ms, so workgroups scaled up (64 * 8 = 512)
+    expect(dispatchedWorkgroups[1]).toBe(512);
+    expect(dispatchedWorkgroups.slice(2)).toEqual([512, 512, 512, 512, 512]);
+    // 512 workgroups * 64 threads * 1024 iters * 32 FLOPs = 1,073,741,824 FLOPs
+    // Median timed duration is 10 ms (0.01 s) -> 107.3741824 GFLOPS -> 107.37
+    expect(gflops).toBe(107.37);
+
+    // Timer clamping guard: if all 5 timed dispatches report 0 ms, clamp to minTrialMs (0.5 ms)
+    let zeroClockCalls = 0;
+    const clampedGflops = await benchmarkGpuGflops(adapter, {
+      warmupDispatches: 0,
+      timedDispatches: 5,
+      initialWorkgroups: 64,
+      minTrialMs: 0.5,
+      nowMs: () => {
+        zeroClockCalls++;
+        return 100;
+      }
+    });
+    expect(zeroClockCalls).toBe(10);
+    // 64 * 64 * 1024 * 32 = 134,217,728 FLOPs / 0.0005 s = 268.435456 GFLOPS -> 268.44
+    expect(clampedGflops).toBe(268.44);
   });
 
   it('calls destroy() on temporary WebNN NPU context during capability probe', async () => {
@@ -953,13 +1079,13 @@ describe('OpfsAssetCache', () => {
     });
 
     const withBase = new OpfsAssetCache({
-      baseUrl: 'https://192.168.50.197:8443',
+      baseUrl: 'https://192.0.2.50:8443',
       fetchImpl: fetchMock as unknown as typeof fetch
     });
 
     // Relative /assets/... URL resolves against explicit baseUrl.
     const relBuf = await withBase.getOrFetch({ id: 'rel-json', url: '/assets/foo.json' });
-    expect(new TextDecoder().decode(relBuf)).toBe('https://192.168.50.197:8443/assets/foo.json');
+    expect(new TextDecoder().decode(relBuf)).toBe('https://192.0.2.50:8443/assets/foo.json');
 
     // Absolute http://, https://, and data: URLs are untouched even when baseUrl is set.
     const httpBuf = await withBase.getOrFetch({ id: 'abs-http', url: 'http://cdn.example/a.bin' });
@@ -973,7 +1099,7 @@ describe('OpfsAssetCache', () => {
     expect(new TextDecoder().decode(dataBuf)).toBe(dataUrl);
 
     expect(requestedUrls).toEqual([
-      'https://192.168.50.197:8443/assets/foo.json',
+      'https://192.0.2.50:8443/assets/foo.json',
       'http://cdn.example/a.bin',
       'https://cdn.example/b.bin',
       dataUrl

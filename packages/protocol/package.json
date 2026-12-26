@@ -3,7 +3,29 @@
   "version": "0.1.0",
   "description": "Shared types, capability matching, and runtime validation for TabGrid.",
   "type": "module",
+  "author": "Gregor Eesmaa",
   "license": "MIT",
+  "homepage": "https://github.com/gregoreesmaa/tabgrid#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gregoreesmaa/tabgrid.git",
+    "directory": "packages/protocol"
+  },
+  "bugs": {
+    "url": "https://github.com/gregoreesmaa/tabgrid/issues"
+  },
+  "keywords": [
+    "distributed-computing",
+    "webgpu",
+    "wasm",
+    "volunteer-computing",
+    "lan-cluster",
+    "typescript",
+    "solidjs"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

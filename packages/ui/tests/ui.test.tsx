@@ -46,7 +46,11 @@ import {
 import {
   buildDemoJobSpec,
   compareFleetWorkers,
-  deduplicateFleetWorkers
+  deduplicateFleetWorkers,
+  formatGpuLabel,
+  getNativeGpuBackend,
+  hasAnyGpu,
+  hasNativeGpu
 } from '../src/utils/format';
 
 const originalFetch = globalThis.fetch;
@@ -300,11 +304,11 @@ describe('HardwareGrid', () => {
         configurable: true,
         value: {
           protocol: 'http:',
-          hostname: '192.168.50.197',
+          hostname: '192.0.2.50',
           port: '8765',
-          host: '192.168.50.197:8765',
-          origin: 'http://192.168.50.197:8765',
-          href: 'http://192.168.50.197:8765/',
+          host: '192.0.2.50:8765',
+          origin: 'http://192.0.2.50:8765',
+          href: 'http://192.0.2.50:8765/',
           pathname: '/',
           search: ''
         }
@@ -314,11 +318,11 @@ describe('HardwareGrid', () => {
         <HardwareGrid capabilities={{ ...MINIMAL_CAPS, platform: 'macos' }} />
       ));
       const guideLink = container.querySelector(
-        'details.tg-enable-guide a[href="https://192.168.50.197:8443"]'
+        'details.tg-enable-guide a[href="https://192.0.2.50:8443"]'
       ) as HTMLAnchorElement | null;
       expect(guideLink).toBeInTheDocument();
-      expect(guideLink).toHaveAttribute('href', 'https://192.168.50.197:8443');
-      expect(guideLink?.textContent).toContain('https://192.168.50.197:8443');
+      expect(guideLink).toHaveAttribute('href', 'https://192.0.2.50:8443');
+      expect(guideLink?.textContent).toContain('https://192.0.2.50:8443');
     } finally {
       if (origSecure) {
         Object.defineProperty(window, 'isSecureContext', origSecure);
@@ -630,11 +634,11 @@ describe('VolunteerHero', () => {
         configurable: true,
         value: {
           protocol: 'http:',
-          hostname: '192.168.50.197',
+          hostname: '192.0.2.50',
           port: '8765',
-          host: '192.168.50.197:8765',
-          origin: 'http://192.168.50.197:8765',
-          href: 'http://192.168.50.197:8765/',
+          host: '192.0.2.50:8765',
+          origin: 'http://192.0.2.50:8765',
+          href: 'http://192.0.2.50:8765/',
           pathname: '/',
           search: ''
         }
@@ -650,7 +654,7 @@ describe('VolunteerHero', () => {
           wakeLockSupported={false}
           wakeLockActive={false}
           tagsInput=""
-          coordinatorUrl="http://192.168.50.197:8765"
+          coordinatorUrl="http://192.0.2.50:8765"
           activeTasks={[]}
           completedCount={0}
           failedCount={0}
@@ -670,9 +674,9 @@ describe('VolunteerHero', () => {
         />
       ));
 
-      const link = screen.getByRole('link', { name: /https:\/\/192\.168\.50\.197:8443/i });
+      const link = screen.getByRole('link', { name: /https:\/\/192\.0\.2\.50:8443/i });
       expect(link).toBeInTheDocument();
-      expect(link).toHaveAttribute('href', 'https://192.168.50.197:8443');
+      expect(link).toHaveAttribute('href', 'https://192.0.2.50:8443');
     } finally {
       if (origSecure) {
         Object.defineProperty(window, 'isSecureContext', origSecure);
@@ -2607,11 +2611,11 @@ describe('Round-1 audit regression tests', () => {
         configurable: true,
         value: {
           protocol: 'http:',
-          hostname: '192.168.50.10',
+          hostname: '192.0.2.10',
           port: '8765',
-          host: '192.168.50.10:8765',
-          origin: 'http://192.168.50.10:8765',
-          href: 'http://192.168.50.10:8765/',
+          host: '192.0.2.10:8765',
+          origin: 'http://192.0.2.10:8765',
+          href: 'http://192.0.2.10:8765/',
           pathname: '/',
           search: ''
         }
@@ -2627,7 +2631,7 @@ describe('Round-1 audit regression tests', () => {
           wakeLockSupported={false}
           wakeLockActive={false}
           tagsInput=""
-          coordinatorUrl="http://192.168.50.10:8765"
+          coordinatorUrl="http://192.0.2.10:8765"
           httpsUrl={null}
           activeTasks={[]}
           completedCount={0}
@@ -2659,8 +2663,8 @@ describe('Round-1 audit regression tests', () => {
           wakeLockSupported={false}
           wakeLockActive={false}
           tagsInput=""
-          coordinatorUrl="http://192.168.50.10:8765"
-          httpsUrl="https://192.168.50.10:9443"
+          coordinatorUrl="http://192.0.2.10:8765"
+          httpsUrl="https://192.0.2.10:9443"
           activeTasks={[]}
           completedCount={0}
           failedCount={0}
@@ -2678,8 +2682,8 @@ describe('Round-1 audit regression tests', () => {
           onStop={vi.fn()}
         />
       ));
-      const link = screen.getByRole('link', { name: /https:\/\/192\.168\.50\.10:9443/i });
-      expect(link).toHaveAttribute('href', 'https://192.168.50.10:9443');
+      const link = screen.getByRole('link', { name: /https:\/\/192\.0\.2\.10:9443/i });
+      expect(link).toHaveAttribute('href', 'https://192.0.2.10:9443');
     } finally {
       if (origSecure) {
         Object.defineProperty(window, 'isSecureContext', origSecure);
@@ -4063,18 +4067,18 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
     const initialFleet: WorkerRecord[] = [
       makeWorker('wrk-6', 'tower-cpu', 'online', 1000, true),
       makeWorker('wrk-3', 'Ios-Node-v32h', 'busy', 6000, false),
-      makeWorker('wrk-1', 'homeassistant-rpi5', 'online', 2000, false),
-      makeWorker('wrk-5', 'ralphs-server-cli', 'reconnecting', 3000, false),
+      makeWorker('wrk-1', 'rpi5-worker', 'online', 2000, false),
+      makeWorker('wrk-5', 'rpi3-worker', 'reconnecting', 3000, false),
       makeWorker('wrk-2', 'Ios-Node-uu4v', 'online', 5000, false),
       makeWorker('wrk-4', 'Linux-Node-c2gl', 'busy', 4000, true)
     ];
 
     const expectedConnectedOrder = [
-      'wrk-1', // homeassistant-rpi5
       'wrk-2', // Ios-Node-uu4v
       'wrk-3', // Ios-Node-v32h
       'wrk-4', // Linux-Node-c2gl
-      'wrk-5', // ralphs-server-cli
+      'wrk-5', // rpi3-worker
+      'wrk-1', // rpi5-worker
       'wrk-6'  // tower-cpu
     ];
 
@@ -4101,8 +4105,8 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
 
     expect(getRowIds()).toEqual(expectedConnectedOrder);
     const initialRadarIds = getRadarIds();
-    // Inner orbit (WebGPU): wrk-4, wrk-6; outer orbit (CPU): wrk-1, wrk-2, wrk-3, wrk-5
-    expect(initialRadarIds).toEqual(['wrk-4', 'wrk-6', 'wrk-1', 'wrk-2', 'wrk-3', 'wrk-5']);
+    // Inner orbit (WebGPU): wrk-4, wrk-6; outer orbit (CPU): wrk-2, wrk-3, wrk-5, wrk-1
+    expect(initialRadarIds).toEqual(['wrk-4', 'wrk-6', 'wrk-2', 'wrk-3', 'wrk-5', 'wrk-1']);
 
     // Mutate statuses (online <-> busy), heartbeats, activeTaskId, completedTasks, and shuffle array
     setWorkers([
@@ -4135,13 +4139,13 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
         lastHeartbeatAt: baseTime + 80_000
       },
       {
-        ...initialFleet[3]!, // wrk-5 ralphs-server-cli
+        ...initialFleet[3]!, // wrk-5 rpi3-worker
         status: 'online',
         completedTasks: 15,
         lastHeartbeatAt: baseTime + 70_000
       },
       {
-        ...initialFleet[2]!, // wrk-1 homeassistant-rpi5
+        ...initialFleet[2]!, // wrk-1 rpi5-worker
         status: 'busy',
         activeTaskId: 'task-new-1',
         completedTasks: 31,
@@ -4162,10 +4166,10 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
     );
 
     expect(getRowIds()).toEqual([
-      'wrk-1',
       'wrk-3',
       'wrk-4',
       'wrk-5',
+      'wrk-1',
       'wrk-6',
       'wrk-2'
     ]);
@@ -5644,5 +5648,163 @@ describe('VolunteerHero task settle animations', () => {
       restoreMatchMedia();
       vi.useRealTimers();
     }
+  });
+});
+
+describe('Native CLI GPU rendering (CUDA / non-WebGPU)', () => {
+  const NATIVE_CUDA_CAPS: DeviceCapabilities = {
+    webgpu: false,
+    shaderF16: false,
+    maxBufferSize: 0,
+    wasmSimd: true,
+    cores: 16,
+    memoryGb: 64,
+    opfs: false,
+    wakeLock: false,
+    platform: 'windows',
+    gpuVendor: 'nvidia',
+    gpuRenderer: 'NVIDIA GeForce RTX 4080 SUPER',
+    npu: false,
+    cpuGflops: 120,
+    gpuGflops: 52000,
+    tags: ['nvidia', 'cuda', 'vram-16gb']
+  };
+
+  const NATIVE_CUDA_WORKER: WorkerRecord = {
+    id: 'worker-cuda-4080s',
+    name: 'Desktop-4080S-CLI',
+    status: 'online',
+    capabilities: NATIVE_CUDA_CAPS,
+    completedTasks: 42,
+    failedTasks: 0,
+    lastHeartbeatAt: Date.now() - 1_500,
+    connectedAt: Date.now() - 120_000
+  };
+
+  it('detects and formats WebGPU, native CUDA/ROCm/Metal GPUs, and CPU-only nodes', () => {
+    expect(hasNativeGpu(NATIVE_CUDA_CAPS)).toBe(true);
+    expect(hasAnyGpu(NATIVE_CUDA_CAPS)).toBe(true);
+    expect(getNativeGpuBackend(NATIVE_CUDA_CAPS)).toBe('CUDA');
+    expect(formatGpuLabel(NATIVE_CUDA_CAPS)).toBe('NVIDIA GeForce RTX 4080 SUPER');
+    expect(formatGpuLabel(NATIVE_CUDA_CAPS, { includeBackend: true })).toBe(
+      'NVIDIA GeForce RTX 4080 SUPER (CUDA)'
+    );
+
+    expect(hasNativeGpu(SAMPLE_CAPS)).toBe(false);
+    expect(hasAnyGpu(SAMPLE_CAPS)).toBe(true);
+    expect(formatGpuLabel(SAMPLE_CAPS)).toBe('Apple M3 Max');
+
+    expect(hasNativeGpu(MINIMAL_CAPS)).toBe(false);
+    expect(hasAnyGpu(MINIMAL_CAPS)).toBe(false);
+    expect(formatGpuLabel(MINIMAL_CAPS)).toBe('No GPU');
+    expect(
+      hasNativeGpu({ webgpu: false, gpuRenderer: 'unknown' })
+    ).toBe(false);
+  });
+
+  it('renders native CUDA CLI worker GPU name and CUDA badge in FleetPanel without "No GPU"', () => {
+    const cpuOnlyWorker: WorkerRecord = {
+      id: 'worker-cpu-only',
+      name: 'Pi-CPU-Box',
+      status: 'online',
+      capabilities: { ...MINIMAL_CAPS, cores: 4 },
+      completedTasks: 2,
+      failedTasks: 0,
+      lastHeartbeatAt: Date.now() - 2_000,
+      connectedAt: Date.now() - 60_000
+    };
+
+    const { container } = render(() => (
+      <FleetPanel
+        workers={[NATIVE_CUDA_WORKER, cpuOnlyWorker]}
+        localWorkerId={null}
+        connected={true}
+      />
+    ));
+
+    const summary = container.querySelector('.fleet-summary') as HTMLElement;
+    expect(within(summary).getByText('GPU Nodes')).toBeInTheDocument();
+
+    const cudaRow = container.querySelector(
+      'tr[data-worker-id="worker-cuda-4080s"]'
+    ) as HTMLElement;
+    expect(cudaRow).toBeInTheDocument();
+    expect(within(cudaRow).getByText('NVIDIA GeForce RTX 4080 SUPER')).toBeInTheDocument();
+    expect(within(cudaRow).getByText('CUDA')).toBeInTheDocument();
+    expect(within(cudaRow).queryByText(/no gpu/i)).not.toBeInTheDocument();
+
+    const cpuRow = container.querySelector(
+      'tr[data-worker-id="worker-cpu-only"]'
+    ) as HTMLElement;
+    expect(cpuRow).toBeInTheDocument();
+    expect(within(cpuRow).getByText('No GPU')).toBeInTheDocument();
+  });
+
+  it('places native CUDA worker on GPU tier in FleetRadar and shows CUDA details on click', () => {
+    const [selectedId, setSelectedId] = createSignal<string | null>(null);
+    const { container } = render(() => (
+      <FleetRadar
+        workers={[NATIVE_CUDA_WORKER]}
+        localWorkerId={null}
+        selectedWorkerId={selectedId()}
+        onSelectWorker={setSelectedId}
+      />
+    ));
+
+    const cudaNode = container.querySelector(
+      '.tg-radar-node[data-worker-id="worker-cuda-4080s"]'
+    ) as HTMLElement;
+    expect(cudaNode).toBeInTheDocument();
+    expect(cudaNode).toHaveAttribute('data-tier', 'webgpu');
+    expect(cudaNode).toHaveAttribute('aria-label', expect.stringContaining('CUDA'));
+
+    fireEvent.click(cudaNode);
+    const pill = screen.getByTestId('radar-detail-pill');
+    expect(pill).toHaveTextContent('Desktop-4080S-CLI');
+    expect(pill).toHaveTextContent('CUDA');
+    expect(pill).toHaveTextContent('NVIDIA GeForce RTX 4080 SUPER (CUDA)');
+  });
+
+  it('renders native CUDA GPU cleanly in HardwareGrid and VolunteerHero idle summary', () => {
+    const hw = render(() => <HardwareGrid capabilities={NATIVE_CUDA_CAPS} />);
+    const gpuCard = hw.container.querySelector('[data-resource="gpu"]') as HTMLElement;
+    expect(gpuCard).toHaveClass('hw-capable');
+    expect(within(gpuCard).getByText('CUDA')).toBeInTheDocument();
+    expect(within(gpuCard).getByText('NVIDIA GeForce RTX 4080 SUPER')).toBeInTheDocument();
+    expect(within(gpuCard).queryByText(/No WebGPU/i)).not.toBeInTheDocument();
+    hw.unmount();
+
+    render(() => (
+      <VolunteerHero
+        status="idle"
+        workerId={null}
+        deviceName="Desktop-4080S-CLI"
+        concurrency={2}
+        wakeLockEnabled={false}
+        wakeLockSupported={false}
+        wakeLockActive={false}
+        tagsInput="nvidia, cuda, vram-16gb"
+        coordinatorUrl="http://127.0.0.1:8787"
+        activeTasks={[]}
+        completedCount={0}
+        failedCount={0}
+        avgDurationMs={null}
+        errorMessage={null}
+        capabilities={NATIVE_CUDA_CAPS}
+        onDeviceNameChange={vi.fn()}
+        onConcurrencyChange={vi.fn()}
+        onWakeLockToggle={vi.fn()}
+        onTagsInputChange={vi.fn()}
+        onCoordinatorUrlApply={vi.fn()}
+        onSubscribe={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDrain={vi.fn()}
+        onStop={vi.fn()}
+      />
+    ));
+
+    expect(screen.getByText(/NVIDIA GeForce RTX 4080 SUPER \(CUDA\)/)).toBeInTheDocument();
+    expect(screen.queryByText(/CPU Mode/i)).not.toBeInTheDocument();
   });
 });

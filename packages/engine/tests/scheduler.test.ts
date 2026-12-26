@@ -2817,7 +2817,7 @@ describe('GridClient new resilience endpoints', () => {
       id: 't-gpu-2',
       key: 'gpu-2',
       executor: 'js-module',
-      requirements: { tags: ['rtx4080s'] }
+      requirements: { tags: ['vulkan'] }
     });
     const cpu1 = makeTask({
       id: 't-cpu-1',
@@ -2842,7 +2842,7 @@ describe('GridClient new resilience endpoints', () => {
           t.executor === 'webgpu-compute' ||
           t.requirements?.webgpu === true ||
           (t.requirements?.tags ?? []).some((tag) =>
-            ['cuda', 'local-gpu', 'rtx4080s', 'nvidia', 'gpu'].includes(tag.toLowerCase())
+            ['cuda', 'local-gpu', 'vulkan', 'rocm', 'directml', 'nvidia', 'gpu'].includes(tag.toLowerCase())
           );
         return allowGpu || !isGpu;
       });
@@ -2858,7 +2858,7 @@ describe('GridClient new resilience endpoints', () => {
       maxConcurrency: 3,
       gpuConcurrency: 1,
       useWakeLock: false,
-      probeFn: async () => makeCapabilities({ tags: ['cuda', 'local-gpu', 'rtx4080s', 'cpu-pool'] }),
+      probeFn: async () => makeCapabilities({ tags: ['cuda', 'local-gpu', 'vulkan', 'cpu-pool'] }),
       registry: new ExecutorRegistry().register({
         kind: 'js-module',
         execute: async (ctx) => {

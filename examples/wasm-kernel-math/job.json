@@ -1,0 +1,62 @@
+{
+  "name": "wasm-kernel-math",
+  "description": "Deterministic WebAssembly math kernel running bit-identically across browsers and Node.js CLI workers",
+  "metadata": {
+    "example": "wasm-kernel-math"
+  },
+  "defaultAssets": [
+    {
+      "id": "math-kernel",
+      "url": "/assets/examples/wasm-kernel-math/kernel.wasm",
+      "sha256": "837fa8113758bc2ee719b5ab137d4d1ac4c9778c3b639dd790371e17801ba458",
+      "sizeBytes": 115
+    }
+  ],
+  "tasks": [
+    {
+      "key": "add-squares-3-4",
+      "executor": "wasm-kernel",
+      "entrypoint": "math-kernel",
+      "payload": {
+        "fn": "add_squares",
+        "args": [3, 4]
+      }
+    },
+    {
+      "key": "add-squares-12-5",
+      "executor": "wasm-kernel",
+      "entrypoint": "math-kernel",
+      "payload": {
+        "fn": "add_squares",
+        "args": [12, 5]
+      }
+    },
+    {
+      "key": "sum-of-squares-10",
+      "executor": "wasm-kernel",
+      "entrypoint": "math-kernel",
+      "payload": {
+        "fn": "sum_of_squares",
+        "args": [10]
+      }
+    },
+    {
+      "key": "sum-of-squares-100",
+      "executor": "wasm-kernel",
+      "entrypoint": "math-kernel",
+      "payload": {
+        "fn": "sum_of_squares",
+        "args": [100]
+      }
+    },
+    {
+      "key": "sum-of-squares-1000",
+      "executor": "wasm-kernel",
+      "entrypoint": "math-kernel",
+      "payload": {
+        "fn": "sum_of_squares",
+        "args": [1000]
+      }
+    }
+  ]
+}

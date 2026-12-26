@@ -1,6 +1,13 @@
 import { For, Show, createSignal, createUniqueId, onCleanup } from 'solid-js';
 import type { DeviceCapabilities } from '@tabgrid/protocol';
-import { formatBytes, formatGflops } from '../utils/format';
+import {
+  formatBytes,
+  formatGflops,
+  formatGpuLabel,
+  getNativeGpuBackend,
+  hasAnyGpu,
+  hasNativeGpu
+} from '../utils/format';
 import {
   detectBrowserFamily,
   getResourceEnableGuidance,
@@ -401,19 +408,23 @@ export function HardwareGrid(props: HardwareGridProps) {
           <div class="tg-hw-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {/* GPU */}
             <article
-              class={cardClass('gpu', c().webgpu)}
+              class={cardClass('gpu', hasAnyGpu(c()))}
               data-resource="gpu"
               title={RESOURCE_HINTS.gpu}
               aria-describedby={hintId('gpu')}
             >
               <div class="flex items-center justify-between gap-2">
                 <span class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
-                  <CardIcon kind="gpu" capable={c().webgpu} />
+                  <CardIcon kind="gpu" capable={hasAnyGpu(c())} />
                   <span>GPU</span>
                 </span>
                 <div class="flex flex-wrap items-center justify-end gap-1">
-                  <span class={c().webgpu ? PILL_OK : PILL_MUTED}>
-                    {c().webgpu ? 'WebGPU' : 'Unavailable'}
+                  <span class={hasAnyGpu(c()) ? PILL_OK : PILL_MUTED}>
+                    {c().webgpu
+                      ? 'WebGPU'
+                      : hasNativeGpu(c())
+                        ? (getNativeGpuBackend(c()) ?? 'Native GPU')
+                        : 'Unavailable'}
                   </span>
                   <Show when={c().webgpu && c().shaderF16}>
                     <span class={PILL_ACCENT}>FP16</span>
@@ -422,9 +433,19 @@ export function HardwareGrid(props: HardwareGridProps) {
               </div>
               <div
                 class="truncate text-[15px] font-semibold tracking-tight text-ink tabular-nums leading-snug"
-                title={c().webgpu ? c().gpuRenderer || c().gpuVendor || 'WebGPU Adapter' : 'No WebGPU'}
+                title={
+                  c().webgpu
+                    ? c().gpuRenderer || c().gpuVendor || 'WebGPU Adapter'
+                    : hasNativeGpu(c())
+                      ? formatGpuLabel(c())
+                      : 'No WebGPU'
+                }
               >
-                {c().webgpu ? c().gpuRenderer || c().gpuVendor || 'WebGPU Adapter' : 'No WebGPU'}
+                {c().webgpu
+                  ? c().gpuRenderer || c().gpuVendor || 'WebGPU Adapter'
+                  : hasNativeGpu(c())
+                    ? formatGpuLabel(c())
+                    : 'No WebGPU'}
               </div>
               <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-relaxed text-dim tabular-nums">
                 <span>Vendor: {c().gpuVendor || 'Unknown'}</span>

@@ -7,3 +7,11 @@ coverage/
 .DS_Store
 Thumbs.db
 *.log
+*.tsbuildinfo
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx

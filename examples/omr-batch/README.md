@@ -36,8 +36,8 @@ assets/
     ocr_bundle.js               # optional OCR helper
     serializer.wasm             # optional WASM serializer
     models/
-      uniomr-webgpu-int4.onnx   # ~86 MB, cached once in OPFS per device
-      uniomr-wasm-int8.onnx     # ~141 MB, cached once in OPFS per device
+      omr-model-webgpu-int4.onnx   # ~86 MB, cached once in OPFS per device
+      omr-model-wasm-int8.onnx     # ~141 MB, cached once in OPFS per device
     pages/
       eval/
         page-0001.png

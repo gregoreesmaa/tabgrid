@@ -1147,9 +1147,11 @@ describe('isGpuTask', () => {
     expect(isGpuTask({ executor: 'js-module', requirements: { shaderF16: true } })).toBe(true);
     expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['CUDA'] } })).toBe(true);
     expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['local-gpu'] } })).toBe(true);
-    expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['RTX4080S'] } })).toBe(true);
     expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['Nvidia'] } })).toBe(true);
     expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['gpu'] } })).toBe(true);
+    expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['ROCm'] } })).toBe(true);
+    expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['DirectML'] } })).toBe(true);
+    expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['vulkan'] } })).toBe(true);
   });
 
   it('returns false for CPU-only tasks without GPU executor, flags, or tags', () => {

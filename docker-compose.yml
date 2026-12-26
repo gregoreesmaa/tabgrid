@@ -8,14 +8,24 @@ services:
     restart: unless-stopped
     ports:
       - "8765:8765"
+      # Optional HTTPS port for LAN WebGPU / secure browser contexts:
+      # - "8443:8443"
     environment:
       TABGRID_HOST: "0.0.0.0"
       TABGRID_PORT: "8765"
       TABGRID_DB: "/data/tabgrid.db"
       TABGRID_ASSETS: "/data/assets"
       TABGRID_UI: "/app/packages/ui/dist"
+      # Optional bearer token for API authentication:
+      # TABGRID_AUTH_TOKEN: "change-me"
+      # Optional HTTPS configuration (uncomment port 8443 and ./certs mount below):
+      # TABGRID_HTTPS_PORT: "8443"
+      # TABGRID_TLS_CERT: "/certs/cert.pem"
+      # TABGRID_TLS_KEY: "/certs/key.pem"
     volumes:
       - tabgrid_data:/data
+      # Optional TLS certificates directory for HTTPS:
+      # - ./certs:/certs:ro
     healthcheck:
       test:
         [
@@ -28,6 +38,30 @@ services:
       timeout: 5s
       start_period: 10s
       retries: 3
+
+  # Optional headless Node worker (start with: docker compose --profile worker up -d)
+  tabgrid-worker:
+    image: tabgrid:latest
+    container_name: tabgrid-worker
+    profiles: ["worker"]
+    restart: unless-stopped
+    depends_on:
+      tabgrid:
+        condition: service_healthy
+    environment:
+      # Set to match tabgrid if API auth is enabled:
+      # TABGRID_AUTH_TOKEN: "change-me"
+      NODE_ENV: "production"
+    command:
+      [
+        "node",
+        "packages/coordinator/dist/cli.js",
+        "join",
+        "--url",
+        "http://tabgrid:8765",
+        "--name",
+        "docker-worker"
+      ]
 
 volumes:
   tabgrid_data:

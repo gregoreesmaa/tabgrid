@@ -5,7 +5,14 @@ import type {
   TaskGoalTelemetry,
   TaskRecord
 } from '@tabgrid/protocol';
-import { formatDuration, formatPercent, formatRelativeTime, parseTagsInput } from '../utils/format';
+import {
+  formatDuration,
+  formatGpuLabel,
+  formatPercent,
+  formatRelativeTime,
+  hasNativeGpu,
+  parseTagsInput
+} from '../utils/format';
 import { ThroughputSparkline, type ThroughputSample } from './ThroughputSparkline';
 
 export type { ThroughputSample };
@@ -222,6 +229,8 @@ function formatIdleSummary(caps?: DeviceCapabilities | null): string | null {
   }
   if (caps.webgpu) {
     parts.push(caps.shaderF16 ? 'WebGPU FP16' : 'WebGPU');
+  } else if (hasNativeGpu(caps)) {
+    parts.push(formatGpuLabel(caps, { includeBackend: true }));
   } else {
     parts.push('CPU Mode');
   }

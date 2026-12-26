@@ -151,6 +151,21 @@ describe('probeNodeCapabilities', () => {
     expect(caps.cpuGflops).toBe(0);
     expect(validateCapabilities(caps).ok).toBe(true);
   });
+
+  it('produces repeatable CPU GFLOPS (CV < 20%) across 3 consecutive probeNodeCapabilities calls', () => {
+    const samples = [
+      probeNodeCapabilities({ runBenchmark: true }).cpuGflops ?? 0,
+      probeNodeCapabilities({ runBenchmark: true }).cpuGflops ?? 0,
+      probeNodeCapabilities({ runBenchmark: true }).cpuGflops ?? 0
+    ];
+    for (const s of samples) {
+      expect(s).toBeGreaterThan(0);
+    }
+    const mean = samples.reduce((acc, v) => acc + v, 0) / samples.length;
+    const variance = samples.reduce((acc, v) => acc + (v - mean) ** 2, 0) / samples.length;
+    const cv = Math.sqrt(variance) / mean;
+    expect(cv).toBeLessThan(0.2);
+  });
 });
 
 describe('runTerminalWorker', () => {
@@ -1557,7 +1572,7 @@ describe('NVIDIA CUDA GPU capability detection and display', () => {
 
   it('populates NVIDIA GPU metadata and deduplicated tags without setting webgpu=true', async () => {
     const probed = await probeNodeCapabilitiesAsync({
-      tags: ['telkutaga', 'cuda', 'CUDA'],
+      tags: ['worker-gpu-1', 'cuda', 'CUDA'],
       runBenchmark: false,
       loadWebGpu: async () => null,
       loadOnnxRuntime: async () => null,
@@ -1583,7 +1598,7 @@ describe('NVIDIA CUDA GPU capability detection and display', () => {
     const banner = formatCapabilityBanner({
       url: 'http://127.0.0.1:8765',
       workerId: 'wrk-4080',
-      workerName: 'telkutaga-rtx4080s',
+      workerName: 'workstation-1',
       concurrency: 1,
       caps: probed.capabilities
     });
@@ -1593,7 +1608,7 @@ describe('NVIDIA CUDA GPU capability detection and display', () => {
     const table = formatNodesTable([
       {
         id: 'wrk-4080',
-        name: 'telkutaga-rtx4080s',
+        name: 'workstation-1',
         status: 'online',
         capabilities: probed.capabilities,
         activeTasks: 0,

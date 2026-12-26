@@ -1825,7 +1825,7 @@ describe('GridStore', () => {
         id: 'w-hybrid',
         capabilities: makeCaps({
           webgpu: true,
-          tags: ['telkutaga', 'rtx4080s', 'cuda', 'local-gpu', 'cpu-pool']
+          tags: ['worker-gpu-1', 'cuda', 'local-gpu', 'cpu-pool']
         })
       });
 

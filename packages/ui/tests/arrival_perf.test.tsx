@@ -1,5 +1,7 @@
+/// <reference types="node" />
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@solidjs/testing-library';
 import { createEffect, createRoot, createSignal } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -65,9 +67,13 @@ function makeJob(id: string, completedTasks = 0, totalTasks = 24): JobRecord {
     id,
     name: `job-${id}`,
     status: completedTasks >= totalTasks ? 'completed' : 'running',
+    priority: 0,
     totalTasks,
+    pendingTasks: Math.max(0, totalTasks - completedTasks),
+    leasedTasks: 0,
     completedTasks,
     failedTasks: 0,
+    cancelledTasks: 0,
     createdAt: Date.now(),
     updatedAt: Date.now()
   };
@@ -200,13 +206,15 @@ describe('Task-arrival UI freeze & burst regression tests', () => {
       setCompletedCount(5);
       setAvgDurationMs(42);
       setTelemetry({
-        timestamp: Date.now(),
+        sampledAt: Date.now(),
         networkRttMs: 14,
         heapUsedMb: 48,
         heapTotalMb: 128,
         cpuLoadPct: 22,
         activeLanes: 8,
         maxLanes: 8,
+        tasksPerMin: 18,
+        avgTaskMs: 42,
         connectionState: 'connected'
       });
       setSamples([
@@ -261,8 +269,20 @@ describe('Task-arrival UI freeze & burst regression tests', () => {
 
     let emitSse: ((ev: GridEvent) => void) | null = null;
     vi.spyOn(GridClient.prototype, 'getSnapshot').mockResolvedValue({
+      stats: {
+        onlineWorkers: 0,
+        busyWorkers: 0,
+        totalJobs: 0,
+        activeJobs: 0,
+        pendingTasks: 0,
+        leasedTasks: 0,
+        completedTasks: 0,
+        failedTasks: 0,
+        cancelledTasks: 0
+      },
       workers: [],
       jobs: [],
+      recentTasks: [],
       timestamp: Date.now(),
       buildVersion: 'test-v1'
     });
