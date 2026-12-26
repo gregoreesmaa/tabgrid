@@ -1,6 +1,9 @@
 import type {
   RunnerPerformanceTelemetry,
   TaskGoalTelemetry,
+  WorkerLogEntry,
+  WorkerLogLevel,
+  WorkerLogStream
 } from '@tabgrid/protocol';
 
 export interface TelemetrySample {
@@ -62,6 +65,7 @@ export interface GoalProgressUpdate {
   progress?: number;
   stage?: string;
   message?: string;
+  metrics?: Record<string, number>;
 }
 
 export interface TelemetryTrackerOptions {
@@ -453,6 +457,7 @@ export class GoalProgressTracker {
   private unitLabel: string | undefined;
   private stage: string | undefined;
   private message: string | undefined;
+  private metrics: Record<string, number> | undefined;
   private lastProgress = 0;
 
   constructor(opts: GoalProgressTrackerOptions = {}) {
@@ -482,6 +487,23 @@ export class GoalProgressTracker {
     }
     if (input.message !== undefined) {
       this.message = input.message;
+    }
+    if (input.metrics !== undefined) {
+      const nextMetrics: Record<string, number> = { ...(this.metrics ?? {}) };
+      for (const [k, v] of Object.entries(input.metrics)) {
+        if (
+          k !== '__proto__' &&
+          k !== 'constructor' &&
+          k !== 'prototype' &&
+          typeof v === 'number' &&
+          Number.isFinite(v)
+        ) {
+          nextMetrics[k] = v;
+        }
+      }
+      if (Object.keys(nextMetrics).length > 0) {
+        this.metrics = nextMetrics;
+      }
     }
 
     let progress = this.lastProgress;
@@ -548,6 +570,9 @@ export class GoalProgressTracker {
     if (this.message !== undefined) {
       goal.message = this.message;
     }
+    if (this.metrics !== undefined) {
+      goal.metrics = { ...this.metrics };
+    }
     return goal;
   }
 
@@ -561,6 +586,104 @@ export class GoalProgressTracker {
     this.unitsTotal = undefined;
     this.stage = undefined;
     this.message = undefined;
+    this.metrics = undefined;
     this.lastProgress = 0;
+  }
+}
+
+export interface WorkerLogRingBufferOptions {
+  maxLines?: number;
+  maxBytes?: number;
+  maxLineChars?: number;
+  now?: () => number;
+}
+
+/**
+ * Lightweight bounded in-memory ring buffer retaining recent worker logs
+ * (~200 lines / ~16 KB by default) for zero-overhead on-demand inspection.
+ */
+export class WorkerLogRingBuffer {
+  private readonly maxLines: number;
+  private readonly maxBytes: number;
+  private readonly maxLineChars: number;
+  private readonly now: () => number;
+  private readonly entries: Array<{ entry: WorkerLogEntry; bytes: number }> = [];
+  private totalBytes = 0;
+
+  constructor(opts: WorkerLogRingBufferOptions = {}) {
+    this.maxLines = Math.max(1, Math.floor(opts.maxLines ?? 200));
+    this.maxBytes = Math.max(256, Math.floor(opts.maxBytes ?? 16_384));
+    this.maxLineChars = Math.max(128, Math.floor(opts.maxLineChars ?? 2_048));
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  push(input: {
+    ts?: number;
+    stream: WorkerLogStream;
+    level?: WorkerLogLevel;
+    line: string;
+    taskId?: string;
+  }): void {
+    const rawLine = typeof input.line === 'string' ? input.line : String(input.line ?? '');
+    const normalized = rawLine.replace(/\r?\n$/, '');
+    if (normalized.length === 0) {
+      return;
+    }
+    const line =
+      normalized.length > this.maxLineChars
+        ? normalized.slice(0, this.maxLineChars)
+        : normalized;
+    const entry: WorkerLogEntry = {
+      ts: typeof input.ts === 'number' && Number.isFinite(input.ts) ? input.ts : this.now(),
+      stream: input.stream,
+      level: input.level ?? 'info',
+      line,
+      ...(input.taskId ? { taskId: input.taskId } : {})
+    };
+    const bytes = line.length * 2 + 64;
+    this.entries.push({ entry, bytes });
+    this.totalBytes += bytes;
+
+    while (
+      this.entries.length > this.maxLines ||
+      (this.totalBytes > this.maxBytes && this.entries.length > 1)
+    ) {
+      const removed = this.entries.shift();
+      if (removed) {
+        this.totalBytes -= removed.bytes;
+      }
+    }
+  }
+
+  getEntries(taskId?: string): WorkerLogEntry[] {
+    if (!taskId) {
+      return this.entries.map((item) => ({ ...item.entry }));
+    }
+    return this.entries
+      .filter((item) => item.entry.taskId === taskId)
+      .map((item) => ({ ...item.entry }));
+  }
+
+  getStreamTail(stream: WorkerLogStream, taskId?: string): string {
+    const lines: string[] = [];
+    for (const item of this.entries) {
+      if (item.entry.stream !== stream) {
+        continue;
+      }
+      if (taskId && item.entry.taskId !== taskId) {
+        continue;
+      }
+      lines.push(item.entry.line);
+    }
+    return lines.join('\n');
+  }
+
+  get size(): number {
+    return this.entries.length;
+  }
+
+  clear(): void {
+    this.entries.length = 0;
+    this.totalBytes = 0;
   }
 }

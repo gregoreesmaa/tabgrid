@@ -4,6 +4,9 @@ import type {
   DiagnosticCategory,
   ExecutorKind,
   JobSpec,
+  LiveChildProcessVitals,
+  LiveGpuVitals,
+  LiveTaskLogSnapshot,
   MlFramework,
   NativeGpuBackend,
   ProgressUpdate,
@@ -14,7 +17,12 @@ import type {
   TaskRequirements,
   TaskResultSubmission,
   TaskSpec,
+  TelemetryPullResponse,
   ValidationResult,
+  WorkerLiveTelemetrySnapshot,
+  WorkerLogEntry,
+  WorkerLogLevel,
+  WorkerLogStream,
   WorkerReloadRequest
 } from './types.js';
 
@@ -877,6 +885,177 @@ export function validateCheckpointSubmission(
   return ok(out);
 }
 
+const VALID_LOG_STREAMS: ReadonlySet<string> = new Set<WorkerLogStream>([
+  'stdout',
+  'stderr',
+  'console',
+  'progress',
+  'goal',
+  'system'
+]);
+
+const VALID_LOG_LEVELS: ReadonlySet<string> = new Set<WorkerLogLevel>([
+  'info',
+  'warn',
+  'error'
+]);
+
+const MAX_LIVE_LOG_ENTRIES = 500;
+const MAX_LIVE_LOG_LINE_LEN = 4096;
+const MAX_LIVE_TAIL_LEN = 65_536;
+
+function validateNumericMetricsMap(
+  value: unknown,
+  field: string
+): ValidationResult<Record<string, number>> {
+  if (!isRecord(value)) {
+    return err(`${field} must be an object`);
+  }
+  const entries = Object.entries(value);
+  if (entries.length > MAX_METRICS_KEYS) {
+    return err(`${field} must not exceed ${MAX_METRICS_KEYS} entries`);
+  }
+  const metrics: Record<string, number> = {};
+  for (const [k, v] of entries) {
+    if (FORBIDDEN_METRIC_KEYS.has(k)) {
+      return err(`${field} key "${k}" is forbidden`);
+    }
+    if (!isFiniteNumber(v)) {
+      return err(`${field}.${k} must be a finite number`);
+    }
+    metrics[k] = v;
+  }
+  return ok(metrics);
+}
+
+function validateLiveGpuVitals(
+  input: unknown,
+  field: string
+): ValidationResult<LiveGpuVitals> {
+  if (!isRecord(input)) {
+    return err(`${field} must be an object`);
+  }
+  if (!isNonEmptyString(input.backend)) {
+    return err(`${field}.backend must be a non-empty string`);
+  }
+  const out: LiveGpuVitals = {
+    backend: input.backend.trim()
+  };
+  if (input.name !== undefined) {
+    if (typeof input.name !== 'string') {
+      return err(`${field}.name must be a string`);
+    }
+    out.name = input.name.trim();
+  }
+  if (input.gpuUtilPct !== undefined) {
+    if (!isFiniteNumber(input.gpuUtilPct) || input.gpuUtilPct < 0 || input.gpuUtilPct > 100) {
+      return err(`${field}.gpuUtilPct must be a finite number between 0 and 100`);
+    }
+    out.gpuUtilPct = input.gpuUtilPct;
+  }
+  for (const numKey of ['vramUsedMb', 'vramTotalMb', 'unifiedMemoryMb'] as const) {
+    if (input[numKey] !== undefined) {
+      if (!isFiniteNumber(input[numKey]) || input[numKey] < 0) {
+        return err(`${field}.${numKey} must be a non-negative finite number`);
+      }
+      out[numKey] = input[numKey];
+    }
+  }
+  if (input.memoryPressure !== undefined) {
+    if (typeof input.memoryPressure !== 'string') {
+      return err(`${field}.memoryPressure must be a string`);
+    }
+    out.memoryPressure = input.memoryPressure.trim();
+  }
+  return ok(out);
+}
+
+function validateLiveChildProcessVitals(
+  input: unknown,
+  field: string
+): ValidationResult<LiveChildProcessVitals> {
+  if (!isRecord(input)) {
+    return err(`${field} must be an object`);
+  }
+  const out: LiveChildProcessVitals = {};
+  if (input.pid !== undefined) {
+    if (!isFiniteNumber(input.pid) || !Number.isSafeInteger(input.pid) || input.pid < 1) {
+      return err(`${field}.pid must be a positive safe integer`);
+    }
+    out.pid = input.pid;
+  }
+  if (input.command !== undefined) {
+    if (typeof input.command !== 'string') {
+      return err(`${field}.command must be a string`);
+    }
+    out.command = input.command;
+  }
+  for (const numKey of ['rssMb', 'cpuPct'] as const) {
+    if (input[numKey] !== undefined) {
+      if (!isFiniteNumber(input[numKey]) || input[numKey] < 0) {
+        return err(`${field}.${numKey} must be a non-negative finite number`);
+      }
+      out[numKey] = input[numKey];
+    }
+  }
+  return ok(out);
+}
+
+function validateWorkerLogEntries(
+  input: unknown,
+  field: string
+): ValidationResult<WorkerLogEntry[]> {
+  if (!Array.isArray(input)) {
+    return err(`${field} must be an array`);
+  }
+  if (input.length > MAX_LIVE_LOG_ENTRIES) {
+    return err(`${field} must not exceed ${MAX_LIVE_LOG_ENTRIES} entries`);
+  }
+  const out: WorkerLogEntry[] = [];
+  for (let i = 0; i < input.length; i++) {
+    const item = input[i];
+    if (!isRecord(item)) {
+      return err(`${field}[${i}] must be an object`);
+    }
+    if (!isFiniteNumber(item.ts) || item.ts < 0) {
+      return err(`${field}[${i}].ts must be a non-negative finite number`);
+    }
+    if (typeof item.stream !== 'string' || !VALID_LOG_STREAMS.has(item.stream)) {
+      return err(
+        `${field}[${i}].stream must be one of: ${Array.from(VALID_LOG_STREAMS).join(', ')}`
+      );
+    }
+    if (typeof item.level !== 'string' || !VALID_LOG_LEVELS.has(item.level)) {
+      return err(
+        `${field}[${i}].level must be one of: ${Array.from(VALID_LOG_LEVELS).join(', ')}`
+      );
+    }
+    if (typeof item.line !== 'string') {
+      return err(`${field}[${i}].line must be a string`);
+    }
+    const line =
+      item.line.length > MAX_LIVE_LOG_LINE_LEN
+        ? item.line.slice(0, MAX_LIVE_LOG_LINE_LEN)
+        : item.line;
+    const entry: WorkerLogEntry = {
+      ts: item.ts,
+      stream: item.stream as WorkerLogStream,
+      level: item.level as WorkerLogLevel,
+      line
+    };
+    if (item.taskId !== undefined) {
+      if (typeof item.taskId !== 'string') {
+        return err(`${field}[${i}].taskId must be a string`);
+      }
+      if (item.taskId.trim().length > 0) {
+        entry.taskId = item.taskId.trim();
+      }
+    }
+    out.push(entry);
+  }
+  return ok(out);
+}
+
 /**
  * Validates a worker runner performance telemetry payload.
  */
@@ -941,6 +1120,7 @@ export function validateRunnerTelemetry(
   for (const numKey of [
     'heapUsedMb',
     'heapTotalMb',
+    'rssMb',
     'p95TaskMs',
     'networkRttMs'
   ] as const) {
@@ -968,6 +1148,25 @@ export function validateRunnerTelemetry(
       return err('telemetry.batteryCharging must be a boolean');
     }
     out.batteryCharging = input.batteryCharging;
+  }
+
+  if (input.gpu !== undefined) {
+    const gpuRes = validateLiveGpuVitals(input.gpu, 'telemetry.gpu');
+    if (!gpuRes.ok) {
+      return gpuRes;
+    }
+    out.gpu = gpuRes.value;
+  }
+
+  if (input.childProcess !== undefined) {
+    const childRes = validateLiveChildProcessVitals(
+      input.childProcess,
+      'telemetry.childProcess'
+    );
+    if (!childRes.ok) {
+      return childRes;
+    }
+    out.childProcess = childRes.value;
   }
 
   return ok(out);
@@ -1017,7 +1216,153 @@ export function validateTaskGoalTelemetry(
     }
   }
 
+  if (input.metrics !== undefined) {
+    const metricsRes = validateNumericMetricsMap(input.metrics, 'goal.metrics');
+    if (!metricsRes.ok) {
+      return metricsRes;
+    }
+    out.metrics = metricsRes.value;
+  }
+
   return ok(out);
+}
+
+/**
+ * Validates an on-demand worker live telemetry pull response payload.
+ */
+export function validateTelemetryPullResponse(
+  input: unknown
+): ValidationResult<TelemetryPullResponse> {
+  if (!isRecord(input)) {
+    return err('telemetry pull response must be an object');
+  }
+  if (!isNonEmptyString(input.requestId)) {
+    return err('telemetryPullResponse.requestId must be a non-empty string');
+  }
+  if (!isNonEmptyString(input.workerId)) {
+    return err('telemetryPullResponse.workerId must be a non-empty string');
+  }
+  if (!isRecord(input.snapshot)) {
+    return err('telemetryPullResponse.snapshot must be an object');
+  }
+
+  const snap = input.snapshot;
+  if (!isNonEmptyString(snap.workerId)) {
+    return err('snapshot.workerId must be a non-empty string');
+  }
+  if (!isFiniteNumber(snap.sampledAt) || snap.sampledAt < 0) {
+    return err('snapshot.sampledAt must be a non-negative finite number');
+  }
+  const vitalsRes = validateRunnerTelemetry(snap.vitals);
+  if (!vitalsRes.ok) {
+    return vitalsRes;
+  }
+  const logsRes = validateWorkerLogEntries(snap.logs, 'snapshot.logs');
+  if (!logsRes.ok) {
+    return logsRes;
+  }
+
+  const outSnap: WorkerLiveTelemetrySnapshot = {
+    workerId: snap.workerId.trim(),
+    sampledAt: snap.sampledAt,
+    vitals: vitalsRes.value,
+    logs: logsRes.value
+  };
+
+  if (snap.activeTaskId !== undefined) {
+    if (typeof snap.activeTaskId !== 'string') {
+      return err('snapshot.activeTaskId must be a string');
+    }
+    if (snap.activeTaskId.trim().length > 0) {
+      outSnap.activeTaskId = snap.activeTaskId.trim();
+    }
+  }
+
+  for (const tailKey of ['stdoutTail', 'stderrTail'] as const) {
+    if (snap[tailKey] !== undefined) {
+      if (typeof snap[tailKey] !== 'string') {
+        return err(`snapshot.${tailKey} must be a string`);
+      }
+      const val = snap[tailKey] as string;
+      outSnap[tailKey] = val.length > MAX_LIVE_TAIL_LEN ? val.slice(-MAX_LIVE_TAIL_LEN) : val;
+    }
+  }
+
+  if (snap.metrics !== undefined) {
+    const metricsRes = validateNumericMetricsMap(snap.metrics, 'snapshot.metrics');
+    if (!metricsRes.ok) {
+      return metricsRes;
+    }
+    outSnap.metrics = metricsRes.value;
+  }
+
+  if (snap.goal !== undefined) {
+    const goalRes = validateTaskGoalTelemetry(snap.goal);
+    if (!goalRes.ok) {
+      return goalRes;
+    }
+    outSnap.goal = goalRes.value;
+  }
+
+  if (snap.taskLogs !== undefined) {
+    if (!isRecord(snap.taskLogs)) {
+      return err('snapshot.taskLogs must be an object');
+    }
+    const taskLogs: Record<string, LiveTaskLogSnapshot> = {};
+    for (const [taskKey, rawTaskLog] of Object.entries(snap.taskLogs)) {
+      if (FORBIDDEN_METRIC_KEYS.has(taskKey)) {
+        return err(`snapshot.taskLogs key "${taskKey}" is forbidden`);
+      }
+      if (!isRecord(rawTaskLog)) {
+        return err(`snapshot.taskLogs.${taskKey} must be an object`);
+      }
+      const tLogsRes = validateWorkerLogEntries(
+        rawTaskLog.logs ?? [],
+        `snapshot.taskLogs.${taskKey}.logs`
+      );
+      if (!tLogsRes.ok) {
+        return tLogsRes;
+      }
+      const entry: LiveTaskLogSnapshot = {
+        taskId: isNonEmptyString(rawTaskLog.taskId) ? rawTaskLog.taskId.trim() : taskKey,
+        logs: tLogsRes.value
+      };
+      for (const tailKey of ['stdoutTail', 'stderrTail'] as const) {
+        if (rawTaskLog[tailKey] !== undefined) {
+          if (typeof rawTaskLog[tailKey] !== 'string') {
+            return err(`snapshot.taskLogs.${taskKey}.${tailKey} must be a string`);
+          }
+          const val = rawTaskLog[tailKey] as string;
+          entry[tailKey] = val.length > MAX_LIVE_TAIL_LEN ? val.slice(-MAX_LIVE_TAIL_LEN) : val;
+        }
+      }
+      if (rawTaskLog.metrics !== undefined) {
+        const mRes = validateNumericMetricsMap(
+          rawTaskLog.metrics,
+          `snapshot.taskLogs.${taskKey}.metrics`
+        );
+        if (!mRes.ok) {
+          return mRes;
+        }
+        entry.metrics = mRes.value;
+      }
+      if (rawTaskLog.goal !== undefined) {
+        const gRes = validateTaskGoalTelemetry(rawTaskLog.goal);
+        if (!gRes.ok) {
+          return gRes;
+        }
+        entry.goal = gRes.value;
+      }
+      taskLogs[taskKey] = entry;
+    }
+    outSnap.taskLogs = taskLogs;
+  }
+
+  return ok({
+    requestId: input.requestId.trim(),
+    workerId: input.workerId.trim(),
+    snapshot: outSnap
+  });
 }
 
 /**

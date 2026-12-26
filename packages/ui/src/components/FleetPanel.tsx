@@ -11,11 +11,14 @@ import {
   hasNativeGpu
 } from '../utils/format';
 import { FleetRadar } from './FleetRadar';
+import { LiveTelemetryDrawer, type LiveInspectTarget } from './LiveTelemetryDrawer';
 
 export interface FleetPanelProps {
   workers: WorkerRecord[];
   localWorkerId: string | null;
   connected: boolean;
+  coordinatorUrl?: string;
+  authToken?: string;
   onRemoveOfflineWorker?: (workerId: string) => void | Promise<unknown>;
   onPruneOfflineWorkers?: () => void | Promise<unknown>;
 }
@@ -296,6 +299,7 @@ function initialRadarOpen(): boolean {
 
 export function FleetPanel(props: FleetPanelProps) {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
+  const [inspectedTarget, setInspectedTarget] = createSignal<LiveInspectTarget | null>(null);
   const [radarOpen, setRadarOpen] = createSignal<boolean>(initialRadarOpen());
   const [offlineOpen, setOfflineOpen] = createSignal<boolean>(false);
   const [dismissedOfflineIds, setDismissedOfflineIds] = createSignal<ReadonlySet<string>>(new Set());
@@ -594,7 +598,7 @@ export function FleetPanel(props: FleetPanelProps) {
           <span class="text-sm font-semibold tabular-nums text-ink">{summary().gpuNodes}</span>
         </div>
         <div
-          class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent"
+          class="flex min-w-0 flex-1 flex-col justify-center gap-0.5 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent"
           title={
             summary().totalGflops > 0
               ? `CPU ${summary().totalCpuGflops > 0 ? formatGflops(summary().totalCpuGflops) : '0 GFLOPS'} + GPU ${summary().totalGpuGflops > 0 ? formatGflops(summary().totalGpuGflops) : '0 GFLOPS'}`
@@ -602,10 +606,17 @@ export function FleetPanel(props: FleetPanelProps) {
           }
           data-testid="fleet-total-gflops"
         >
-          <span class="text-[11px] font-medium text-muted">Total GFLOPS</span>
-          <span class="text-sm font-semibold tabular-nums text-ink">
-            {summary().totalGflops > 0 ? formatGflops(summary().totalGflops) : '0 GFLOPS'}
-          </span>
+          <div class="flex items-baseline justify-between gap-2">
+            <span class="text-[11px] font-medium text-muted">Total GFLOPS</span>
+            <span class="text-sm font-semibold tabular-nums text-ink">
+              {summary().totalGflops > 0 ? formatGflops(summary().totalGflops) : '0 GFLOPS'}
+            </span>
+          </div>
+          <Show when={summary().totalGpuGflops > 0}>
+            <div class="text-right text-[10px] tabular-nums text-dim" data-testid="fleet-gflops-breakdown">
+              {`${summary().totalGpuGflops > 0 ? formatGflops(summary().totalGpuGflops) : '0 GFLOPS'} GPU · ${summary().totalCpuGflops > 0 ? formatGflops(summary().totalCpuGflops) : '0 GFLOPS'} CPU`}
+            </div>
+          </Show>
         </div>
         <div class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">Total Disk</span>
@@ -815,15 +826,6 @@ export function FleetPanel(props: FleetPanelProps) {
                                   </span>
                                 </Show>
 
-                                <Show when={caps().gpuGflops && caps().gpuGflops! > 0}>
-                                  <span
-                                    class="text-[11px] font-medium tabular-nums text-muted"
-                                    title={`GPU ${formatGflops(caps().gpuGflops)}${caps().cpuGflops && caps().cpuGflops! > 0 ? ` · CPU ${formatGflops(caps().cpuGflops)}` : ''}`}
-                                  >
-                                    {formatGflops(caps().gpuGflops)}
-                                  </span>
-                                </Show>
-
                                 <Show when={caps().commandExec === true}>
                                   <span
                                     class="inline-flex shrink-0 items-center rounded-full border border-amber-500/35 bg-amber-500/[0.10] px-1.5 py-px text-[10px] font-medium text-amber-300 light:text-amber-700"
@@ -872,7 +874,25 @@ export function FleetPanel(props: FleetPanelProps) {
                                   </span>
                                 </Show>
                                 <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
-                                <span>CPU {formatGflops(caps().cpuGflops)}</span>
+                                <span data-testid="worker-cpu-flops">
+                                  {typeof caps().cpuGflops === 'number' && Number.isFinite(caps().cpuGflops) && caps().cpuGflops! > 0
+                                    ? `${formatGflops(caps().cpuGflops)} CPU`
+                                    : 'N/A CPU'}
+                                </span>
+                                <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
+                                <span
+                                  data-testid="worker-gpu-flops"
+                                  class={
+                                    typeof caps().gpuGflops === 'number' && Number.isFinite(caps().gpuGflops) && caps().gpuGflops! > 0
+                                      ? 'inline-flex items-center rounded border border-indigo-500/25 bg-indigo-500/[0.08] px-1.5 py-px text-[10px] font-semibold tabular-nums text-indigo-300 light:text-indigo-700'
+                                      : 'text-dim'
+                                  }
+                                  title={`GPU ${typeof caps().gpuGflops === 'number' && Number.isFinite(caps().gpuGflops) && caps().gpuGflops! > 0 ? formatGflops(caps().gpuGflops) : '0 GFLOPS'}${caps().cpuGflops && caps().cpuGflops! > 0 ? ` · CPU ${formatGflops(caps().cpuGflops)}` : ''}`}
+                                >
+                                  {typeof caps().gpuGflops === 'number' && Number.isFinite(caps().gpuGflops) && caps().gpuGflops! > 0
+                                    ? `${formatGflops(caps().gpuGflops)} GPU`
+                                    : '0 GFLOPS GPU'}
+                                </span>
                               </div>
 
                               <Show when={caps().tags.length > 0}>
@@ -899,23 +919,48 @@ export function FleetPanel(props: FleetPanelProps) {
                           </td>
 
                           <td class="col-span-2 row-start-4 border-t border-border/60 pt-2.5 text-left text-[11px] tabular-nums md:col-span-1 md:row-start-auto md:table-cell md:border-0 md:px-4 md:py-3.5 md:text-left md:align-top md:whitespace-nowrap">
-                            <Show
-                              when={telBits().length > 0 || goalLabel() !== null}
-                              fallback={<span class="text-dim">-</span>}
-                            >
-                              <div class="flex flex-wrap items-center justify-start gap-1.5 md:flex-col md:items-start md:gap-1">
-                                <For each={telBits()}>
-                                  {(bit) => <span class="text-muted">{bit}</span>}
-                                </For>
-                                <Show when={goalLabel()}>
-                                  {(label) => (
-                                    <span class="inline-flex items-center rounded-md border border-indigo-500/25 bg-indigo-500/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 light:text-indigo-700">
-                                      {label()}
-                                    </span>
-                                  )}
-                                </Show>
-                              </div>
-                            </Show>
+                            <div class="flex flex-wrap items-center justify-between gap-2 md:flex-col md:items-start md:gap-1.5">
+                              <Show
+                                when={telBits().length > 0 || goalLabel() !== null}
+                                fallback={<span class="text-dim">-</span>}
+                              >
+                                <div class="flex flex-wrap items-center justify-start gap-1.5 md:flex-col md:items-start md:gap-1">
+                                  <For each={telBits()}>
+                                    {(bit) => <span class="text-muted">{bit}</span>}
+                                  </For>
+                                  <Show when={goalLabel()}>
+                                    {(label) => (
+                                      <span class="inline-flex items-center rounded-md border border-indigo-500/25 bg-indigo-500/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 light:text-indigo-700">
+                                        {label()}
+                                      </span>
+                                    )}
+                                  </Show>
+                                </div>
+                              </Show>
+                              <Show when={worker().status !== 'offline'}>
+                                <button
+                                  type="button"
+                                  class="cursor-pointer rounded-md border border-border bg-surface px-2 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink"
+                                  data-testid="inspect-worker-btn"
+                                  aria-label={`Inspect live telemetry for ${worker().name || workerId}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const current = inspectedTarget();
+                                    if (current?.kind === 'worker' && current.workerId === workerId) {
+                                      setInspectedTarget(null);
+                                    } else {
+                                      setInspectedTarget({
+                                        kind: 'worker',
+                                        workerId,
+                                        workerName: worker().name || workerId
+                                      });
+                                    }
+                                  }}
+                                >
+                                  Inspect
+                                </button>
+                              </Show>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -926,6 +971,13 @@ export function FleetPanel(props: FleetPanelProps) {
             </tbody>
           </table>
         </div>
+
+        <LiveTelemetryDrawer
+          target={inspectedTarget()}
+          coordinatorUrl={props.coordinatorUrl}
+          authToken={props.authToken}
+          onClose={() => setInspectedTarget(null)}
+        />
       </Show>
 
       <Show when={offlineWorkers().length > 0}>

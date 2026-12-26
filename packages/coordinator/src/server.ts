@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
@@ -15,11 +15,15 @@ import {
   validateTaskFailure,
   validateTaskGoalTelemetry,
   validateTaskSubmission,
+  validateTelemetryPullResponse,
   validateWorkerReloadRequest,
   type ClusterSnapshot,
   type GridEvent,
   type JobStatus,
+  type TaskLiveLogsResponse,
   type TaskRecord,
+  type WorkerLiveTelemetrySnapshot,
+  type WorkerLogEntry,
   type WorkerRecord,
   type WorkerReloadResponse
 } from '@tabgrid/protocol';
@@ -63,6 +67,8 @@ export interface CoordinatorServerOptions {
   trustProxy?: boolean;
   /** Optional TLS configuration to serve HTTPS alongside HTTP. */
   tls?: CoordinatorTlsOptions;
+  /** Default timeout in ms for on-demand worker telemetry/log pull requests (default 5000). */
+  telemetryPullTimeoutMs?: number;
 }
 
 export interface CoordinatorServer {
@@ -77,6 +83,7 @@ export interface CoordinatorServer {
 
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_REAPER_INTERVAL_MS = 5_000;
+const DEFAULT_TELEMETRY_PULL_TIMEOUT_MS = 5_000;
 const MAX_SNAPSHOT_BLOB_BYTES = 4_096;
 const ALLOWED_DIAGNOSTIC_SOURCES = new Set([
   'ui',
@@ -627,11 +634,17 @@ function getAllowedMethodsForApiPath(pathname: string): string[] | null {
   if (/^\/api\/workers\/[^/]+\/telemetry$/.test(pathname)) {
     return ['GET'];
   }
+  if (/^\/api\/workers\/[^/]+\/telemetry\/live$/.test(pathname)) {
+    return ['GET', 'POST'];
+  }
   if (/^\/api\/workers\/[^/]+\/(heartbeat|offline|claim)$/.test(pathname)) {
     return ['POST'];
   }
   if (/^\/api\/workers\/[^/]+$/.test(pathname)) {
     return ['DELETE'];
+  }
+  if (/^\/api\/tasks\/[^/]+\/logs\/live$/.test(pathname)) {
+    return ['GET'];
   }
   if (/^\/api\/tasks\/[^/]+\/(complete|fail|checkpoint)$/.test(pathname)) {
     return ['POST'];
@@ -810,6 +823,79 @@ function recordHttp5xxDiagnostic(
   }
 }
 
+function extractCompletedTaskLogs(task: TaskRecord): {
+  stdoutTail: string;
+  stderrTail: string;
+  logs: WorkerLogEntry[];
+  metrics?: Record<string, number>;
+} {
+  const resultObj = isRecord(task.result) ? task.result : undefined;
+  const stdoutTail =
+    typeof resultObj?.stdoutTail === 'string' ? resultObj.stdoutTail : '';
+  const stderrTail =
+    typeof resultObj?.stderrTail === 'string' ? resultObj.stderrTail : '';
+
+  const rawMetrics = isRecord(resultObj?.lastMetrics)
+    ? resultObj.lastMetrics
+    : isRecord(resultObj?.metrics)
+      ? resultObj.metrics
+      : task.goal?.metrics;
+  let metrics: Record<string, number> | undefined;
+  if (rawMetrics) {
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rawMetrics)) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        out[k] = v;
+      }
+    }
+    if (Object.keys(out).length > 0) {
+      metrics = out;
+    }
+  }
+
+  const ts = task.finishedAt ?? task.updatedAt;
+  const logs: WorkerLogEntry[] = [];
+  if (stdoutTail) {
+    for (const line of stdoutTail.split(/\r?\n/)) {
+      if (line.length > 0) {
+        logs.push({ ts, stream: 'stdout', level: 'info', line, taskId: task.id });
+      }
+    }
+  }
+  if (stderrTail) {
+    for (const line of stderrTail.split(/\r?\n/)) {
+      if (line.length > 0) {
+        logs.push({ ts, stream: 'stderr', level: 'info', line, taskId: task.id });
+      }
+    }
+  }
+  if (logs.length === 0 && task.progressMessage) {
+    logs.push({
+      ts,
+      stream: 'progress',
+      level: 'info',
+      line: task.progressMessage,
+      taskId: task.id
+    });
+  }
+  if (task.error) {
+    logs.push({
+      ts,
+      stream: 'system',
+      level: 'error',
+      line: task.error,
+      taskId: task.id
+    });
+  }
+
+  return {
+    stdoutTail,
+    stderrTail,
+    logs,
+    ...(metrics !== undefined ? { metrics } : {})
+  };
+}
+
 /**
  * Creates the TabGrid HTTP/SSE coordinator server with REST API, static asset
  * serving, and optional SPA UI hosting.
@@ -830,7 +916,8 @@ export function createCoordinatorServer(
     sseMaxClients,
     sseMaxBufferedBytes,
     trustProxy = false,
-    tls
+    tls,
+    telemetryPullTimeoutMs = DEFAULT_TELEMETRY_PULL_TIMEOUT_MS
   } = opts;
 
   const expectedAuthTokenBuf =
@@ -859,6 +946,22 @@ export function createCoordinatorServer(
   let starting = false;
   let stopping = false;
   let stopGeneration = 0;
+
+  interface PendingTelemetryPull {
+    workerId: string;
+    resolve: (snapshot: WorkerLiveTelemetrySnapshot) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }
+  const pendingTelemetryPulls = new Map<string, PendingTelemetryPull>();
+
+  const clearPendingTelemetryPulls = (reason: string): void => {
+    for (const [requestId, pending] of pendingTelemetryPulls.entries()) {
+      clearTimeout(pending.timer);
+      pendingTelemetryPulls.delete(requestId);
+      pending.reject(new HttpError(503, reason));
+    }
+  };
 
   const getBuildVersion = async (): Promise<string> => {
     if (!uiDistDir) {
@@ -909,6 +1012,58 @@ export function createCoordinatorServer(
 
   const emit = (event: GridEvent): void => {
     broker.broadcast(sanitizeEventForPublic(event));
+  };
+
+  const pullWorkerLiveTelemetry = (
+    workerId: string,
+    pullOpts?: { taskId?: string; timeoutMs?: number }
+  ): Promise<WorkerLiveTelemetrySnapshot> => {
+    const worker = store.getWorker(workerId);
+    if (!worker) {
+      return Promise.reject(new HttpError(404, `Worker "${workerId}" not found`));
+    }
+    if (worker.status === 'offline') {
+      return Promise.reject(new HttpError(409, `Worker "${workerId}" is offline`));
+    }
+
+    const rawTimeout = pullOpts?.timeoutMs ?? telemetryPullTimeoutMs;
+    const timeoutMs = Number.isFinite(rawTimeout)
+      ? Math.max(100, Math.min(30_000, Math.floor(rawTimeout)))
+      : DEFAULT_TELEMETRY_PULL_TIMEOUT_MS;
+
+    const requestId = randomUUID();
+    const requestedAt = Date.now();
+
+    return new Promise<WorkerLiveTelemetrySnapshot>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingTelemetryPulls.delete(requestId);
+        reject(
+          new HttpError(
+            504,
+            `Timed out waiting for live telemetry from worker "${workerId}"`
+          )
+        );
+      }, timeoutMs);
+      timer.unref?.();
+
+      pendingTelemetryPulls.set(requestId, {
+        workerId,
+        resolve,
+        reject,
+        timer
+      });
+
+      emit({
+        type: 'worker.telemetry_pull_req',
+        timestamp: requestedAt,
+        data: {
+          requestId,
+          workerId,
+          ...(pullOpts?.taskId ? { taskId: pullOpts.taskId } : {}),
+          requestedAt
+        }
+      });
+    });
   };
 
   const handleRequest = async (
@@ -1238,6 +1393,62 @@ export function createCoordinatorServer(
       return;
     }
 
+    const workerTelemetryLiveMatch = /^\/api\/workers\/([^/]+)\/telemetry\/live$/.exec(
+      pathname
+    );
+    if (workerTelemetryLiveMatch && method === 'GET') {
+      const workerId = decodeSegment(workerTelemetryLiveMatch[1]);
+      const rawTaskId = parsedUrl.searchParams.get('taskId');
+      const taskId =
+        rawTaskId !== null && rawTaskId.trim().length > 0 ? rawTaskId.trim() : undefined;
+      const timeoutMs = parseOptionalNumber(parsedUrl.searchParams, 'timeoutMs');
+      if (timeoutMs !== undefined && timeoutMs <= 0) {
+        throw new HttpError(400, 'Query parameter "timeoutMs" must be greater than 0');
+      }
+      const snapshot = await pullWorkerLiveTelemetry(workerId, {
+        ...(taskId !== undefined ? { taskId } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {})
+      });
+      sendJson(res, 200, snapshot);
+      return;
+    }
+
+    if (workerTelemetryLiveMatch && method === 'POST') {
+      const workerId = decodeSegment(workerTelemetryLiveMatch[1]);
+      const body = await readJsonBody(req, maxBodyBytes);
+      if (!isRecord(body)) {
+        throw new HttpError(400, 'Request body must be an object');
+      }
+      const pullRes = validateTelemetryPullResponse({
+        ...body,
+        workerId: typeof body.workerId === 'string' && body.workerId.trim().length > 0 ? body.workerId : workerId
+      });
+      if (!pullRes.ok) {
+        throw new HttpError(400, pullRes.error);
+      }
+      if (pullRes.value.workerId !== workerId) {
+        throw new HttpError(
+          409,
+          `Worker ID mismatch: URL "${workerId}" does not match body "${pullRes.value.workerId}"`
+        );
+      }
+      const pending = pendingTelemetryPulls.get(pullRes.value.requestId);
+      if (!pending) {
+        throw new HttpError(404, 'Unknown or expired telemetry pull request');
+      }
+      if (pending.workerId !== workerId) {
+        throw new HttpError(
+          409,
+          `Telemetry pull request "${pullRes.value.requestId}" belongs to worker "${pending.workerId}"`
+        );
+      }
+      clearTimeout(pending.timer);
+      pendingTelemetryPulls.delete(pullRes.value.requestId);
+      pending.resolve(pullRes.value.snapshot);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     const workerTelemetryMatch = /^\/api\/workers\/([^/]+)\/telemetry$/.exec(pathname);
     if (workerTelemetryMatch && method === 'GET') {
       const workerId = decodeSegment(workerTelemetryMatch[1]);
@@ -1455,6 +1666,71 @@ export function createCoordinatorServer(
         });
         return;
       }
+    }
+
+    const taskLogsLiveMatch = /^\/api\/tasks\/([^/]+)\/logs\/live$/.exec(pathname);
+    if (taskLogsLiveMatch && method === 'GET') {
+      const taskId = decodeSegment(taskLogsLiveMatch[1]);
+      const task = store.getTask(taskId);
+      if (!task) {
+        throw new HttpError(404, `Task "${taskId}" not found`);
+      }
+
+      const timeoutMs = parseOptionalNumber(parsedUrl.searchParams, 'timeoutMs');
+      if (timeoutMs !== undefined && timeoutMs <= 0) {
+        throw new HttpError(400, 'Query parameter "timeoutMs" must be greater than 0');
+      }
+
+      if (task.status === 'leased' && task.workerId) {
+        const worker = store.getWorker(task.workerId);
+        if (worker && worker.status !== 'offline') {
+          const snap = await pullWorkerLiveTelemetry(task.workerId, {
+            taskId: task.id,
+            ...(timeoutMs !== undefined ? { timeoutMs } : {})
+          });
+          const taskSlice = snap.taskLogs?.[task.id];
+          const logs =
+            taskSlice?.logs ??
+            snap.logs.filter((entry) => !entry.taskId || entry.taskId === task.id);
+          const metrics = taskSlice?.metrics ?? snap.metrics ?? task.goal?.metrics;
+          const goal = taskSlice?.goal ?? snap.goal ?? task.goal;
+          const response: TaskLiveLogsResponse = {
+            taskId: task.id,
+            jobId: task.jobId,
+            key: task.key,
+            status: task.status,
+            workerId: task.workerId,
+            live: true,
+            sampledAt: snap.sampledAt,
+            stdoutTail: taskSlice?.stdoutTail ?? snap.stdoutTail ?? '',
+            stderrTail: taskSlice?.stderrTail ?? snap.stderrTail ?? '',
+            logs,
+            ...(metrics !== undefined ? { metrics } : {}),
+            ...(goal !== undefined ? { goal } : {}),
+            vitals: snap.vitals
+          };
+          sendJson(res, 200, response);
+          return;
+        }
+      }
+
+      const completed = extractCompletedTaskLogs(task);
+      const response: TaskLiveLogsResponse = {
+        taskId: task.id,
+        jobId: task.jobId,
+        key: task.key,
+        status: task.status,
+        ...(task.workerId !== undefined ? { workerId: task.workerId } : {}),
+        live: false,
+        sampledAt: task.finishedAt ?? task.updatedAt,
+        stdoutTail: completed.stdoutTail,
+        stderrTail: completed.stderrTail,
+        logs: completed.logs,
+        ...(completed.metrics !== undefined ? { metrics: completed.metrics } : {}),
+        ...(task.goal !== undefined ? { goal: task.goal } : {})
+      };
+      sendJson(res, 200, response);
+      return;
     }
 
     const taskMatch = /^\/api\/tasks\/([^/]+)\/(complete|fail|checkpoint)$/.exec(pathname);
@@ -2355,6 +2631,7 @@ export function createCoordinatorServer(
           clearInterval(reaperTimer);
           reaperTimer = undefined;
         }
+        clearPendingTelemetryPulls('Coordinator server stopped');
         broker.close();
         const closes: Array<Promise<void>> = [closeNodeServer(server)];
         if (httpsServer) {

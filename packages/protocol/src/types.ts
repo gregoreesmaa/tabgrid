@@ -53,11 +53,47 @@ export type JobStatus =
 
 export type WorkerStatus = 'online' | 'busy' | 'reconnecting' | 'offline';
 
+export type WorkerLogStream =
+  | 'stdout'
+  | 'stderr'
+  | 'console'
+  | 'progress'
+  | 'goal'
+  | 'system';
+
+export type WorkerLogLevel = 'info' | 'warn' | 'error';
+
+export interface WorkerLogEntry {
+  ts: number;
+  stream: WorkerLogStream;
+  level: WorkerLogLevel;
+  line: string;
+  taskId?: string;
+}
+
+export interface LiveGpuVitals {
+  backend: string;
+  name?: string;
+  gpuUtilPct?: number;
+  vramUsedMb?: number;
+  vramTotalMb?: number;
+  unifiedMemoryMb?: number;
+  memoryPressure?: string;
+}
+
+export interface LiveChildProcessVitals {
+  pid?: number;
+  command?: string;
+  rssMb?: number;
+  cpuPct?: number;
+}
+
 export interface RunnerPerformanceTelemetry {
   sampledAt: number;
   cpuLoadPct?: number;
   heapUsedMb?: number;
   heapTotalMb?: number;
+  rssMb?: number;
   activeLanes: number;
   maxLanes: number;
   tasksPerMin: number;
@@ -67,7 +103,11 @@ export interface RunnerPerformanceTelemetry {
   connectionState: 'connected' | 'reconnecting' | 'disconnected';
   batteryLevel?: number;
   batteryCharging?: boolean;
+  gpu?: LiveGpuVitals;
+  childProcess?: LiveChildProcessVitals;
 }
+
+export type LiveWorkerVitals = RunnerPerformanceTelemetry;
 
 export interface TaskGoalTelemetry {
   progress: number;
@@ -78,6 +118,58 @@ export interface TaskGoalTelemetry {
   etaMs?: number;
   stage?: string;
   message?: string;
+  metrics?: Record<string, number>;
+}
+
+export interface LiveTaskLogSnapshot {
+  taskId: string;
+  stdoutTail?: string;
+  stderrTail?: string;
+  logs: WorkerLogEntry[];
+  metrics?: Record<string, number>;
+  goal?: TaskGoalTelemetry;
+}
+
+export interface WorkerLiveTelemetrySnapshot {
+  workerId: string;
+  sampledAt: number;
+  activeTaskId?: string;
+  vitals: LiveWorkerVitals;
+  logs: WorkerLogEntry[];
+  stdoutTail?: string;
+  stderrTail?: string;
+  metrics?: Record<string, number>;
+  goal?: TaskGoalTelemetry;
+  taskLogs?: Record<string, LiveTaskLogSnapshot>;
+}
+
+export interface TelemetryPullRequest {
+  requestId: string;
+  workerId: string;
+  taskId?: string;
+  requestedAt: number;
+}
+
+export interface TelemetryPullResponse {
+  requestId: string;
+  workerId: string;
+  snapshot: WorkerLiveTelemetrySnapshot;
+}
+
+export interface TaskLiveLogsResponse {
+  taskId: string;
+  jobId: string;
+  key: string;
+  status: TaskStatus;
+  workerId?: string;
+  live: boolean;
+  sampledAt: number;
+  stdoutTail: string;
+  stderrTail: string;
+  logs: WorkerLogEntry[];
+  metrics?: Record<string, number>;
+  goal?: TaskGoalTelemetry;
+  vitals?: LiveWorkerVitals;
 }
 
 export interface TaskCheckpoint {
@@ -495,6 +587,11 @@ export type GridEvent =
       type: 'worker.reload';
       timestamp: number;
       data: { workerId?: string; reason?: string; buildVersion?: string };
+    }
+  | {
+      type: 'worker.telemetry_pull_req';
+      timestamp: number;
+      data: TelemetryPullRequest;
     }
   | { type: 'heartbeat'; timestamp: number; data: { ok: true } };
 

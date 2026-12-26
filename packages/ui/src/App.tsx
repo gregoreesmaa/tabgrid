@@ -839,6 +839,8 @@ export function App() {
             workers={fleetWorkers()}
             localWorkerId={store.workerId()}
             connected={store.sseConnected()}
+            coordinatorUrl={store.coordinatorUrl()}
+            authToken={store.authToken()}
           />
 
           <CollapsibleDrawer label="Join via Terminal" meta="No clone">
@@ -863,6 +865,8 @@ export function App() {
             jobs={store.jobs()}
             busyAction={store.jobActionBusy()}
             onlineWorkerCount={onlineWorkerCount()}
+            coordinatorUrl={store.coordinatorUrl()}
+            authToken={store.authToken()}
             onLaunchDemo={(kind) => void store.launchDemoJob(kind)}
             onOpenEnqueueModal={() => setEnqueueOpen(true)}
             onCancelJob={(jobId) => void store.cancelJob(jobId)}

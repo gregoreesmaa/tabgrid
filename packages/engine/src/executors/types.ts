@@ -2,8 +2,11 @@ import type {
   AssetRef,
   DeviceCapabilities,
   ExecutorKind,
+  LiveTaskLogSnapshot,
   TaskCheckpoint,
   TaskRecord,
+  WorkerLogLevel,
+  WorkerLogStream,
 } from '@tabgrid/protocol';
 
 export interface SaveCheckpointOptions {
@@ -21,7 +24,13 @@ export interface ReportGoalInput {
   progress?: number;
   stage?: string;
   message?: string;
+  metrics?: Record<string, number>;
 }
+
+export type LiveTaskSnapshotProvider = () => Partial<LiveTaskLogSnapshot> & {
+  childPid?: number;
+  childCommand?: string;
+};
 
 /**
  * Runtime context passed to every executor when running a leased task.
@@ -38,6 +47,10 @@ export interface ExecutorContext {
   saveCheckpoint?: (state: unknown, opts?: SaveCheckpointOptions) => Promise<void>;
   /** Report structured goal-completion progress for live ETA/rate telemetry. */
   reportGoal?: (goal: ReportGoalInput) => void;
+  /** Append a structured log line into the worker's local ring buffer (zero network overhead). */
+  appendLog?: (stream: WorkerLogStream, level: WorkerLogLevel, line: string) => void;
+  /** Register an on-demand provider for live task stdout/stderr/metrics/childPid inspection. */
+  setLiveTaskProvider?: (provider: LiveTaskSnapshotProvider | null) => void;
 }
 
 /**

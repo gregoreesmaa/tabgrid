@@ -10,6 +10,7 @@ import {
   type ExecutorKind,
   type JobRecord,
   type JobSpec,
+  type TaskLiveLogsResponse,
   type TaskRecord,
   type TaskRequirements,
   type WorkerRecord,
@@ -48,7 +49,8 @@ const BOOLEAN_FLAGS = new Set([
   'allow-trusted-commands',
   'gpu',
   'trust-proxy',
-  'insecure'
+  'insecure',
+  'logs'
 ]);
 
 const GLOBAL_FLAGS = new Set([
@@ -142,7 +144,8 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'poll'
   ]),
   jobs: new Set([]),
-  status: new Set([]),
+  status: new Set(['logs']),
+  logs: new Set(['tail', 'task']),
   wait: new Set(['timeout', 'poll']),
   results: new Set(['out']),
   cancel: new Set([]),
@@ -1147,6 +1150,7 @@ const CLI_COMMANDS = [
   'train',
   'jobs',
   'status',
+  'logs',
   'wait',
   'results',
   'cancel',
@@ -1210,7 +1214,9 @@ Commands:
                      [--tags cuda,mlx] [--gpu] [--timeout <sec>]
                      [--name <name>] [--wait] [--poll 1000] [--json]
   jobs               List all jobs
-  status <jobId>     Inspect job status and tasks
+  status <jobId>     Inspect job status and tasks [--logs]
+  logs <id>          Fetch live or completed stdout/stderr/logs for a taskId or jobId
+                     [--task <taskId>] [--tail <lines>] [--json]
   wait <jobId>       Wait until job completes, fails, or is cancelled
                      [--timeout 300] [--poll 1000]
   results <jobId>    Fetch task results [--out <file.jsonl>]
@@ -1501,6 +1507,150 @@ async function waitForTrainJob(
   }
 
   return exitCode;
+}
+
+function formatTaskLogsReport(
+  entry: TaskLiveLogsResponse,
+  tailLines?: number
+): string {
+  const lines: string[] = [];
+  const modeLabel = entry.live ? 'live' : 'stored';
+  const workerPart = entry.workerId ? ` worker=${entry.workerId}` : '';
+  lines.push(
+    `Task ${entry.taskId} (${entry.key}) [${entry.status}]${workerPart} (${modeLabel})`
+  );
+
+  if (entry.goal) {
+    const pct = `${Math.round(entry.goal.progress * 100)}%`;
+    const units =
+      entry.goal.unitsDone !== undefined && entry.goal.unitsTotal !== undefined
+        ? ` units=${entry.goal.unitsDone}/${entry.goal.unitsTotal}${entry.goal.unitLabel ? ` ${entry.goal.unitLabel}` : ''}`
+        : '';
+    const stage = entry.goal.stage ? ` stage=${entry.goal.stage}` : '';
+    const msg = entry.goal.message ? ` msg=${entry.goal.message}` : '';
+    lines.push(`  goal: ${pct}${units}${stage}${msg}`);
+  }
+  if (entry.metrics && Object.keys(entry.metrics).length > 0) {
+    lines.push(`  metrics: ${JSON.stringify(entry.metrics)}`);
+  }
+  if (entry.vitals) {
+    const v = entry.vitals;
+    const vitalsBits: string[] = [`lanes=${v.activeLanes}/${v.maxLanes}`];
+    if (v.cpuLoadPct !== undefined) vitalsBits.push(`cpu=${v.cpuLoadPct.toFixed(1)}%`);
+    if (v.heapUsedMb !== undefined) vitalsBits.push(`heap=${v.heapUsedMb.toFixed(0)}MB`);
+    if (v.rssMb !== undefined) vitalsBits.push(`rss=${v.rssMb.toFixed(0)}MB`);
+    if (v.gpu) {
+      const gpuParts = [v.gpu.name || v.gpu.backend];
+      if (v.gpu.gpuUtilPct !== undefined) gpuParts.push(`${v.gpu.gpuUtilPct}% util`);
+      if (v.gpu.vramUsedMb !== undefined && v.gpu.vramTotalMb !== undefined) {
+        gpuParts.push(`${v.gpu.vramUsedMb}/${v.gpu.vramTotalMb}MB VRAM`);
+      } else if (v.gpu.memoryPressure) {
+        gpuParts.push(v.gpu.memoryPressure);
+      }
+      vitalsBits.push(`gpu=${gpuParts.join(' ')}`);
+    }
+    if (v.childProcess) {
+      const cp = v.childProcess;
+      const cpBits = [cp.pid ? `pid ${cp.pid}` : 'child'];
+      if (cp.rssMb !== undefined) cpBits.push(`${cp.rssMb}MB`);
+      if (cp.cpuPct !== undefined) cpBits.push(`${cp.cpuPct}% CPU`);
+      vitalsBits.push(`proc=${cpBits.join(' ')}`);
+    }
+    lines.push(`  vitals: ${vitalsBits.join(' ')}`);
+  }
+
+  const sliceTail = (text: string): string => {
+    if (!tailLines || tailLines <= 0) {
+      return text;
+    }
+    const split = text.split(/\r?\n/);
+    return split.slice(-tailLines).join('\n');
+  };
+
+  if (entry.stdoutTail) {
+    lines.push(`  stdoutTail:\n${sliceTail(entry.stdoutTail)}`);
+  }
+  if (entry.stderrTail) {
+    lines.push(`  stderrTail:\n${sliceTail(entry.stderrTail)}`);
+  }
+  if (!entry.stdoutTail && !entry.stderrTail && entry.logs.length > 0) {
+    const shown =
+      tailLines && tailLines > 0 ? entry.logs.slice(-tailLines) : entry.logs;
+    lines.push('  logs:');
+    for (const log of shown) {
+      const ts = new Date(log.ts).toISOString().slice(11, 19);
+      lines.push(`    [${ts}] [${log.stream}/${log.level}] ${log.line}`);
+    }
+  }
+  if (!entry.stdoutTail && !entry.stderrTail && entry.logs.length === 0) {
+    lines.push('  (no output captured yet)');
+  }
+  return lines.join('\n');
+}
+
+async function fetchLiveLogsForJobOrTask(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  targetId: string,
+  opts: { taskIdFilter?: string; authToken?: string }
+): Promise<TaskLiveLogsResponse[]> {
+  if (!opts.taskIdFilter) {
+    try {
+      const taskLogs = await fetchJson<TaskLiveLogsResponse>(
+        fetchFn,
+        `${baseUrl}/api/tasks/${encodeURIComponent(targetId)}/logs/live`,
+        undefined,
+        opts.authToken
+      );
+      return [taskLogs];
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/not found/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+
+  const jobData = await fetchJson<{ job: JobRecord; tasks: TaskRecord[] }>(
+    fetchFn,
+    `${baseUrl}/api/jobs/${encodeURIComponent(targetId)}`,
+    undefined,
+    opts.authToken
+  );
+
+  let tasks = jobData.tasks;
+  if (opts.taskIdFilter) {
+    tasks = tasks.filter(
+      (t) => t.id === opts.taskIdFilter || t.key === opts.taskIdFilter
+    );
+    if (tasks.length === 0) {
+      throw new Error(`Task "${opts.taskIdFilter}" not found in job "${targetId}"`);
+    }
+  } else {
+    const leased = tasks.filter((t) => t.status === 'leased');
+    if (leased.length > 0) {
+      tasks = leased;
+    } else if (tasks.length > 1) {
+      const withResult = tasks.filter(
+        (t) => t.status === 'completed' || t.status === 'failed'
+      );
+      if (withResult.length > 0) {
+        tasks = withResult;
+      }
+    }
+  }
+
+  const results: TaskLiveLogsResponse[] = [];
+  for (const t of tasks) {
+    const item = await fetchJson<TaskLiveLogsResponse>(
+      fetchFn,
+      `${baseUrl}/api/tasks/${encodeURIComponent(t.id)}/logs/live`,
+      undefined,
+      opts.authToken
+    );
+    results.push(item);
+  }
+  return results;
 }
 
 /**
@@ -2192,21 +2342,47 @@ export async function runCli(
         if (!jobId) {
           throw new Error('status requires <jobId>');
         }
+        const includeLogs = getBoolFlag(parsed.flags, 'logs');
         const data = await fetchJson<{ job: JobRecord; tasks: TaskRecord[] }>(
           fetchFn,
           `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`,
           undefined,
           authToken
         );
+
+        const liveLogsByTask: Record<string, TaskLiveLogsResponse> = {};
+        if (includeLogs) {
+          for (const t of data.tasks) {
+            if (t.status === 'leased' || t.status === 'completed' || t.status === 'failed') {
+              try {
+                const logsRes = await fetchJson<TaskLiveLogsResponse>(
+                  fetchFn,
+                  `${baseUrl}/api/tasks/${encodeURIComponent(t.id)}/logs/live`,
+                  undefined,
+                  authToken
+                );
+                liveLogsByTask[t.id] = logsRes;
+              } catch {
+                // Keep status resilient if a worker telemetry pull times out.
+              }
+            }
+          }
+        }
+
         if (jsonMode) {
-          io.stdout(JSON.stringify(data));
+          io.stdout(
+            JSON.stringify(
+              includeLogs ? { ...data, liveLogs: liveLogsByTask } : data
+            )
+          );
         } else {
           const j = data.job;
           io.stdout(
             `${j.id}  ${j.name}  [${j.status}]  total=${j.totalTasks} pending=${j.pendingTasks} leased=${j.leasedTasks} done=${j.completedTasks} failed=${j.failedTasks} cancelled=${j.cancelledTasks}`
           );
           for (const t of data.tasks) {
-            if (!t.checkpoint && !t.goal && t.status !== 'leased') {
+            const taskLog = liveLogsByTask[t.id];
+            if (!t.checkpoint && !t.goal && t.status !== 'leased' && !taskLog) {
               continue;
             }
             const parts: string[] = [`  task=${t.key}`, `[${t.status}]`];
@@ -2214,6 +2390,9 @@ export async function runCli(
               parts.push(`worker=${t.workerId}`);
             }
             parts.push(`progress=${Math.round(t.progress * 100)}%`);
+            if (t.goal?.stage) {
+              parts.push(`stage=${t.goal.stage}`);
+            }
             if (t.checkpoint) {
               parts.push(`ckpt #${t.checkpoint.seq}`);
               if (
@@ -2233,6 +2412,54 @@ export async function runCli(
               parts.push(`eta=${formatDurationMs(t.goal.etaMs)}`);
             }
             io.stdout(parts.join('  '));
+            if (taskLog) {
+              if (taskLog.metrics && Object.keys(taskLog.metrics).length > 0) {
+                io.stdout(`    metrics=${JSON.stringify(taskLog.metrics)}`);
+              }
+              if (taskLog.stdoutTail) {
+                io.stdout(`    stdoutTail:\n${taskLog.stdoutTail}`);
+              }
+              if (taskLog.stderrTail) {
+                io.stdout(`    stderrTail:\n${taskLog.stderrTail}`);
+              }
+              if (!taskLog.stdoutTail && !taskLog.stderrTail && taskLog.logs.length > 0) {
+                for (const log of taskLog.logs.slice(-20)) {
+                  io.stdout(`    [${log.stream}/${log.level}] ${log.line}`);
+                }
+              }
+            }
+          }
+        }
+        return 0;
+      }
+
+      case 'logs': {
+        const targetId = parsed.positionals[0];
+        if (!targetId) {
+          throw new Error('logs requires <jobId|taskId>');
+        }
+        const taskFilter = getStringFlag(parsed.flags, 'task');
+        const tailNum = getNumberFlag(parsed.flags, 'tail');
+        if (tailNum !== undefined && (!Number.isInteger(tailNum) || tailNum < 1)) {
+          throw new Error('--tail must be a positive integer');
+        }
+
+        const entries = await fetchLiveLogsForJobOrTask(fetchFn, baseUrl, targetId, {
+          ...(taskFilter !== undefined ? { taskIdFilter: taskFilter } : {}),
+          authToken
+        });
+
+        if (jsonMode) {
+          io.stdout(
+            JSON.stringify(
+              entries.length === 1 && !taskFilter
+                ? entries[0]
+                : { id: targetId, tasks: entries }
+            )
+          );
+        } else {
+          for (const entry of entries) {
+            io.stdout(formatTaskLogsReport(entry, tailNum));
           }
         }
         return 0;

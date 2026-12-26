@@ -12,6 +12,7 @@ import {
   validateTaskFailure,
   validateTaskGoalTelemetry,
   validateTaskSubmission,
+  validateTelemetryPullResponse,
   validateWorkerReloadRequest,
   VALID_DIAGNOSTIC_CATEGORIES,
   type BootFailuresSummary,
@@ -1355,5 +1356,108 @@ describe('native ML/CLI protocol extensions and command tasks', () => {
         }).ok
       ).toBe(false);
     }
+  });
+
+  it('validates live telemetry pull responses and goal/runner vitals extensions', () => {
+    const goalWithMetrics = validateTaskGoalTelemetry({
+      progress: 0.42,
+      unitsDone: 420,
+      unitsTotal: 1000,
+      unitLabel: 'steps',
+      stage: 'sft_train',
+      message: 'step=420/1000 loss=0.312',
+      metrics: { loss: 0.312, lr: 0.0001 }
+    });
+    expect(goalWithMetrics.ok).toBe(true);
+    if (goalWithMetrics.ok) {
+      expect(goalWithMetrics.value.metrics).toEqual({ loss: 0.312, lr: 0.0001 });
+    }
+
+    const pullRes = validateTelemetryPullResponse({
+      requestId: 'req-123',
+      workerId: '  wrk-cuda-1  ',
+      snapshot: {
+        workerId: 'wrk-cuda-1',
+        sampledAt: 1766754000000,
+        activeTaskId: 'task-1',
+        vitals: {
+          sampledAt: 1766754000000,
+          cpuLoadPct: 45.2,
+          heapUsedMb: 120,
+          heapTotalMb: 256,
+          rssMb: 384,
+          activeLanes: 1,
+          maxLanes: 2,
+          tasksPerMin: 1.5,
+          avgTaskMs: 1200,
+          connectionState: 'connected',
+          gpu: {
+            backend: 'cuda',
+            name: 'NVIDIA GeForce RTX 4080 SUPER',
+            gpuUtilPct: 94,
+            vramUsedMb: 12288,
+            vramTotalMb: 16384
+          },
+          childProcess: {
+            pid: 4242,
+            command: 'python',
+            rssMb: 2048.5,
+            cpuPct: 185.2
+          }
+        },
+        logs: [
+          {
+            ts: 1766753999000,
+            stream: 'stdout',
+            level: 'info',
+            line: 'TABGRID_METRICS {"step":420,"loss":0.312}',
+            taskId: 'task-1'
+          }
+        ],
+        stdoutTail: 'step=420/1000 loss=0.312',
+        stderrTail: '',
+        metrics: { loss: 0.312, step: 420 },
+        goal: {
+          progress: 0.42,
+          stage: 'sft_train',
+          message: 'step=420/1000'
+        }
+      }
+    });
+    expect(pullRes.ok).toBe(true);
+    if (pullRes.ok) {
+      expect(pullRes.value.workerId).toBe('wrk-cuda-1');
+      expect(pullRes.value.snapshot.vitals.gpu?.vramUsedMb).toBe(12288);
+      expect(pullRes.value.snapshot.vitals.childProcess?.pid).toBe(4242);
+      expect(pullRes.value.snapshot.logs).toHaveLength(1);
+    }
+
+    expect(
+      validateTelemetryPullResponse({
+        requestId: '',
+        workerId: 'wrk-1',
+        snapshot: {}
+      }).ok
+    ).toBe(false);
+    expect(
+      validateTelemetryPullResponse({
+        requestId: 'req-1',
+        workerId: 'wrk-1',
+        snapshot: {
+          workerId: 'wrk-1',
+          sampledAt: 1000,
+          vitals: {
+            sampledAt: 1000,
+            activeLanes: 0,
+            maxLanes: 1,
+            tasksPerMin: 0,
+            avgTaskMs: 0,
+            connectionState: 'connected',
+            gpu: { backend: 'cuda', gpuUtilPct: 150 }
+          },
+          logs: []
+        }
+      }).ok
+    ).toBe(false);
   });
 });

@@ -11,6 +11,10 @@ import {
   type CommandOutputFileHash,
   type CommandProvenance,
   type DeviceCapabilities,
+  type GridEvent,
+  type LiveChildProcessVitals,
+  type LiveGpuVitals,
+  type LiveWorkerVitals,
   type MlFramework,
   type NativeGpuBackend,
   type RunnerPerformanceTelemetry,
@@ -34,6 +38,7 @@ import {
   type GpuLike,
   type GpuLimitsLike,
   type GridClientOptions,
+  type LiveVitalsSampleContext,
   type OpfsAssetCacheOptions,
   type TaskExecutor,
   type VolunteerNodeOptions,
@@ -625,6 +630,13 @@ export interface TerminalWorkerOptions {
   probePythonMlStack?: () => Promise<PythonMlStackInfo | null>;
   /** Optional battery sampler override for tests. */
   readBattery?: () => Promise<HostBatteryReading | undefined>;
+  /** Optional macOS memory pressure probe override for tests. */
+  probeMacOsMemoryPressure?: () => Promise<string | undefined>;
+  /** Optional child process vitals probe override for tests. */
+  probeChildProcessVitals?: (
+    pid: number,
+    command?: string
+  ) => Promise<LiveChildProcessVitals | undefined>;
 }
 
 export interface CloudflareAccessCredentials {
@@ -1518,7 +1530,151 @@ export interface CommandMetricsParseResult {
   progress?: number;
   step?: number;
   totalSteps?: number;
+  unitsDone?: number;
+  unitsTotal?: number;
+  unitLabel?: string;
+  stage?: string;
+  message?: string;
   metrics: Record<string, number>;
+}
+
+/**
+ * Parses macOS `memory_pressure` output into a concise human-readable pressure label.
+ */
+export function parseMacOsMemoryPressure(output: string): string | undefined {
+  const freeMatch = /free\s+percentage:\s*(\d+)\s*%/i.exec(output);
+  if (freeMatch) {
+    const freePct = Number.parseInt(freeMatch[1]!, 10);
+    if (Number.isFinite(freePct)) {
+      const level = freePct < 15 ? 'critical' : freePct < 35 ? 'warn' : 'normal';
+      return `${level} (${freePct}% free)`;
+    }
+  }
+  const levelMatch = /memory\s+pressure\s+level:\s*([a-zA-Z]+)/i.exec(output);
+  if (levelMatch) {
+    return levelMatch[1]!.toLowerCase();
+  }
+  return undefined;
+}
+
+/**
+ * Probes macOS unified memory pressure via `memory_pressure -Q` (with `os.freemem()` fallback).
+ */
+export async function probeMacOsMemoryPressure(
+  platform: string = os.platform()
+): Promise<string | undefined> {
+  if (platform !== 'darwin') {
+    return undefined;
+  }
+  const out = await execFileStdout('memory_pressure', ['-Q'], 1_500);
+  if (out) {
+    const parsed = parseMacOsMemoryPressure(out);
+    if (parsed) {
+      return parsed;
+    }
+  }
+  const total = os.totalmem();
+  const free = os.freemem();
+  if (total > 0 && free >= 0) {
+    const freePct = Math.round((free / total) * 100);
+    const level = freePct < 15 ? 'critical' : freePct < 35 ? 'warn' : 'normal';
+    return `${level} (${freePct}% free)`;
+  }
+  return undefined;
+}
+
+/**
+ * Parses POSIX `ps -o rss=,pcpu= -p <pid>` output into `{ rssMb, cpuPct }`.
+ */
+export function parsePosixPsOutput(
+  output: string
+): { rssMb?: number; cpuPct?: number } | null {
+  const line = output
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!line) {
+    return null;
+  }
+  const parts = line.split(/\s+/);
+  if (parts.length < 2) {
+    return null;
+  }
+  const rssKb = Number.parseFloat(parts[0]!);
+  const cpuPct = Number.parseFloat(parts[1]!);
+  const out: { rssMb?: number; cpuPct?: number } = {};
+  if (Number.isFinite(rssKb) && rssKb >= 0) {
+    out.rssMb = Math.round((rssKb / 1024) * 10) / 10;
+  }
+  if (Number.isFinite(cpuPct) && cpuPct >= 0) {
+    out.cpuPct = Math.round(cpuPct * 10) / 10;
+  }
+  return out.rssMb !== undefined || out.cpuPct !== undefined ? out : null;
+}
+
+/**
+ * Parses JSON output from Windows PowerShell process inspection.
+ */
+export function parseWindowsProcessOutput(
+  output: string
+): { rssMb?: number; cpuPct?: number } | null {
+  const trimmed = output.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as { rssMb?: unknown; cpuPct?: unknown };
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const out: { rssMb?: number; cpuPct?: number } = {};
+    if (typeof parsed.rssMb === 'number' && Number.isFinite(parsed.rssMb) && parsed.rssMb >= 0) {
+      out.rssMb = Math.round(parsed.rssMb * 10) / 10;
+    }
+    if (typeof parsed.cpuPct === 'number' && Number.isFinite(parsed.cpuPct) && parsed.cpuPct >= 0) {
+      out.cpuPct = Math.round(parsed.cpuPct * 10) / 10;
+    }
+    return out.rssMb !== undefined || out.cpuPct !== undefined ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Probes live RSS and CPU % for an active child process on demand.
+ */
+export async function probeChildProcessVitals(
+  pid: number,
+  command?: string,
+  platform: string = os.platform()
+): Promise<LiveChildProcessVitals | undefined> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return undefined;
+  }
+  let metrics: { rssMb?: number; cpuPct?: number } | null = null;
+  if (platform === 'win32') {
+    const script = `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { [PSCustomObject]@{ rssMb = [math]::Round($p.WorkingSet64 / 1MB, 1) } | ConvertTo-Json -Compress }`;
+    const out = await execFileStdout(
+      'powershell',
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      1_500
+    );
+    if (out) {
+      metrics = parseWindowsProcessOutput(out);
+    }
+  } else {
+    const out = await execFileStdout('ps', ['-o', 'rss=,pcpu=', '-p', String(pid)], 1_500);
+    if (out) {
+      metrics = parsePosixPsOutput(out);
+    }
+  }
+
+  return {
+    pid,
+    ...(command ? { command } : {}),
+    ...(metrics?.rssMb !== undefined ? { rssMb: metrics.rssMb } : {}),
+    ...(metrics?.cpuPct !== undefined ? { cpuPct: metrics.cpuPct } : {})
+  };
 }
 
 function clampUnitInterval(value: number): number {
@@ -1528,15 +1684,120 @@ function clampUnitInterval(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
 
+function parseStructuredTabgridJsonLine(line: string): CommandMetricsParseResult | null {
+  const match = /^\s*(?:TABGRID_METRICS|TABGRID_PROGRESS)\b\s*:?\s*(\{.*\})\s*$/.exec(line);
+  if (!match) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(match[1]!);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const metrics: Record<string, number> = {};
+  let progress: number | undefined;
+  let step: number | undefined;
+  let totalSteps: number | undefined;
+  let unitsDone: number | undefined;
+  let unitsTotal: number | undefined;
+  let unitLabel: string | undefined;
+  let stage: string | undefined;
+  let message: string | undefined;
+
+  for (const [k, v] of Object.entries(record)) {
+    if (FORBIDDEN_ENV_KEYS.has(k)) {
+      continue;
+    }
+    if (k === 'stage' && typeof v === 'string' && v.trim().length > 0) {
+      stage = v.trim();
+      continue;
+    }
+    if ((k === 'message' || k === 'msg') && typeof v === 'string') {
+      message = v;
+      continue;
+    }
+    if ((k === 'unitLabel' || k === 'unit_label') && typeof v === 'string' && v.trim().length > 0) {
+      unitLabel = v.trim();
+      continue;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v)) {
+      continue;
+    }
+    if (k === 'progress') {
+      progress = clampUnitInterval(v);
+      metrics.progress = progress;
+      continue;
+    }
+    if (k === 'step' && v >= 0) {
+      step = v;
+      metrics.step = v;
+      continue;
+    }
+    if ((k === 'totalSteps' || k === 'total_steps') && v > 0) {
+      totalSteps = v;
+      metrics.totalSteps = v;
+      continue;
+    }
+    if ((k === 'unitsDone' || k === 'units_done' || k === 'done') && v >= 0) {
+      unitsDone = v;
+      continue;
+    }
+    if ((k === 'unitsTotal' || k === 'units_total' || k === 'total') && v >= 0) {
+      unitsTotal = v;
+      continue;
+    }
+    metrics[k] = v;
+  }
+
+  if (unitsDone === undefined && step !== undefined) {
+    unitsDone = step;
+  }
+  if (unitsTotal === undefined && totalSteps !== undefined) {
+    unitsTotal = totalSteps;
+  }
+  if (step === undefined && unitsDone !== undefined) {
+    step = unitsDone;
+  }
+  if (totalSteps === undefined && unitsTotal !== undefined && unitsTotal > 0) {
+    totalSteps = unitsTotal;
+  }
+  if (progress === undefined && unitsDone !== undefined && unitsTotal !== undefined && unitsTotal > 0) {
+    progress = clampUnitInterval(unitsDone / unitsTotal);
+  }
+
+  return {
+    ...(progress !== undefined ? { progress } : {}),
+    ...(step !== undefined ? { step } : {}),
+    ...(totalSteps !== undefined ? { totalSteps } : {}),
+    ...(unitsDone !== undefined ? { unitsDone } : {}),
+    ...(unitsTotal !== undefined ? { unitsTotal } : {}),
+    ...(unitLabel !== undefined ? { unitLabel } : {}),
+    ...(stage !== undefined ? { stage } : {}),
+    ...(message !== undefined ? { message } : {}),
+    metrics
+  };
+}
+
 /**
  * Parses standard training progress and metric tokens from a single stdout/stderr line.
- * Supports `step=X/Y` / `step X/Y`, `loss=...`, `lr=...`, `progress=...`, and an
- * optional custom `metricPattern` regex string.
+ * Supports `TABGRID_METRICS {...}`, `TABGRID_PROGRESS {...}`, `step=X/Y` / `step X/Y`,
+ * `loss=...`, `lr=...`, `progress=...`, and an optional custom `metricPattern` regex string.
  */
 export function parseCommandMetricsLine(
   line: string,
   customPattern?: string
 ): CommandMetricsParseResult {
+  const structured = parseStructuredTabgridJsonLine(line);
+  if (structured) {
+    return structured;
+  }
+
   const metrics: Record<string, number> = {};
   let progress: number | undefined;
   let step: number | undefined;
@@ -1885,15 +2146,28 @@ export class CommandExecutor implements TaskExecutor {
     let stderrLineBuf = '';
     const lastMetrics: Record<string, number> = {};
     let lastProgress = 0;
+    let lastStage: string | undefined;
+    let lastUnitLabel: string | undefined;
+    let lastUnitsDone: number | undefined;
+    let lastUnitsTotal: number | undefined;
 
-    const handleLine = (line: string): void => {
+    const handleLine = (line: string, isStderr: boolean): void => {
       const trimmed = line.trim();
       if (!trimmed) {
         return;
       }
+      ctx.appendLog?.(isStderr ? 'stderr' : 'stdout', 'info', trimmed);
       const parsed = parseCommandMetricsLine(trimmed, metricPattern);
       const metricEntries = Object.entries(parsed.metrics);
-      if (metricEntries.length === 0 && parsed.progress === undefined) {
+      const hasGoalFields =
+        parsed.progress !== undefined ||
+        parsed.step !== undefined ||
+        parsed.totalSteps !== undefined ||
+        parsed.unitsDone !== undefined ||
+        parsed.unitsTotal !== undefined ||
+        parsed.stage !== undefined ||
+        parsed.message !== undefined;
+      if (metricEntries.length === 0 && !hasGoalFields) {
         return;
       }
       for (const [k, v] of metricEntries) {
@@ -1902,9 +2176,26 @@ export class CommandExecutor implements TaskExecutor {
       if (parsed.progress !== undefined) {
         lastProgress = parsed.progress;
       }
+      if (parsed.stage !== undefined) {
+        lastStage = parsed.stage;
+      }
+      if (parsed.unitLabel !== undefined) {
+        lastUnitLabel = parsed.unitLabel;
+      }
+      if (parsed.unitsDone !== undefined) {
+        lastUnitsDone = parsed.unitsDone;
+      } else if (parsed.step !== undefined) {
+        lastUnitsDone = parsed.step;
+      }
+      if (parsed.unitsTotal !== undefined) {
+        lastUnitsTotal = parsed.unitsTotal;
+      } else if (parsed.totalSteps !== undefined) {
+        lastUnitsTotal = parsed.totalSteps;
+      }
+
       const summaryParts: string[] = [];
-      if (parsed.step !== undefined && parsed.totalSteps !== undefined) {
-        summaryParts.push(`step=${parsed.step}/${parsed.totalSteps}`);
+      if (lastUnitsDone !== undefined && lastUnitsTotal !== undefined) {
+        summaryParts.push(`step=${lastUnitsDone}/${lastUnitsTotal}`);
       }
       if (lastMetrics.loss !== undefined) {
         summaryParts.push(`loss=${lastMetrics.loss}`);
@@ -1913,26 +2204,39 @@ export class CommandExecutor implements TaskExecutor {
         summaryParts.push(`lr=${lastMetrics.lr}`);
       }
       const message =
-        summaryParts.length > 0 ? summaryParts.join(' ') : trimmed.slice(0, 200);
+        parsed.message !== undefined
+          ? parsed.message
+          : summaryParts.length > 0
+            ? summaryParts.join(' ')
+            : lastStage
+              ? lastStage
+              : trimmed.slice(0, 200);
       ctx.reportProgress(lastProgress, message);
-      if (
-        ctx.reportGoal &&
-        parsed.step !== undefined &&
-        parsed.totalSteps !== undefined &&
-        parsed.totalSteps > 0
-      ) {
+      if (ctx.reportGoal) {
         ctx.reportGoal({
-          unitsDone: parsed.step,
-          unitsTotal: parsed.totalSteps,
-          unitLabel: 'steps',
           progress: lastProgress,
-          message
+          ...(lastUnitsDone !== undefined ? { unitsDone: lastUnitsDone } : {}),
+          ...(lastUnitsTotal !== undefined ? { unitsTotal: lastUnitsTotal } : {}),
+          ...(lastUnitLabel !== undefined
+            ? { unitLabel: lastUnitLabel }
+            : lastUnitsDone !== undefined && lastUnitsTotal !== undefined
+              ? { unitLabel: 'steps' }
+              : {}),
+          ...(lastStage !== undefined ? { stage: lastStage } : {}),
+          message,
+          ...(Object.keys(lastMetrics).length > 0
+            ? { metrics: { ...lastMetrics } }
+            : {})
         });
       }
     };
 
     const MAX_LINE_BUFFER_BYTES = 65_536;
-    const consumeLines = (lineBuf: string, chunkStr: string): string => {
+    const consumeLines = (
+      lineBuf: string,
+      chunkStr: string,
+      isStderr: boolean
+    ): string => {
       let nextBuf = lineBuf + chunkStr;
       const lines = nextBuf.split(/\r\n|\n|\r/);
       nextBuf = lines.pop() ?? '';
@@ -1943,7 +2247,7 @@ export class CommandExecutor implements TaskExecutor {
         }
       }
       for (const line of lines) {
-        handleLine(line);
+        handleLine(line, isStderr);
       }
       return nextBuf;
     };
@@ -1951,10 +2255,10 @@ export class CommandExecutor implements TaskExecutor {
     const feedChunk = (chunkStr: string, isStderr: boolean): void => {
       if (isStderr) {
         stderrTail = appendBoundedTail(stderrTail, chunkStr, this.maxOutputTailBytes);
-        stderrLineBuf = consumeLines(stderrLineBuf, chunkStr);
+        stderrLineBuf = consumeLines(stderrLineBuf, chunkStr, true);
       } else {
         stdoutTail = appendBoundedTail(stdoutTail, chunkStr, this.maxOutputTailBytes);
-        stdoutLineBuf = consumeLines(stdoutLineBuf, chunkStr);
+        stdoutLineBuf = consumeLines(stdoutLineBuf, chunkStr, false);
       }
     };
 
@@ -1972,6 +2276,17 @@ export class CommandExecutor implements TaskExecutor {
         shell: false,
         windowsHide: true
       });
+
+      ctx.setLiveTaskProvider?.(() => ({
+        taskId: ctx.task.id,
+        stdoutTail,
+        stderrTail,
+        metrics: { ...lastMetrics },
+        ...(ctx.task.goal !== undefined ? { goal: ctx.task.goal } : {}),
+        ...(typeof child.pid === 'number'
+          ? { childPid: child.pid, childCommand: command }
+          : {})
+      }));
 
       const terminateChild = (err: Error): void => {
         if (terminationReason) {
@@ -2005,6 +2320,7 @@ export class CommandExecutor implements TaskExecutor {
       };
 
       const cleanup = (): void => {
+        ctx.setLiveTaskProvider?.(null);
         ctx.signal.removeEventListener('abort', onAbort);
         if (killTimer !== undefined) {
           clearTimeout(killTimer);
@@ -2058,11 +2374,11 @@ export class CommandExecutor implements TaskExecutor {
         cleanup();
 
         if (stdoutLineBuf.length > 0) {
-          handleLine(stdoutLineBuf);
+          handleLine(stdoutLineBuf, false);
           stdoutLineBuf = '';
         }
         if (stderrLineBuf.length > 0) {
-          handleLine(stderrLineBuf);
+          handleLine(stderrLineBuf, true);
           stderrLineBuf = '';
         }
 
@@ -3179,6 +3495,96 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
     }
   };
 
+  const probeNvidiaFn = opts.probeNvidiaGpu ?? probeNvidiaGpu;
+  const probeAppleFn = opts.probeAppleSiliconGpu ?? probeAppleSiliconGpu;
+  const probeMacPressureFn = opts.probeMacOsMemoryPressure ?? probeMacOsMemoryPressure;
+  const probeChildFn = opts.probeChildProcessVitals ?? probeChildProcessVitals;
+
+  const sampleLiveVitals = async (
+    ctx: LiveVitalsSampleContext
+  ): Promise<LiveWorkerVitals> => {
+    const caps = node.getCapabilities();
+    const vitals: LiveWorkerVitals = { ...ctx.baseTelemetry };
+    try {
+      const mem = process.memoryUsage();
+      if (Number.isFinite(mem.rss) && mem.rss >= 0) {
+        vitals.rssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10;
+      }
+    } catch {
+      // Ignore memoryUsage errors.
+    }
+
+    const battery = await batteryReader().catch(() => undefined);
+    if (battery) {
+      if (vitals.batteryLevel === undefined) {
+        vitals.batteryLevel = battery.batteryLevel;
+      }
+      if (vitals.batteryCharging === undefined && battery.batteryCharging !== undefined) {
+        vitals.batteryCharging = battery.batteryCharging;
+      }
+    }
+
+    const backends = new Set(
+      (caps?.nativeGpuBackends ?? []).map((b) => String(b).toLowerCase())
+    );
+    const hasCuda =
+      backends.has('cuda') ||
+      caps?.gpuVendor?.toLowerCase() === 'nvidia' ||
+      /nvidia|geforce|rtx|gtx/i.test(caps?.gpuRenderer ?? '');
+    const hasApple =
+      backends.has('mps') ||
+      backends.has('metal') ||
+      backends.has('mlx') ||
+      caps?.gpuVendor?.toLowerCase() === 'apple' ||
+      /\bapple\s+m\d/i.test(caps?.gpuRenderer ?? '');
+
+    const [nvidiaInfo, appleInfo, macPressure, childVitals] = await Promise.all([
+      hasCuda ? probeNvidiaFn().catch(() => null) : Promise.resolve(null),
+      hasApple && !caps?.gpuRenderer
+        ? probeAppleFn().catch(() => null)
+        : Promise.resolve(null),
+      hasApple ? probeMacPressureFn().catch(() => undefined) : Promise.resolve(undefined),
+      ctx.childPid !== undefined
+        ? probeChildFn(ctx.childPid, ctx.childCommand).catch(() => undefined)
+        : Promise.resolve(undefined)
+    ]);
+
+    if (nvidiaInfo) {
+      const gpu: LiveGpuVitals = {
+        backend: 'cuda',
+        name: nvidiaInfo.name,
+        vramTotalMb: nvidiaInfo.vramMb
+      };
+      if (nvidiaInfo.gpuUtilPct !== undefined) {
+        gpu.gpuUtilPct = nvidiaInfo.gpuUtilPct;
+      }
+      if (nvidiaInfo.vramUsedMb !== undefined) {
+        gpu.vramUsedMb = nvidiaInfo.vramUsedMb;
+      }
+      vitals.gpu = gpu;
+    } else if (hasApple) {
+      const unifiedMemoryMb =
+        caps?.unifiedMemoryMb ?? appleInfo?.unifiedMemoryMb;
+      const gpu: LiveGpuVitals = {
+        backend: backends.has('mps') ? 'mps' : 'metal',
+        name: caps?.gpuRenderer || appleInfo?.name || 'Apple Silicon GPU'
+      };
+      if (unifiedMemoryMb !== undefined && unifiedMemoryMb > 0) {
+        gpu.unifiedMemoryMb = unifiedMemoryMb;
+      }
+      if (macPressure) {
+        gpu.memoryPressure = macPressure;
+      }
+      vitals.gpu = gpu;
+    }
+
+    if (childVitals) {
+      vitals.childProcess = childVitals;
+    }
+
+    return vitals;
+  };
+
   const volunteerOpts: VolunteerNodeOptions & { authToken?: string } = {
     client,
     registry,
@@ -3197,6 +3603,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
     reconnectMaxMs: opts.reconnectMaxMs,
     pollMinBackoffMs: opts.pollMinBackoffMs,
     pollMaxBackoffMs: opts.pollMaxBackoffMs,
+    sampleLiveVitals,
     ...(authToken ? { authToken } : {}),
     probeFn: async (probeOpts) => {
       const probed = await probeNodeCapabilitiesAsync({
@@ -3542,6 +3949,10 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
       const type = typeof ev.type === 'string' ? ev.type : eventName;
       if (type === 'snapshot') {
         checkBuildVersionCandidate(ev.data?.buildVersion, 'sse-snapshot');
+        return;
+      }
+      if (type === 'worker.telemetry_pull_req') {
+        node.handleExternalEvent(parsed as GridEvent);
         return;
       }
       if (type !== 'worker.reload') {

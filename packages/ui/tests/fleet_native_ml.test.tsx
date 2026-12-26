@@ -421,7 +421,7 @@ describe('Worker version badge & detectUiWorkerVersion', () => {
 });
 
 describe('Fleet FLOPS TFLOPS formatting & CPU/GPU breakdown tooltips', () => {
-  it('renders Total GFLOPS as TFLOPS when >= 1000 with CPU + GPU breakdown tooltip and shows both in FleetRadar', () => {
+  it('renders Total GFLOPS as TFLOPS when >= 1000 with visible GPU & CPU FLOPS in Fleet rows, KPI breakdown, and FleetRadar', () => {
     const cudaNode = makeWorker('wrk-telkutaga', 'telkutaga', {
       webgpu: false,
       platform: 'windows',
@@ -433,18 +433,51 @@ describe('Fleet FLOPS TFLOPS formatting & CPU/GPU breakdown tooltips', () => {
       gpuGflops: 46_000,
       tags: ['cuda', 'vram-16gb']
     });
+    const cpuOnlyNode = makeWorker('wrk-rpi5', 'homeassistant-rpi5', {
+      webgpu: false,
+      platform: 'linux',
+      cores: 4,
+      cpuGflops: 12.6,
+      gpuGflops: 0,
+      tags: ['rpi5']
+    });
+
+    const midGpuNode = makeWorker('wrk-midgpu', 'Office-Mac-WebGPU', {
+      webgpu: true,
+      platform: 'macos',
+      cores: 8,
+      gpuVendor: 'apple',
+      gpuRenderer: 'Apple M1',
+      cpuGflops: 44.3,
+      gpuGflops: 537
+    });
 
     const { container } = render(() => (
-      <FleetPanel workers={[cudaNode]} localWorkerId={null} connected={true} />
+      <FleetPanel
+        workers={[cudaNode, midGpuNode, cpuOnlyNode]}
+        localWorkerId={null}
+        connected={true}
+      />
     ));
 
     const totalKpi = within(container).getByTestId('fleet-total-gflops');
-    expect(totalKpi).toHaveTextContent('46.07 TFLOPS');
-    expect(totalKpi).toHaveAttribute('title', 'CPU 68.4 GFLOPS + GPU 46.00 TFLOPS');
+    expect(totalKpi).toHaveTextContent('46.66 TFLOPS');
+    expect(totalKpi).toHaveAttribute('title', 'CPU 125 GFLOPS + GPU 46.54 TFLOPS');
+    expect(within(totalKpi).getByTestId('fleet-gflops-breakdown')).toHaveTextContent(
+      '46.54 TFLOPS GPU · 125 GFLOPS CPU'
+    );
 
-    const row = container.querySelector('tr[data-worker-id="wrk-telkutaga"]') as HTMLElement;
-    expect(within(row).getByText('46.00 TFLOPS')).toBeInTheDocument();
-    expect(within(row).getByText('CPU 68.4 GFLOPS')).toBeInTheDocument();
+    const cudaRow = container.querySelector('tr[data-worker-id="wrk-telkutaga"]') as HTMLElement;
+    expect(within(cudaRow).getByTestId('worker-gpu-flops')).toHaveTextContent('46.00 TFLOPS GPU');
+    expect(within(cudaRow).getByTestId('worker-cpu-flops')).toHaveTextContent('68.4 GFLOPS CPU');
+
+    const midRow = container.querySelector('tr[data-worker-id="wrk-midgpu"]') as HTMLElement;
+    expect(within(midRow).getByTestId('worker-gpu-flops')).toHaveTextContent('537 GFLOPS GPU');
+    expect(within(midRow).getByTestId('worker-cpu-flops')).toHaveTextContent('44.3 GFLOPS CPU');
+
+    const cpuRow = container.querySelector('tr[data-worker-id="wrk-rpi5"]') as HTMLElement;
+    expect(within(cpuRow).getByTestId('worker-gpu-flops')).toHaveTextContent('0 GFLOPS GPU');
+    expect(within(cpuRow).getByTestId('worker-cpu-flops')).toHaveTextContent('12.6 GFLOPS CPU');
 
     const radar = render(() => (
       <FleetRadar workers={[cudaNode]} localWorkerId={null} selectedWorkerId="wrk-telkutaga" />

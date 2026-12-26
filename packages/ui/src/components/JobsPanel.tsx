@@ -8,11 +8,14 @@ import {
 } from '../utils/format';
 import type { DemoJobKind } from '../utils/format';
 import { MandelbrotMosaic, type MandelbrotTile } from './MandelbrotMosaic';
+import { LiveTelemetryDrawer, type LiveInspectTarget } from './LiveTelemetryDrawer';
 
 export interface JobsPanelProps {
   jobs: JobRecord[];
   busyAction?: boolean;
   onlineWorkerCount?: number;
+  coordinatorUrl?: string;
+  authToken?: string;
   onLaunchDemo: (kind: DemoJobKind) => void;
   onOpenEnqueueModal: () => void;
   onCancelJob: (jobId: string) => void;
@@ -351,7 +354,8 @@ export function extractMlTrainingSummary(
     for (const task of ordered) {
       const fromResult = extractFromContainer(task.result);
       const fromCkpt = task.checkpoint ? extractFromContainer(task.checkpoint.state) : {};
-      const fromTask = mergeMlFields(fromCkpt, fromResult);
+      const fromGoal = task.goal ? extractFromContainer(task.goal) : {};
+      const fromTask = mergeMlFields(mergeMlFields(fromGoal, fromCkpt), fromResult);
       if (
         fromTask.loss !== undefined ||
         fromTask.valLoss !== undefined ||
@@ -420,6 +424,7 @@ const TASK_CHIP_COLLAPSE_LIMIT = 12;
 
 export function JobsPanel(props: JobsPanelProps) {
   const [expandedJobId, setExpandedJobId] = createSignal<string | null>(null);
+  const [inspectedTarget, setInspectedTarget] = createSignal<LiveInspectTarget | null>(null);
   const [expandedTasksMap, setExpandedTasksMap] = createSignal<Record<string, boolean>>({});
   const [loadingResultsId, setLoadingResultsId] = createSignal<string | null>(null);
   const [resultsMap, setResultsMap] = createSignal<Record<string, TaskRecord[]>>({});
@@ -597,6 +602,36 @@ export function JobsPanel(props: JobsPanelProps) {
     }
   }
 
+  async function inspectJobLiveLogs(job: JobRecord) {
+    let tasks = resultsMap()[job.id];
+    if (!tasks || tasks.length === 0) {
+      try {
+        tasks = await props.onFetchJobResults(job.id);
+        setResultsMap((prev) => ({ ...prev, [job.id]: tasks! }));
+      } catch (error) {
+        setResultsErrorMap((prev) => ({
+          ...prev,
+          [job.id]:
+            error instanceof Error ? error.message : 'Failed to load job tasks'
+        }));
+        return;
+      }
+    }
+    const targetTask =
+      tasks.find((t) => t.status === 'leased') ??
+      tasks.find((t) => t.status === 'completed' || t.status === 'failed') ??
+      tasks[0];
+    if (!targetTask) {
+      return;
+    }
+    setInspectedTarget({
+      kind: 'task',
+      taskId: targetTask.id,
+      taskKey: targetTask.key,
+      jobName: job.name
+    });
+  }
+
   return (
     <section
       class="flex flex-col gap-5 rounded-2xl border border-border bg-surface p-5 shadow-[var(--tg-shadow-panel)] animate-panel-in sm:p-6"
@@ -701,6 +736,16 @@ export function JobsPanel(props: JobsPanelProps) {
                         </div>
 
                         <div class="flex shrink-0 items-center gap-1">
+                          <Show when={job().status === 'running' || job().leasedTasks > 0}>
+                            <button
+                              type="button"
+                              class={GHOST_BTN}
+                              data-testid="job-live-logs-btn"
+                              onClick={() => void inspectJobLiveLogs(job())}
+                            >
+                              Live Logs
+                            </button>
+                          </Show>
                           <Show when={canCancel()}>
                             <button
                               type="button"
@@ -983,6 +1028,21 @@ export function JobsPanel(props: JobsPanelProps) {
                                                   resumed
                                                 </span>
                                               </Show>
+                                              <button
+                                                type="button"
+                                                class="ml-auto cursor-pointer rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] font-medium text-muted transition-colors hover:border-border-strong hover:text-ink"
+                                                data-testid="task-live-logs-btn"
+                                                onClick={() =>
+                                                  setInspectedTarget({
+                                                    kind: 'task',
+                                                    taskId: task.id,
+                                                    taskKey: task.key,
+                                                    jobName: job().name
+                                                  })
+                                                }
+                                              >
+                                                Live Logs
+                                              </button>
                                             </div>
                                           )}
                                         </For>
@@ -1013,6 +1073,30 @@ export function JobsPanel(props: JobsPanelProps) {
                                           tilesX={mosaic().tilesX}
                                           tilesY={mosaic().tilesY}
                                         />
+                                      </div>
+                                    </Show>
+
+                                    <Show when={tasks().some((t) => t.status === 'leased')}>
+                                      <div class="flex flex-wrap items-center gap-1.5">
+                                        <For each={tasks().filter((t) => t.status === 'leased')}>
+                                          {(leasedTask) => (
+                                            <button
+                                              type="button"
+                                              class={GHOST_BTN}
+                                              data-testid="task-live-logs-btn"
+                                              onClick={() =>
+                                                setInspectedTarget({
+                                                  kind: 'task',
+                                                  taskId: leasedTask.id,
+                                                  taskKey: leasedTask.key,
+                                                  jobName: job().name
+                                                })
+                                              }
+                                            >
+                                              Live Logs: {leasedTask.key}
+                                            </button>
+                                          )}
+                                        </For>
                                       </div>
                                     </Show>
 
@@ -1051,6 +1135,13 @@ export function JobsPanel(props: JobsPanelProps) {
             )}
           </For>
         </div>
+
+        <LiveTelemetryDrawer
+          target={inspectedTarget()}
+          coordinatorUrl={props.coordinatorUrl}
+          authToken={props.authToken}
+          onClose={() => setInspectedTarget(null)}
+        />
       </Show>
     </section>
   );

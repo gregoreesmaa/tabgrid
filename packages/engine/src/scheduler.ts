@@ -4,10 +4,17 @@ import {
   type DeviceCapabilities,
   type GridEvent,
   type LeaseGrant,
+  type LiveTaskLogSnapshot,
+  type LiveWorkerVitals,
   type RunnerPerformanceTelemetry,
   type TaskCheckpointSubmission,
   type TaskGoalTelemetry,
   type TaskRecord,
+  type TelemetryPullRequest,
+  type WorkerLiveTelemetrySnapshot,
+  type WorkerLogEntry,
+  type WorkerLogLevel,
+  type WorkerLogStream,
   type WorkerRecord
 } from '@tabgrid/protocol';
 import { probeCapabilities } from './capabilities.js';
@@ -23,10 +30,14 @@ import {
   type ExecutorContext,
   type ExecutorRegistry
 } from './executors/index.js';
-import type { ReportGoalInput, SaveCheckpointOptions } from './executors/types.js';
+import type {
+  LiveTaskSnapshotProvider,
+  ReportGoalInput,
+  SaveCheckpointOptions
+} from './executors/types.js';
 import { OpfsAssetCache } from './opfs_cache.js';
 import { yieldToPaint } from './paint_yield.js';
-import { GoalProgressTracker, TelemetryTracker } from './telemetry.js';
+import { GoalProgressTracker, TelemetryTracker, WorkerLogRingBuffer } from './telemetry.js';
 import { WakeLockManager, type WakeLockState } from './wake_lock.js';
 import {
   runTaskWithTimeout,
@@ -90,6 +101,13 @@ export interface CapabilityProbeOptions {
   runBenchmark?: boolean;
 }
 
+export interface LiveVitalsSampleContext {
+  baseTelemetry: RunnerPerformanceTelemetry;
+  activeTaskIds: string[];
+  childPid?: number;
+  childCommand?: string;
+}
+
 export interface VolunteerNodeOptions {
   client: GridClient;
   authToken?: string;
@@ -104,6 +122,7 @@ export interface VolunteerNodeOptions {
   gpuConcurrency?: number;
   useWakeLock?: boolean;
   externalEvents?: boolean;
+  captureConsole?: boolean;
   heartbeatIntervalMs?: number;
   busyHeartbeatMs?: number;
   maxMissedHeartbeats?: number;
@@ -115,6 +134,9 @@ export interface VolunteerNodeOptions {
   maxActivityEntries?: number;
   runBenchmarkOnProbe?: boolean;
   probeFn?: (opts?: CapabilityProbeOptions) => Promise<DeviceCapabilities>;
+  sampleLiveVitals?: (
+    ctx: LiveVitalsSampleContext
+  ) => Promise<LiveWorkerVitals> | LiveWorkerVitals;
   onActivity?: (entry: ActivityEntry) => void;
   onWakeLockChange?: (state: WakeLockState) => void;
   onReloadRequest?: (data: {
@@ -152,6 +174,88 @@ const DEFAULT_POLL_MAX_BACKOFF_MS = 3_000;
 const DEFAULT_TASK_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_ACTIVITY_ENTRIES = 200;
 const DISCONNECT_ABORT_REASON = 'connection-lost';
+
+type ConsoleSink = (level: WorkerLogLevel, line: string) => void;
+
+const activeConsoleSinks = new Set<ConsoleSink>();
+let savedConsoleMethods: {
+  log: typeof console.log;
+  warn: typeof console.warn;
+  error: typeof console.error;
+} | null = null;
+
+function formatConsoleArg(arg: unknown): string {
+  if (typeof arg === 'string') {
+    return arg;
+  }
+  if (arg instanceof Error) {
+    return arg.stack || arg.message || String(arg);
+  }
+  if (
+    typeof arg === 'number' ||
+    typeof arg === 'boolean' ||
+    typeof arg === 'bigint' ||
+    arg === null ||
+    arg === undefined
+  ) {
+    return String(arg);
+  }
+  try {
+    return JSON.stringify(arg);
+  } catch {
+    return String(arg);
+  }
+}
+
+function registerConsoleSink(sink: ConsoleSink): () => void {
+  if (typeof console === 'undefined') {
+    return () => {};
+  }
+  activeConsoleSinks.add(sink);
+  if (savedConsoleMethods === null && activeConsoleSinks.size > 0) {
+    const origLog = console.log.bind(console);
+    const origWarn = console.warn.bind(console);
+    const origError = console.error.bind(console);
+    savedConsoleMethods = { log: origLog, warn: origWarn, error: origError };
+    const dispatch = (level: WorkerLogLevel, args: unknown[]): void => {
+      if (activeConsoleSinks.size === 0) {
+        return;
+      }
+      const line = args.map(formatConsoleArg).join(' ');
+      if (!line) {
+        return;
+      }
+      for (const s of activeConsoleSinks) {
+        try {
+          s(level, line);
+        } catch {
+          // Never interfere with console output.
+        }
+      }
+    };
+    console.log = (...args: unknown[]) => {
+      origLog(...args);
+      dispatch('info', args);
+    };
+    console.warn = (...args: unknown[]) => {
+      origWarn(...args);
+      dispatch('warn', args);
+    };
+    console.error = (...args: unknown[]) => {
+      origError(...args);
+      dispatch('error', args);
+    };
+  }
+  return () => {
+    activeConsoleSinks.delete(sink);
+    if (activeConsoleSinks.size === 0 && savedConsoleMethods !== null) {
+      console.log = savedConsoleMethods.log;
+      console.warn = savedConsoleMethods.warn;
+      console.error = savedConsoleMethods.error;
+      savedConsoleMethods = null;
+    }
+  };
+}
 
 function isLiveWorkerState(state: VolunteerState): boolean {
   return (
@@ -234,7 +338,11 @@ export class VolunteerNode {
   private readonly defaultTaskTimeoutMs: number;
   private readonly maxActivityEntries: number;
   private readonly runBenchmarkOnProbe: boolean;
+  private readonly captureConsole: boolean;
   private readonly probeFn: (opts?: CapabilityProbeOptions) => Promise<DeviceCapabilities>;
+  private readonly sampleLiveVitals?: (
+    ctx: LiveVitalsSampleContext
+  ) => Promise<LiveWorkerVitals> | LiveWorkerVitals;
   private readonly onActivityCallback?: (entry: ActivityEntry) => void;
   private readonly onWakeLockChange?: (state: WakeLockState) => void;
   private readonly onReloadRequest?: (data: {
@@ -263,6 +371,9 @@ export class VolunteerNode {
   private consecutiveNetworkFailures = 0;
 
   private readonly activeLanes = new Map<string, ActiveLane>();
+  private readonly liveTaskProviders = new Map<string, LiveTaskSnapshotProvider>();
+  private readonly logBuffer: WorkerLogRingBuffer;
+  private unregisterConsoleCapture: (() => void) | null = null;
   private readonly listeners = new Set<VolunteerStateListener>();
   private readonly activity: ActivityEntry[] = [];
   private activitySeq = 0;
@@ -352,7 +463,10 @@ export class VolunteerNode {
     this.defaultTaskTimeoutMs = opts.defaultTaskTimeoutMs ?? DEFAULT_TASK_TIMEOUT_MS;
     this.maxActivityEntries = Math.max(1, opts.maxActivityEntries ?? DEFAULT_MAX_ACTIVITY_ENTRIES);
     this.runBenchmarkOnProbe = opts.runBenchmarkOnProbe ?? true;
+    this.captureConsole = opts.captureConsole ?? true;
     this.probeFn = opts.probeFn ?? ((probeOpts) => probeCapabilities(probeOpts));
+    this.sampleLiveVitals = opts.sampleLiveVitals;
+    this.logBuffer = new WorkerLogRingBuffer({ maxLines: 200, maxBytes: 16_384, now: opts.now });
     this.onActivityCallback = opts.onActivity;
     this.onWakeLockChange = opts.onWakeLockChange;
     this.onReloadRequest = opts.onReloadRequest;
@@ -416,6 +530,10 @@ export class VolunteerNode {
 
   getActivity(): ActivityEntry[] {
     return [...this.activity];
+  }
+
+  getLogBufferEntries(taskId?: string): WorkerLogEntry[] {
+    return this.logBuffer.getEntries(taskId);
   }
 
   getSnapshot(): VolunteerNodeSnapshot {
@@ -963,6 +1081,18 @@ export class VolunteerNode {
       return;
     }
 
+    if (eventType === 'worker.telemetry_pull_req') {
+      const data = (ev.data ?? {}) as Partial<TelemetryPullRequest>;
+      if (
+        typeof data.requestId === 'string' &&
+        data.requestId.trim().length > 0 &&
+        (!data.workerId || data.workerId === this.worker?.id)
+      ) {
+        void this.respondToTelemetryPull(data.requestId.trim(), data.taskId);
+      }
+      return;
+    }
+
     if (eventType === 'task.cancelled') {
       const data = ev.data as { taskId?: string };
       if (data?.taskId) {
@@ -1031,6 +1161,164 @@ export class VolunteerNode {
   private recordHeartbeatRtt(rttMs: unknown): void {
     if (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0) {
       this.telemetry.recordRtt(rttMs);
+    }
+  }
+
+  private ensureConsoleCapture(): void {
+    if (!this.captureConsole || this.unregisterConsoleCapture !== null) {
+      return;
+    }
+    const hasNonCommandLane = Array.from(this.activeLanes.values()).some(
+      (lane) => lane.task.executor !== 'command'
+    );
+    if (!hasNonCommandLane) {
+      return;
+    }
+    this.unregisterConsoleCapture = registerConsoleSink((level, line) => {
+      const nonCmdLanes = Array.from(this.activeLanes.values()).filter(
+        (lane) => lane.task.executor !== 'command'
+      );
+      const taskId = nonCmdLanes.length === 1 ? nonCmdLanes[0]!.task.id : undefined;
+      this.logBuffer.push({
+        stream: 'console',
+        level,
+        line,
+        ...(taskId ? { taskId } : {})
+      });
+    });
+  }
+
+  private releaseConsoleCaptureIfIdle(): void {
+    if (this.unregisterConsoleCapture === null) {
+      return;
+    }
+    const hasNonCommandLane = Array.from(this.activeLanes.values()).some(
+      (lane) => lane.task.executor !== 'command'
+    );
+    if (!hasNonCommandLane) {
+      this.unregisterConsoleCapture();
+      this.unregisterConsoleCapture = null;
+    }
+  }
+
+  async buildLiveTelemetrySnapshot(taskId?: string): Promise<WorkerLiveTelemetrySnapshot | null> {
+    const workerId = this.worker?.id;
+    if (!workerId) {
+      return null;
+    }
+
+    const baseTelemetry = this.buildTelemetry();
+    const activeLanesList = Array.from(this.activeLanes.values());
+    const activeTaskIds = activeLanesList.map((lane) => lane.task.id);
+    const taskLogs: Record<string, LiveTaskLogSnapshot> = {};
+    let childPid: number | undefined;
+    let childCommand: string | undefined;
+
+    for (const lane of activeLanesList) {
+      const id = lane.task.id;
+      const provider = this.liveTaskProviders.get(id);
+      const provided = provider ? provider() : undefined;
+      if (provided?.childPid !== undefined && childPid === undefined) {
+        childPid = provided.childPid;
+        childCommand = provided.childCommand;
+      }
+      if (taskId && id !== taskId) {
+        continue;
+      }
+      const laneEntries = this.logBuffer.getEntries(id);
+      const stdoutTail =
+        provided?.stdoutTail ?? this.logBuffer.getStreamTail('stdout', id);
+      const stderrTail =
+        provided?.stderrTail ?? this.logBuffer.getStreamTail('stderr', id);
+      const goal = provided?.goal ?? lane.lastGoal ?? lane.task.goal;
+      taskLogs[id] = {
+        taskId: id,
+        logs: laneEntries,
+        ...(stdoutTail ? { stdoutTail } : {}),
+        ...(stderrTail ? { stderrTail } : {}),
+        ...(provided?.metrics !== undefined ? { metrics: provided.metrics } : {}),
+        ...(goal !== undefined ? { goal } : {})
+      };
+    }
+
+    let vitals: LiveWorkerVitals = { ...baseTelemetry };
+    if (this.sampleLiveVitals) {
+      try {
+        vitals = await this.sampleLiveVitals({
+          baseTelemetry,
+          activeTaskIds,
+          ...(childPid !== undefined ? { childPid } : {}),
+          ...(childCommand !== undefined ? { childCommand } : {})
+        });
+      } catch {
+        vitals = { ...baseTelemetry };
+      }
+    } else if (this.capabilities?.webgpu && !vitals.gpu) {
+      vitals.gpu = {
+        backend: 'webgpu',
+        name: this.capabilities.gpuRenderer || this.capabilities.gpuVendor || 'WebGPU'
+      };
+    }
+
+    const scopedLogs = taskId
+      ? this.logBuffer.getEntries(taskId)
+      : this.logBuffer.getEntries();
+    const targetTaskId = taskId ?? activeTaskIds[0];
+    const targetTaskSnap = targetTaskId ? taskLogs[targetTaskId] : undefined;
+    const stdoutTail =
+      targetTaskSnap?.stdoutTail ?? this.logBuffer.getStreamTail('stdout', taskId);
+    const stderrTail =
+      targetTaskSnap?.stderrTail ?? this.logBuffer.getStreamTail('stderr', taskId);
+    const goal =
+      targetTaskSnap?.goal ??
+      (targetTaskId ? this.activeLanes.get(targetTaskId)?.lastGoal : this.lastGoal);
+
+    const snapshot: WorkerLiveTelemetrySnapshot = {
+      workerId,
+      sampledAt: this.now(),
+      vitals,
+      logs: scopedLogs
+    };
+    if (targetTaskId) {
+      snapshot.activeTaskId = targetTaskId;
+    }
+    if (stdoutTail) {
+      snapshot.stdoutTail = stdoutTail;
+    }
+    if (stderrTail) {
+      snapshot.stderrTail = stderrTail;
+    }
+    if (targetTaskSnap?.metrics !== undefined) {
+      snapshot.metrics = targetTaskSnap.metrics;
+    } else if (goal?.metrics !== undefined) {
+      snapshot.metrics = goal.metrics;
+    }
+    if (goal !== undefined) {
+      snapshot.goal = goal;
+    }
+    if (Object.keys(taskLogs).length > 0) {
+      snapshot.taskLogs = taskLogs;
+    }
+    return snapshot;
+  }
+
+  private async respondToTelemetryPull(requestId: string, taskId?: string): Promise<void> {
+    const workerId = this.worker?.id;
+    if (!workerId) {
+      return;
+    }
+    try {
+      const snapshot = await this.buildLiveTelemetrySnapshot(taskId);
+      if (!snapshot) {
+        return;
+      }
+      await this.client.submitLiveTelemetry(workerId, {
+        requestId,
+        workerId,
+        snapshot
+      });
+    } catch {
+      // Best-effort on-demand pull response; never disrupt running worker lanes.
     }
   }
 
@@ -1656,6 +1944,7 @@ export class VolunteerNode {
     this.lastTaskId = grant.task.id;
     this.lastGoal = initialGoal;
     this.activeLanes.set(grant.task.id, lane);
+    this.ensureConsoleCapture();
     this.telemetry.setActiveLanes(this.activeLanes.size);
     if (wasIdle && this.state === 'running') {
       this.scheduleNextHeartbeat(this.busyHeartbeatMs);
@@ -1717,7 +2006,16 @@ export class VolunteerNode {
             ...(message !== undefined ? { message } : {})
           });
           lane.lastGoal = updatedGoal;
+          task.goal = updatedGoal;
           this.lastGoal = updatedGoal;
+          if (task.executor !== 'command' && message !== undefined && message.trim().length > 0) {
+            this.logBuffer.push({
+              stream: 'progress',
+              level: 'info',
+              line: `${Math.round(lane.progress * 100)}% ${message}`,
+              taskId: task.id
+            });
+          }
           this.emitState();
         },
         reportGoal: (goal: ReportGoalInput) => {
@@ -1726,6 +2024,7 @@ export class VolunteerNode {
           }
           const updatedGoal = lane.goalTracker.update(goal);
           lane.lastGoal = updatedGoal;
+          task.goal = updatedGoal;
           this.lastGoal = updatedGoal;
           lane.progress = updatedGoal.progress;
           task.progress = updatedGoal.progress;
@@ -1733,7 +2032,42 @@ export class VolunteerNode {
             lane.progressMessage = updatedGoal.message;
             task.progressMessage = updatedGoal.message;
           }
+          if (task.executor !== 'command') {
+            const goalMsg =
+              updatedGoal.message ||
+              [
+                updatedGoal.stage,
+                updatedGoal.unitsDone !== undefined && updatedGoal.unitsTotal !== undefined
+                  ? `${updatedGoal.unitsDone}/${updatedGoal.unitsTotal}${updatedGoal.unitLabel ? ` ${updatedGoal.unitLabel}` : ''}`
+                  : undefined
+              ]
+                .filter(Boolean)
+                .join(' ');
+            if (goalMsg) {
+              this.logBuffer.push({
+                stream: 'goal',
+                level: 'info',
+                line: `${Math.round(updatedGoal.progress * 100)}% ${goalMsg}`,
+                taskId: task.id
+              });
+            }
+          }
           this.emitState();
+        },
+        appendLog: (stream: WorkerLogStream, level: WorkerLogLevel, line: string) => {
+          this.logBuffer.push({
+            stream,
+            level,
+            line,
+            taskId: task.id
+          });
+        },
+        setLiveTaskProvider: (provider: LiveTaskSnapshotProvider | null) => {
+          if (provider) {
+            this.liveTaskProviders.set(task.id, provider);
+          } else {
+            this.liveTaskProviders.delete(task.id);
+          }
         },
         saveCheckpoint: async (state: unknown, opts?: SaveCheckpointOptions): Promise<void> => {
           if (lane.abortController.signal.aborted) {
@@ -1902,12 +2236,14 @@ export class VolunteerNode {
       );
     } finally {
       this.client.releaseLeaseTracking?.(leaseToken);
+      this.liveTaskProviders.delete(task.id);
       if (!lane.abortController.signal.aborted) {
         lane.abortController.abort(laneAbortReason ?? new Error('Task lane finished'));
       }
       if (this.activeLanes.get(task.id) === lane) {
         this.activeLanes.delete(task.id);
       }
+      this.releaseConsoleCaptureIfIdle();
       this.telemetry.setActiveLanes(this.activeLanes.size);
       if (this.activeLanes.size === 0 && this.state === 'running') {
         this.scheduleNextHeartbeat(this.heartbeatIntervalMs);
@@ -1992,6 +2328,11 @@ export class VolunteerNode {
     this.sseConnected = false;
 
     this.detachWindowListeners();
+    if (this.unregisterConsoleCapture) {
+      this.unregisterConsoleCapture();
+      this.unregisterConsoleCapture = null;
+    }
+    this.liveTaskProviders.clear();
 
     const lanes = Array.from(this.activeLanes.values());
     if (lanes.length > 0) {
@@ -2104,6 +2445,13 @@ export class VolunteerNode {
     if (this.activity.length > this.maxActivityEntries) {
       this.activity.splice(0, this.activity.length - this.maxActivityEntries);
     }
+    this.logBuffer.push({
+      ts: entry.timestamp,
+      stream: 'system',
+      level: level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info',
+      line: entry.message,
+      ...(extra.taskId ? { taskId: extra.taskId } : {})
+    });
     this.onActivityCallback?.(entry);
   }
 }

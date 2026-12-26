@@ -13,6 +13,7 @@ import type {
   TaskGoalTelemetry,
   TaskRecord,
   TaskResultSubmission,
+  TelemetryPullResponse,
   WorkerRecord,
   WorkerReloadRequest,
   WorkerReloadResponse
@@ -89,6 +90,7 @@ export const SSE_EVENT_TYPES = [
   'worker.updated',
   'worker.offline',
   'worker.telemetry',
+  'worker.telemetry_pull_req',
   'worker.reload',
   'job.created',
   'job.updated',
@@ -458,6 +460,17 @@ export class GridClient {
 
   async triggerReload(req: WorkerReloadRequest = {}): Promise<WorkerReloadResponse> {
     return this.requestJson<WorkerReloadResponse>('POST', '/api/workers/reload', req);
+  }
+
+  async submitLiveTelemetry(
+    workerId: string,
+    payload: TelemetryPullResponse
+  ): Promise<void> {
+    await this.requestJson<void>(
+      'POST',
+      `/api/workers/${encodeURIComponent(workerId)}/telemetry/live`,
+      payload
+    );
   }
 
   subscribeEvents(
