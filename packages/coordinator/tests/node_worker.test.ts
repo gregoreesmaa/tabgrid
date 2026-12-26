@@ -10,6 +10,7 @@ import {
   formatDiagnosticsTable,
   formatHistoryTable,
   formatMetricsReport,
+  formatNodesTable,
   parseCliArgs,
   parseDurationSince,
   runCli,
@@ -17,9 +18,11 @@ import {
 } from '../src/cli.js';
 import {
   detectOnnxExecutionProviders,
+  formatCapabilityBanner,
   OnnxRuntimeNodeExecutor,
   parseDarwinBattery,
   parseLinuxBattery,
+  parseNvidiaSmiOutput,
   probeNodeCapabilities,
   probeNodeCapabilitiesAsync,
   readHostBattery,
@@ -1521,5 +1524,110 @@ describe('host battery telemetry', () => {
       resetHostBatteryCache();
       await rm(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('NVIDIA CUDA GPU capability detection and display', () => {
+  it('parses nvidia-smi CSV output and rejects malformed/empty strings', () => {
+    expect(
+      parseNvidiaSmiOutput('NVIDIA GeForce RTX 4080 SUPER, 16376, 610.88\n')
+    ).toEqual({
+      name: 'NVIDIA GeForce RTX 4080 SUPER',
+      vramMb: 16376,
+      driverVersion: '610.88'
+    });
+
+    // Multi-GPU output takes the first GPU line cleanly.
+    expect(
+      parseNvidiaSmiOutput(
+        '\nNVIDIA RTX A6000, 49140, 560.35.03\nNVIDIA GeForce RTX 3090, 24576, 560.35.03\n'
+      )
+    ).toEqual({
+      name: 'NVIDIA RTX A6000',
+      vramMb: 49140,
+      driverVersion: '560.35.03'
+    });
+
+    expect(parseNvidiaSmiOutput('')).toBeNull();
+    expect(parseNvidiaSmiOutput('   \n  ')).toBeNull();
+    expect(parseNvidiaSmiOutput('NVIDIA GeForce RTX 4080 SUPER, not-a-number, 610.88')).toBeNull();
+    expect(parseNvidiaSmiOutput('NVIDIA GeForce RTX 4080 SUPER, 0, 610.88')).toBeNull();
+    expect(parseNvidiaSmiOutput('incomplete-line')).toBeNull();
+  });
+
+  it('populates NVIDIA GPU metadata and deduplicated tags without setting webgpu=true', async () => {
+    const probed = await probeNodeCapabilitiesAsync({
+      tags: ['telkutaga', 'cuda', 'CUDA'],
+      runBenchmark: false,
+      loadWebGpu: async () => null,
+      loadOnnxRuntime: async () => null,
+      probeNvidiaGpu: async () => ({
+        name: 'NVIDIA GeForce RTX 4080 SUPER',
+        vramMb: 16376,
+        driverVersion: '610.88'
+      })
+    });
+
+    expect(validateCapabilities(probed.capabilities).ok).toBe(true);
+    expect(probed.capabilities.webgpu).toBe(false);
+    expect(probed.capabilities.gpuVendor).toBe('nvidia');
+    expect(probed.capabilities.gpuRenderer).toBe('NVIDIA GeForce RTX 4080 SUPER');
+    expect(probed.capabilities.tags).toContain('nvidia');
+    expect(probed.capabilities.tags).toContain('cuda');
+    expect(probed.capabilities.tags).toContain('vram-16gb');
+    expect(
+      probed.capabilities.tags.filter((t) => t.toLowerCase() === 'cuda')
+    ).toHaveLength(1);
+
+    // Banner and nodes table display CUDA GPU cleanly instead of 'none'.
+    const banner = formatCapabilityBanner({
+      url: 'http://127.0.0.1:8765',
+      workerId: 'wrk-4080',
+      workerName: 'telkutaga-rtx4080s',
+      concurrency: 1,
+      caps: probed.capabilities
+    });
+    expect(banner).toContain('GPU / NPU   : nvidia/NVIDIA GeForce RTX 4080 SUPER | npu=false');
+    expect(banner).toContain('webgpu=false');
+
+    const table = formatNodesTable([
+      {
+        id: 'wrk-4080',
+        name: 'telkutaga-rtx4080s',
+        status: 'online',
+        capabilities: probed.capabilities,
+        activeTasks: 0,
+        completedTasks: 0,
+        failedTasks: 0,
+        registeredAt: 1,
+        lastHeartbeatAt: 1
+      }
+    ]);
+    expect(table).toContain('nvidia/NVIDIA GeForce RTX 4080 SUPER');
+    expect(table).not.toContain('  none  ');
+  });
+
+  it('handles non-NVIDIA hosts cleanly with gpuRenderer empty and displays none', async () => {
+    const probed = await probeNodeCapabilitiesAsync({
+      runBenchmark: false,
+      loadWebGpu: async () => null,
+      loadOnnxRuntime: async () => null,
+      probeNvidiaGpu: async () => null
+    });
+
+    expect(probed.capabilities.webgpu).toBe(false);
+    expect(probed.capabilities.gpuVendor).toBe('');
+    expect(probed.capabilities.gpuRenderer).toBe('');
+    expect(probed.capabilities.tags).not.toContain('nvidia');
+    expect(probed.capabilities.tags).not.toContain('cuda');
+
+    const banner = formatCapabilityBanner({
+      url: 'http://127.0.0.1:8765',
+      workerId: 'wrk-cpu',
+      workerName: 'cpu-node',
+      concurrency: 4,
+      caps: probed.capabilities
+    });
+    expect(banner).toContain('GPU / NPU   : none | npu=false');
   });
 });

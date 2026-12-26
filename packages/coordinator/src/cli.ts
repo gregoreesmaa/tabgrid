@@ -232,7 +232,9 @@ export function formatNodesTable(workers: WorkerRecord[]): string {
     const c = w.capabilities;
     const gpuLabel = c.webgpu
       ? `${c.gpuVendor || 'unknown'}/${c.gpuRenderer || 'unknown'}${c.shaderF16 ? ' (f16)' : ''}`
-      : 'none';
+      : c.gpuRenderer
+        ? `${c.gpuVendor || 'unknown'}/${c.gpuRenderer}`
+        : 'none';
     const diskLabel =
       c.diskAvailableBytes !== undefined || c.diskQuotaBytes !== undefined
         ? `${formatBytes(c.diskAvailableBytes)}/${formatBytes(c.diskQuotaBytes)}`

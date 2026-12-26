@@ -90,11 +90,72 @@ export interface OnnxRuntimeNodeModule {
   listSupportedBackends?: () => Array<{ name: string; bundled?: boolean }>;
 }
 
+export interface NvidiaGpuInfo {
+  name: string;
+  vramMb: number;
+  driverVersion: string;
+}
+
 export interface ProbeNodeCapabilitiesOptions {
   tags?: string[];
   runBenchmark?: boolean;
   loadWebGpu?: () => Promise<NodeWebGpuModule | null>;
   loadOnnxRuntime?: () => Promise<OnnxRuntimeNodeModule | null>;
+  probeNvidiaGpu?: () => Promise<NvidiaGpuInfo | null>;
+}
+
+/**
+ * Parses `nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits`
+ * stdout into structured GPU info (first GPU line). Returns null on empty or malformed output.
+ */
+export function parseNvidiaSmiOutput(output: string): NvidiaGpuInfo | null {
+  const firstLine = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) {
+    return null;
+  }
+  const parts = firstLine.split(',').map((part) => part.trim());
+  if (parts.length < 3) {
+    return null;
+  }
+  const name = parts[0]!;
+  const vramMb = Number.parseFloat(parts[1]!);
+  const driverVersion = parts[2]!;
+  if (!name || !Number.isFinite(vramMb) || vramMb <= 0) {
+    return null;
+  }
+  return {
+    name,
+    vramMb: Math.round(vramMb),
+    driverVersion
+  };
+}
+
+/**
+ * Probes a local NVIDIA GPU via `nvidia-smi`.
+ * Returns null cleanly on machines without NVIDIA drivers or `nvidia-smi`.
+ */
+export function probeNvidiaGpu(): Promise<NvidiaGpuInfo | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        'nvidia-smi',
+        ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits'],
+        { timeout: 2_000, windowsHide: true },
+        (err, stdout) => {
+          if (err || typeof stdout !== 'string') {
+            resolve(null);
+            return;
+          }
+          resolve(parseNvidiaSmiOutput(stdout));
+        }
+      );
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 export interface HostBatteryReading {
@@ -523,7 +584,7 @@ function formatCheckpointLine(taskKey: string, ckpt: TaskCheckpoint): string {
   return `[${formatTimeStamp(ckpt.savedAt)}] [CKPT] ${parts.join(' ')}`;
 }
 
-function formatCapabilityBanner(opts: {
+export function formatCapabilityBanner(opts: {
   url: string;
   workerId: string;
   workerName: string;
@@ -542,7 +603,9 @@ function formatCapabilityBanner(opts: {
       : '';
   const gpuDesc = caps.webgpu
     ? `${caps.gpuVendor || 'unknown'}/${caps.gpuRenderer || 'unknown'}${caps.shaderF16 ? ' f16' : ''}${gpuPerf}`
-    : 'none';
+    : caps.gpuRenderer
+      ? `${caps.gpuVendor || 'unknown'}/${caps.gpuRenderer}`
+      : 'none';
   const npuDesc = caps.npu ? caps.npuBackend || 'yes' : 'false';
   const tagsLabel = caps.tags.length > 0 ? caps.tags.join(', ') : '(none)';
   return [
@@ -1008,6 +1071,19 @@ export async function probeNodeCapabilitiesAsync(
     npuBackend = '';
   }
 
+  let tags = base.tags;
+  try {
+    const nvidia = await (opts.probeNvidiaGpu ?? probeNvidiaGpu)();
+    if (nvidia) {
+      gpuVendor = gpuVendor || 'nvidia';
+      gpuRenderer = gpuRenderer || nvidia.name;
+      const vramGb = Math.max(1, Math.round(nvidia.vramMb / 1024));
+      tags = normalizeTags([...tags, 'nvidia', 'cuda', `vram-${vramGb}gb`]);
+    }
+  } catch {
+    // Ignore nvidia-smi probe failures on non-NVIDIA hosts.
+  }
+
   return {
     gpu,
     ort,
@@ -1021,7 +1097,8 @@ export async function probeNodeCapabilitiesAsync(
       gpuRenderer,
       gpuGflops,
       npu,
-      npuBackend
+      npuBackend,
+      tags
     }
   };
 }
