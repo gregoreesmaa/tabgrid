@@ -47,11 +47,26 @@ export interface WebGpuComputeResult {
   gpuTimeMs: number;
 }
 
+export interface GpuDeviceLostInfoLike {
+  reason?: 'destroyed' | 'unknown' | string;
+  message?: string;
+}
+
+export interface GpuDeviceWithLostLike extends GpuDeviceLike {
+  lost?: Promise<GpuDeviceLostInfoLike>;
+}
+
 export interface WebGpuComputeExecutorOptions {
   /** Optional injected GPU interface (defaults to globalThis.navigator?.gpu). */
   gpu?: GpuLike | null;
   /** Optional provider returning a reusable GPUDevice (caller owns lifecycle). */
   getDevice?: () => Promise<GpuDeviceLike>;
+  /**
+   * When true, caches the acquired GPUAdapter/GPUDevice across `execute()` calls
+   * and attaches a `device.lost` listener for automatic invalidation and recovery.
+   * Defaults to `false` (each execution acquires and destroys an owned device).
+   */
+  cacheDevice?: boolean;
 }
 
 const DEFAULT_MAP_READ = 0x0001;
@@ -62,6 +77,62 @@ const MAX_INPUT_LENGTH = 16 * 1024 * 1024;
 const MAX_OUTPUT_LENGTH = 16 * 1024 * 1024;
 const MAX_WORKGROUP_SIZE = 1024;
 const DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = 65535;
+const DEVICE_LOST_MESSAGE_RE =
+  /(?:(?:gpu\s*)?device\b.*\b(?:lost|destroyed)\b|\b(?:lost|destroyed)\b.*(?:gpu\s*)?device\b|context\s*lost|instance\s*dropped)/i;
+
+function safeDestroyBuffer(buffer: GpuBufferLike | undefined): void {
+  if (!buffer || typeof buffer.destroy !== 'function') {
+    return;
+  }
+  try {
+    buffer.destroy();
+  } catch {
+    // Ignore errors when destroying already-lost or destroyed buffers.
+  }
+}
+
+function safeDestroyDevice(device: GpuDeviceLike | undefined): void {
+  if (!device || typeof device.destroy !== 'function') {
+    return;
+  }
+  try {
+    device.destroy();
+  } catch {
+    // Ignore errors when destroying an already-lost or destroyed device.
+  }
+}
+
+function isDeviceLostError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return typeof err === 'string' && DEVICE_LOST_MESSAGE_RE.test(err);
+  }
+
+  const record = err as {
+    name?: unknown;
+    message?: unknown;
+    reason?: unknown;
+    cause?: unknown;
+  };
+  if (typeof record.name === 'string' && /devicelost/i.test(record.name)) {
+    return true;
+  }
+  if (
+    typeof record.reason === 'string' &&
+    (record.reason === 'destroyed' || record.reason === 'unknown')
+  ) {
+    return true;
+  }
+  if (
+    typeof record.message === 'string' &&
+    DEVICE_LOST_MESSAGE_RE.test(record.message)
+  ) {
+    return true;
+  }
+  if (record.cause !== undefined && isDeviceLostError(record.cause)) {
+    return true;
+  }
+  return false;
+}
 
 function bufferUsageFlags(): {
   COPY_SRC: number;
@@ -163,16 +234,88 @@ export class WebGpuComputeExecutor implements TaskExecutor {
   readonly kind = 'webgpu-compute' as const;
   private readonly injectedGpu: GpuLike | null | undefined;
   private readonly getDevice?: () => Promise<GpuDeviceLike>;
+  private readonly cacheDevice: boolean;
+  private cachedDevice: GpuDeviceLike | null = null;
+  private pendingAcquire: Promise<GpuDeviceLike> | null = null;
+  private deviceGeneration = 0;
+  private readonly observedLostDevices = new WeakSet<GpuDeviceLike>();
+  private readonly lostDevices = new WeakSet<GpuDeviceLike>();
 
   constructor(options: WebGpuComputeExecutorOptions = {}) {
     this.injectedGpu = options.gpu;
     this.getDevice = options.getDevice;
+    this.cacheDevice = options.cacheDevice ?? false;
   }
 
-  private async acquireDevice(): Promise<{ device: GpuDeviceLike; owned: boolean }> {
-    if (this.getDevice) {
-      return { device: await this.getDevice(), owned: false };
+  /**
+   * Returns true if a live, non-lost GPUDevice is currently cached.
+   */
+  hasCachedDevice(): boolean {
+    return this.cachedDevice !== null && !this.lostDevices.has(this.cachedDevice);
+  }
+
+  /**
+   * Invalidates and destroys any cached GPUAdapter/GPUDevice references.
+   */
+  destroyDevice(): void {
+    this.deviceGeneration += 1;
+    const device = this.cachedDevice;
+    this.cachedDevice = null;
+    this.pendingAcquire = null;
+    if (device) {
+      this.lostDevices.add(device);
+      safeDestroyDevice(device);
     }
+  }
+
+  /**
+   * Alias for `destroyDevice()` that resets any cached GPUAdapter/GPUDevice.
+   */
+  resetDevice(): void {
+    this.destroyDevice();
+  }
+
+  private attachDeviceLostListener(device: GpuDeviceLike, generation: number): void {
+    if (this.observedLostDevices.has(device)) {
+      return;
+    }
+    this.observedLostDevices.add(device);
+
+    const lostPromise = (device as GpuDeviceWithLostLike).lost;
+    if (!lostPromise || typeof lostPromise.then !== 'function') {
+      return;
+    }
+
+    const onLost = (): void => {
+      this.lostDevices.add(device);
+      if (this.cachedDevice === device || this.deviceGeneration === generation) {
+        if (this.cachedDevice === device) {
+          this.cachedDevice = null;
+          this.pendingAcquire = null;
+          this.deviceGeneration += 1;
+        }
+      }
+    };
+
+    lostPromise.then(onLost, onLost);
+  }
+
+  private invalidateDevice(device: GpuDeviceLike, destroyIfOwned: boolean): void {
+    this.lostDevices.add(device);
+    if (this.cachedDevice === device) {
+      this.cachedDevice = null;
+      this.pendingAcquire = null;
+      this.deviceGeneration += 1;
+    }
+    if (destroyIfOwned) {
+      safeDestroyDevice(device);
+    }
+  }
+
+  private async createAdapterAndDevice(): Promise<{
+    adapter: GpuAdapterLike;
+    device: GpuDeviceLike;
+  }> {
     const gpu =
       this.injectedGpu !== undefined ? this.injectedGpu : getNavigatorGpu();
     if (!gpu || typeof gpu.requestAdapter !== 'function') {
@@ -180,6 +323,7 @@ export class WebGpuComputeExecutor implements TaskExecutor {
         'WebGPU is unavailable in this environment (navigator.gpu is missing).',
       );
     }
+
     const adapter = await gpu.requestAdapter();
     if (!adapter || typeof adapter.requestDevice !== 'function') {
       throw new Error(
@@ -190,6 +334,66 @@ export class WebGpuComputeExecutor implements TaskExecutor {
     if (!device) {
       throw new Error('WebGPU is unavailable: failed to create a GPU device.');
     }
+    return { adapter, device };
+  }
+
+  private async acquireDevice(): Promise<{ device: GpuDeviceLike; owned: boolean }> {
+    if (this.getDevice) {
+      const device = await this.getDevice();
+      if (!device) {
+        throw new Error('WebGPU is unavailable: failed to create a GPU device.');
+      }
+      this.attachDeviceLostListener(device, this.deviceGeneration);
+      return { device, owned: false };
+    }
+
+    if (this.cacheDevice) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (this.cachedDevice) {
+          // Yield a microtask so an already-resolved `device.lost` promise
+          // invalidates the cached device before reuse.
+          await Promise.resolve();
+          if (this.cachedDevice && !this.lostDevices.has(this.cachedDevice)) {
+            return { device: this.cachedDevice, owned: true };
+          }
+        }
+
+        if (!this.pendingAcquire) {
+          const gen = this.deviceGeneration;
+          this.pendingAcquire = this.createAdapterAndDevice()
+            .then(({ device }) => {
+              this.attachDeviceLostListener(device, gen);
+              if (this.deviceGeneration !== gen || this.lostDevices.has(device)) {
+                safeDestroyDevice(device);
+                throw new Error('WebGPU device was invalidated during acquisition.');
+              }
+              this.cachedDevice = device;
+              return device;
+            })
+            .finally(() => {
+              if (this.deviceGeneration === gen) {
+                this.pendingAcquire = null;
+              }
+            });
+        }
+
+        try {
+          const device = await this.pendingAcquire;
+          await Promise.resolve();
+          if (this.cachedDevice === device && !this.lostDevices.has(device)) {
+            return { device, owned: true };
+          }
+        } catch (err) {
+          if (attempt === 1) {
+            throw err;
+          }
+        }
+      }
+      throw new Error('WebGPU is unavailable: acquired device was immediately lost.');
+    }
+
+    const { device } = await this.createAdapterAndDevice();
+    this.attachDeviceLostListener(device, this.deviceGeneration);
     return { device, owned: true };
   }
 
@@ -197,14 +401,57 @@ export class WebGpuComputeExecutor implements TaskExecutor {
     throwIfAborted(ctx.signal);
 
     const payload = parsePayload(ctx.task.payload ?? {});
-    ctx.reportProgress(clampProgress(0.1), 'Acquiring WebGPU device');
 
-    const { device, owned } = await this.acquireDevice();
+    const maxAttempts = 2;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      throwIfAborted(ctx.signal);
+      ctx.reportProgress(
+        clampProgress(0.1),
+        attempt === 0
+          ? 'Acquiring WebGPU device'
+          : 'Re-acquiring WebGPU device after device loss',
+      );
+
+      const { device, owned } = await this.acquireDevice();
+      let deviceFailed = false;
+
+      try {
+        return await this.executeOnDevice(ctx, payload, device);
+      } catch (err) {
+        const lost =
+          this.lostDevices.has(device) || isDeviceLostError(err);
+        if (lost) {
+          deviceFailed = true;
+          this.invalidateDevice(device, owned);
+        }
+        if (ctx.signal.aborted) {
+          throw err;
+        }
+        if (lost && attempt + 1 < maxAttempts) {
+          continue;
+        }
+        throw err;
+      } finally {
+        if (owned && (!this.cacheDevice || deviceFailed)) {
+          safeDestroyDevice(device);
+        }
+      }
+    }
+
+    throw new Error('WebGPU compute execution failed after device-loss retry.');
+  }
+
+  private async executeOnDevice(
+    ctx: ExecutorContext,
+    payload: Required<WebGpuComputePayload>,
+    device: GpuDeviceLike,
+  ): Promise<WebGpuComputeResult> {
     const usage = bufferUsageFlags();
 
     let inputBuffer: GpuBufferLike | undefined;
     let outputBuffer: GpuBufferLike | undefined;
     let readBuffer: GpuBufferLike | undefined;
+    let isReadBufferMapped = false;
 
     try {
       throwIfAborted(ctx.signal);
@@ -234,6 +481,35 @@ export class WebGpuComputeExecutor implements TaskExecutor {
       const inputArray = Float32Array.from(payload.input);
       const inputByteLength = Math.max(4, inputArray.byteLength);
       const outputByteLength = Math.max(4, payload.outputLength * 4);
+
+      const rawMaxBufferSize = device.limits?.maxBufferSize;
+      if (
+        typeof rawMaxBufferSize === 'number' &&
+        Number.isFinite(rawMaxBufferSize) &&
+        rawMaxBufferSize > 0
+      ) {
+        const maxRequestedBuffer = Math.max(inputByteLength, outputByteLength);
+        if (maxRequestedBuffer > rawMaxBufferSize) {
+          throw new Error(
+            `webgpu-compute buffer size (${maxRequestedBuffer} bytes) exceeds device maxBufferSize (${Math.floor(rawMaxBufferSize)} bytes)`,
+          );
+        }
+      }
+
+      const rawMaxStorageSize = device.limits?.maxStorageBufferBindingSize;
+      if (
+        typeof rawMaxStorageSize === 'number' &&
+        Number.isFinite(rawMaxStorageSize) &&
+        rawMaxStorageSize > 0
+      ) {
+        const maxStorageBuffer = Math.max(inputByteLength, outputByteLength);
+        if (maxStorageBuffer > rawMaxStorageSize) {
+          throw new Error(
+            `webgpu-compute storage buffer size (${maxStorageBuffer} bytes) exceeds device maxStorageBufferBindingSize (${Math.floor(rawMaxStorageSize)} bytes)`,
+          );
+        }
+      }
+
       const dispatchCount = Math.max(
         1,
         Math.ceil(payload.outputLength / payload.workgroupSize),
@@ -393,13 +669,20 @@ export class WebGpuComputeExecutor implements TaskExecutor {
         );
       }
       await readBuffer!.mapAsync(mapModeRead(), 0, outputByteLength);
+      isReadBufferMapped = true;
       const gpuTimeMs = Math.max(0, nowMs() - startMs);
       throwIfAborted(ctx.signal);
+
+      await Promise.resolve();
+      if (this.lostDevices.has(device)) {
+        throw new Error('WebGPU device was lost during compute execution.');
+      }
 
       ctx.reportProgress(clampProgress(0.85), 'Reading back output buffer');
       const mapped = readBuffer!.getMappedRange(0, outputByteLength);
       const rawFloats = new Float32Array(mapped.slice(0));
       readBuffer!.unmap();
+      isReadBufferMapped = false;
 
       const output = Array.from(rawFloats.subarray(0, payload.outputLength));
       ctx.reportProgress(1, 'WebGPU compute completed');
@@ -410,12 +693,16 @@ export class WebGpuComputeExecutor implements TaskExecutor {
         gpuTimeMs,
       };
     } finally {
-      inputBuffer?.destroy?.();
-      outputBuffer?.destroy?.();
-      readBuffer?.destroy?.();
-      if (owned) {
-        device.destroy?.();
+      if (isReadBufferMapped) {
+        try {
+          readBuffer?.unmap?.();
+        } catch {
+          // Ignore unmap errors on destroyed/lost buffers.
+        }
       }
+      safeDestroyBuffer(inputBuffer);
+      safeDestroyBuffer(outputBuffer);
+      safeDestroyBuffer(readBuffer);
     }
   }
 }

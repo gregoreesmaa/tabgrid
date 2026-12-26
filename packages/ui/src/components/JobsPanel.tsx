@@ -247,6 +247,166 @@ function compactResult(result: unknown): unknown {
   return result;
 }
 
+export interface MlTrainingSummary {
+  label: string;
+  title: string;
+  loss?: number;
+  valLoss?: number;
+  valAcc?: number;
+  round?: number;
+  step?: number;
+}
+
+interface RawMlMetrics {
+  loss?: number;
+  valLoss?: number;
+  valAcc?: number;
+  round?: number;
+  step?: number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function finiteAccuracyPct(value: unknown): number | undefined {
+  const num = finiteNumber(value);
+  if (num === undefined || num < 0 || num > 100) {
+    return undefined;
+  }
+  return num <= 1 ? num * 100 : num;
+}
+
+function finiteNonNegInt(value: unknown): number | undefined {
+  const num = finiteNumber(value);
+  if (num === undefined || num < 0) {
+    return undefined;
+  }
+  return Math.floor(num);
+}
+
+function formatMlLoss(value: number): string {
+  if (value > 0 && value < 0.001) {
+    return value.toFixed(4);
+  }
+  if (Math.abs(value) >= 100) {
+    return value.toFixed(1);
+  }
+  if (Math.abs(value) >= 10) {
+    return value.toFixed(2);
+  }
+  return value.toFixed(3);
+}
+
+function pickMlFields(record: Record<string, unknown>): RawMlMetrics {
+  return {
+    loss: finiteNumber(record.loss) ?? finiteNumber(record.trainLoss),
+    valLoss: finiteNumber(record.valLoss),
+    valAcc: finiteAccuracyPct(record.valAcc) ?? finiteAccuracyPct(record.acc),
+    round: finiteNonNegInt(record.round),
+    step: finiteNonNegInt(record.step)
+  };
+}
+
+function mergeMlFields(base: RawMlMetrics, overlay: RawMlMetrics): RawMlMetrics {
+  return {
+    loss: overlay.loss ?? base.loss,
+    valLoss: overlay.valLoss ?? base.valLoss,
+    valAcc: overlay.valAcc ?? base.valAcc,
+    round: overlay.round ?? base.round,
+    step: overlay.step ?? base.step
+  };
+}
+
+function extractFromContainer(container: unknown): RawMlMetrics {
+  if (!isPlainRecord(container)) {
+    return {};
+  }
+  let merged = pickMlFields(container);
+  for (const key of ['latestMetrics', 'metrics', 'ml', 'training', 'telemetry']) {
+    const nested = container[key];
+    if (isPlainRecord(nested)) {
+      merged = mergeMlFields(pickMlFields(nested), merged);
+    }
+  }
+  return merged;
+}
+
+export function extractMlTrainingSummary(
+  job: JobRecord,
+  tasks?: readonly TaskRecord[]
+): MlTrainingSummary | null {
+  let metrics = extractFromContainer(job.metadata);
+
+  if (tasks && tasks.length > 0) {
+    const ordered = [...tasks].sort((a, b) => {
+      const aTs = Math.max(a.finishedAt ?? 0, a.updatedAt ?? 0, a.createdAt ?? 0);
+      const bTs = Math.max(b.finishedAt ?? 0, b.updatedAt ?? 0, b.createdAt ?? 0);
+      return bTs - aTs;
+    });
+    for (const task of ordered) {
+      const fromResult = extractFromContainer(task.result);
+      const fromCkpt = task.checkpoint ? extractFromContainer(task.checkpoint.state) : {};
+      const fromTask = mergeMlFields(fromCkpt, fromResult);
+      if (
+        fromTask.loss !== undefined ||
+        fromTask.valLoss !== undefined ||
+        fromTask.valAcc !== undefined ||
+        fromTask.round !== undefined ||
+        fromTask.step !== undefined
+      ) {
+        metrics = mergeMlFields(fromTask, metrics);
+        break;
+      }
+    }
+  }
+
+  const parts: string[] = [];
+  const titleParts: string[] = [];
+
+  if (metrics.loss !== undefined) {
+    const formatted = formatMlLoss(metrics.loss);
+    parts.push(`loss ${formatted}`);
+    titleParts.push(`loss ${formatted}`);
+  }
+  if (metrics.valLoss !== undefined) {
+    const formatted = formatMlLoss(metrics.valLoss);
+    parts.push(`valLoss ${formatted}`);
+    titleParts.push(`val loss ${formatted}`);
+  }
+  if (metrics.valAcc !== undefined) {
+    const formatted = `${metrics.valAcc.toFixed(1)}%`;
+    parts.push(`acc ${formatted}`);
+    titleParts.push(`accuracy ${formatted}`);
+  }
+  if (metrics.round !== undefined) {
+    parts.push(`r${metrics.round}`);
+    titleParts.push(`round ${metrics.round}`);
+  }
+  if (metrics.step !== undefined) {
+    parts.push(`step ${metrics.step}`);
+    titleParts.push(`step ${metrics.step}`);
+  }
+
+  if (parts.length === 0) {
+    return null;
+  }
+
+  return {
+    label: parts.join(' · '),
+    title: `Live ML training telemetry: ${titleParts.join(', ')}`,
+    loss: metrics.loss,
+    valLoss: metrics.valLoss,
+    valAcc: metrics.valAcc,
+    round: metrics.round,
+    step: metrics.step
+  };
+}
+
 const GHOST_BTN =
   'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border/80 bg-surface/60 px-2.5 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50';
 
@@ -514,6 +674,7 @@ export function JobsPanel(props: JobsPanelProps) {
                   const isCopied = () => copiedJobId() === jobId;
                   const duration = () => jobDurationMs(job(), nowMs());
                   const eta = () => computeJobRateEta(job(), nowMs());
+                  const mlSummary = () => extractMlTrainingSummary(job(), resultsMap()[jobId]);
                   const badge = () => jobBadgeClasses(job().status);
                   const resultsPanelId = `job-results-${jobId}`;
 
@@ -612,6 +773,17 @@ export function JobsPanel(props: JobsPanelProps) {
                                   title={info().title}
                                 >
                                   {info().label}
+                                </span>
+                              )}
+                            </Show>
+                            <Show when={mlSummary()}>
+                              {(ml) => (
+                                <span
+                                  data-testid="job-ml-metrics"
+                                  class="tg-job-ml-metrics inline-flex items-center rounded-md border border-accent/25 bg-accent/[0.08] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-accent"
+                                  title={ml().title}
+                                >
+                                  {ml().label}
                                 </span>
                               )}
                             </Show>

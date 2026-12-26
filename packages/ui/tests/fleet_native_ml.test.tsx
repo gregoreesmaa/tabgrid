@@ -272,6 +272,100 @@ describe('TerminalJoinCard trusted command toggle & auto-update note', () => {
       "curl -fsSL 'https://grid.example.com/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs --allow-trusted-commands"
     );
   });
+
+  it('includes --name <safeName> across posix, powershell, and node when deviceName is provided', () => {
+    expect(
+      buildTerminalJoinCommand('posix', 'http://192.168.1.50:8765', {
+        deviceName: 'Macos-Node-v9lm'
+      })
+    ).toBe(
+      "curl -fsSL 'http://192.168.1.50:8765/join.sh' | sh -s -- --name Macos-Node-v9lm"
+    );
+    expect(
+      buildTerminalJoinCommand('powershell', 'http://192.168.1.50:8765', {
+        deviceName: 'Macos-Node-v9lm'
+      })
+    ).toBe(
+      "& ([scriptblock]::Create((irm 'http://192.168.1.50:8765/join.ps1'))) --name Macos-Node-v9lm"
+    );
+    expect(
+      buildTerminalJoinCommand('node', 'http://192.168.1.50:8765', {
+        deviceName: 'Macos-Node-v9lm'
+      })
+    ).toBe(
+      "curl -fsSL 'http://192.168.1.50:8765/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs --name Macos-Node-v9lm"
+    );
+
+    expect(
+      buildTerminalJoinCommand('posix', 'http://192.168.1.50:8765', {
+        deviceName: 'Macos-Node-v9lm',
+        allowTrustedCommands: true
+      })
+    ).toBe(
+      "curl -fsSL 'http://192.168.1.50:8765/join.sh' | sh -s -- --name Macos-Node-v9lm --allow-trusted-commands"
+    );
+    expect(
+      buildTerminalJoinCommand('powershell', 'https://192.168.1.40:8443', {
+        deviceName: 'Macos-Node-v9lm',
+        allowTrustedCommands: true
+      })
+    ).toBe(
+      "if($PSVersionTable.PSVersion.Major -ge 7){&([scriptblock]::Create((irm -SkipCertificateCheck 'https://192.168.1.40:8443/join.ps1'))) --name Macos-Node-v9lm --allow-trusted-commands}else{$c=[Net.ServicePointManager]::ServerCertificateValidationCallback;try{[Net.ServicePointManager]::ServerCertificateValidationCallback={$true};&([scriptblock]::Create((irm 'https://192.168.1.40:8443/join.ps1'))) --name Macos-Node-v9lm --allow-trusted-commands}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$c}}"
+    );
+    expect(
+      buildTerminalJoinCommand('node', 'http://192.168.1.50:8765', {
+        deviceName: 'Macos-Node-v9lm',
+        allowTrustedCommands: true
+      })
+    ).toBe(
+      "curl -fsSL 'http://192.168.1.50:8765/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs --name Macos-Node-v9lm --allow-trusted-commands"
+    );
+  });
+
+  it('strips unsafe shell characters from deviceName and omits --name when empty after sanitization', () => {
+    expect(
+      buildTerminalJoinCommand('posix', 'http://192.168.1.50:8765', {
+        deviceName: '  Macos-Node; rm -rf / $(whoami)  '
+      })
+    ).toBe(
+      "curl -fsSL 'http://192.168.1.50:8765/join.sh' | sh -s -- --name Macos-Noderm-rfwhoami"
+    );
+    expect(
+      buildTerminalJoinCommand('posix', 'http://192.168.1.50:8765', {
+        deviceName: " ;|&`$<>{}()'\" "
+      })
+    ).toBe("curl -fsSL 'http://192.168.1.50:8765/join.sh' | sh");
+  });
+
+  it('renders --name <deviceName> in TerminalJoinCard copyable command', () => {
+    render(() => (
+      <TerminalJoinCard
+        coordinatorUrl="http://192.168.1.50:8765"
+        deviceName="Macos-Node-v9lm"
+      />
+    ));
+
+    const group = screen.getByRole('group', { name: 'Terminal platform' });
+    const posixBtn = within(group).getByRole('button', { name: 'macOS / Linux' });
+    const psBtn = within(group).getByRole('button', { name: 'PowerShell' });
+    const nodeBtn = within(group).getByRole('button', { name: 'Direct Node' });
+    const code = screen.getByTestId('terminal-join-command');
+
+    fireEvent.click(posixBtn);
+    expect(code.textContent).toBe(
+      "curl -fsSL 'http://192.168.1.50:8765/join.sh' | sh -s -- --name Macos-Node-v9lm"
+    );
+
+    fireEvent.click(psBtn);
+    expect(code.textContent).toBe(
+      "& ([scriptblock]::Create((irm 'http://192.168.1.50:8765/join.ps1'))) --name Macos-Node-v9lm"
+    );
+
+    fireEvent.click(nodeBtn);
+    expect(code.textContent).toBe(
+      "curl -fsSL 'http://192.168.1.50:8765/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs --name Macos-Node-v9lm"
+    );
+  });
 });
 
 describe('Worker version badge & detectUiWorkerVersion', () => {
