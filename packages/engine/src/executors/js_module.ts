@@ -1,3 +1,4 @@
+import { yieldToPaint } from '../paint_yield.js';
 import {
   bytesToBase64,
   clampProgress,
@@ -229,6 +230,8 @@ export class JsModuleExecutor implements TaskExecutor {
     }
 
     ctx.reportProgress(clampProgress(0.35), 'Executing module');
+    await yieldToPaint(ctx.signal);
+    throwIfAborted(ctx.signal);
     const result = await entryFn(ctx.task.payload, ctx);
     throwIfAborted(ctx.signal);
 

@@ -24,6 +24,7 @@ import {
 } from './executors/index.js';
 import type { ReportGoalInput, SaveCheckpointOptions } from './executors/types.js';
 import { OpfsAssetCache } from './opfs_cache.js';
+import { yieldToPaint } from './paint_yield.js';
 import { GoalProgressTracker, TelemetryTracker } from './telemetry.js';
 import { WakeLockManager, type WakeLockState } from './wake_lock.js';
 import {
@@ -1777,6 +1778,11 @@ export class VolunteerNode {
 
       const timeoutMs =
         task.timeoutMs > 0 ? task.timeoutMs : this.defaultTaskTimeoutMs;
+
+      await yieldToPaint(lane.abortController.signal);
+      if (lane.abortController.signal.aborted) {
+        throw new TaskAbortedError(task.id, lane.abortController.signal.reason);
+      }
 
       const result = await runTaskWithTimeout(executor, task, ctx, timeoutMs);
       const durationMs = Math.max(0, this.now() - lane.startedAt);

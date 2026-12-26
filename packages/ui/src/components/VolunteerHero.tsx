@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, untrack } from 'solid-js';
 import type {
   DeviceCapabilities,
   RunnerPerformanceTelemetry,
@@ -82,6 +82,7 @@ const ROW_GAP_PX = 6;
 const ROW_STRIDE_PX = ROW_HEIGHT_PX + ROW_GAP_PX;
 const COLLAPSE_DURATION_MS = 440;
 const FEED_ENTER_STAGGER_MS = 160;
+const MAX_ENTER_STAGGER_SLOTS = 4;
 const FEED_EXIT_MS = 520;
 const FAST_TASK_MIN_ACTIVE_MS = 400;
 const FEED_SETTLE_MS = 820;
@@ -118,6 +119,18 @@ interface FeedRowHandle {
   setSlotIndex: (next: number) => void;
   settled: () => FeedRowSettled;
   setSettled: (next: FeedRowSettled) => void;
+}
+
+function sameHandleList(a: FeedRowHandle[], b: FeedRowHandle[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function sameFeedItem(a: UnifiedFeedItem, b: UnifiedFeedItem): boolean {
@@ -518,13 +531,14 @@ export function VolunteerHero(props: VolunteerHeroProps) {
       openOnNextFrame(handle, true);
       return;
     }
+    const cappedBurstIndex = Math.min(burstIndex, MAX_ENTER_STAGGER_SLOTS);
     const timer = setTimeout(() => {
       enterTimers.delete(handle.slotId);
       if (handle.phase() !== 'entering') {
         return;
       }
       openOnNextFrame(handle, false);
-    }, burstIndex * FEED_ENTER_STAGGER_MS);
+    }, cappedBurstIndex * FEED_ENTER_STAGGER_MS);
     enterTimers.set(handle.slotId, timer);
   };
 
@@ -739,7 +753,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     const acquireHandle = (slotId: string, nextItem: UnifiedFeedItem): FeedRowHandle => {
       const existing = rowCache.get(slotId);
       if (existing) {
-        const current = existing.item();
+        const current = untrack(existing.item);
         if (nextItem.kind === 'active') {
           cancelFastFinish(slotId);
           cancelRowSettle(slotId);
@@ -978,19 +992,24 @@ export function VolunteerHero(props: VolunteerHeroProps) {
 
     prevPrimaryFinishedIds = new Set(
       basePrimary
-        .filter((h) => h.item().kind === 'finished' || fastFinishPending.has(h.slotId))
+        .filter((h) => untrack(h.item).kind === 'finished' || fastFinishPending.has(h.slotId))
         .map((h) => h.slotId)
     );
     hasInitialFeedMount = true;
 
     const primary = [...basePrimary, ...exitingMap.values()];
     primary.forEach((handle, idx) => {
-      if (handle.slotIndex() !== idx) {
+      if (untrack(handle.slotIndex) !== idx) {
         handle.setSlotIndex(idx);
       }
     });
     const overflow = baseOverflow.filter((h) => !exitingMap.has(h.slotId));
     return { primary, overflow, visibleCount: basePrimary.length };
+  }, undefined, {
+    equals: (prev, next) =>
+      prev.visibleCount === next.visibleCount &&
+      sameHandleList(prev.primary, next.primary) &&
+      sameHandleList(prev.overflow, next.overflow)
   });
 
   const feedListHeightPx = createMemo(() => {

@@ -1,4 +1,4 @@
-import { createSignal } from 'solid-js';
+import { batch, createSignal } from 'solid-js';
 import {
   GridClient,
   VolunteerNode,
@@ -258,6 +258,61 @@ export interface GridStoreOptions {
 const DEFAULT_RELOAD_DRAIN_TIMEOUT_MS = 3_000;
 const STUCK_HEALTH_POLL_INTERVAL_MS = 10_000;
 const SUBSCRIBE_STUCK_TIMEOUT_MS = 20_000;
+const SSE_COALESCE_CAP_MS = 50;
+const STORAGE_WRITE_DEBOUNCE_MS = 120;
+
+function sameTelemetrySamples(
+  prev: TelemetrySample[],
+  next: TelemetrySample[]
+): boolean {
+  if (prev === next) {
+    return true;
+  }
+  if (prev.length !== next.length) {
+    return false;
+  }
+  if (prev.length === 0) {
+    return true;
+  }
+  const prevFirst = prev[0]!;
+  const nextFirst = next[0]!;
+  const prevLast = prev[prev.length - 1]!;
+  const nextLast = next[next.length - 1]!;
+  return (
+    prevFirst.timestamp === nextFirst.timestamp &&
+    prevLast.timestamp === nextLast.timestamp &&
+    prevLast.tasksPerMin === nextLast.tasksPerMin &&
+    prevLast.avgMs === nextLast.avgMs &&
+    prevLast.activeLanes === nextLast.activeLanes
+  );
+}
+
+function sameActiveTaskList(
+  prev: ActiveTaskView[],
+  next: ActiveTaskView[]
+): boolean {
+  if (prev === next) {
+    return true;
+  }
+  if (prev.length !== next.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if (
+      a.task.id !== b.task.id ||
+      a.task.key !== b.task.key ||
+      a.progress !== b.progress ||
+      a.message !== b.message ||
+      a.startedAt !== b.startedAt ||
+      a.task.goal !== b.task.goal
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 type GridStoreRuntimeWindow = TabgridRuntimeWindow & {
   __TABGRID_SOFT_RELOAD_AUTORESUBSCRIBE__?: boolean;
@@ -415,6 +470,347 @@ export function createGridStore(options: GridStoreOptions = {}) {
   // Toast notifications state
   const [toasts, setToasts] = createSignal<ToastItem[]>([]);
   const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  // Debounced localStorage writes to avoid synchronous storage stalls on rapid edits
+  const pendingStorageWrites = new Map<string, string>();
+  let storageFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function flushPendingStorageWrites(): void {
+    if (storageFlushTimer !== null) {
+      clearTimeout(storageFlushTimer);
+      storageFlushTimer = null;
+    }
+    if (pendingStorageWrites.size === 0) {
+      return;
+    }
+    for (const [key, value] of pendingStorageWrites) {
+      safeStorageSet(key, value);
+    }
+    pendingStorageWrites.clear();
+  }
+
+  function scheduleStorageSet(key: string, value: string): void {
+    pendingStorageWrites.set(key, value);
+    if (storageFlushTimer !== null) {
+      clearTimeout(storageFlushTimer);
+    }
+    storageFlushTimer = setTimeout(() => {
+      storageFlushTimer = null;
+      flushPendingStorageWrites();
+    }, STORAGE_WRITE_DEBOUNCE_MS);
+  }
+
+  // Coalesce high-frequency SSE delta bursts into one animation-frame batch (capped at 50ms)
+  let pendingSseEvents: GridEvent[] = [];
+  let sseFlushRaf: number | null = null;
+  let sseFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function cancelSseFlush(): void {
+    if (sseFlushRaf !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(sseFlushRaf);
+      }
+      sseFlushRaf = null;
+    }
+    if (sseFlushTimer !== null) {
+      clearTimeout(sseFlushTimer);
+      sseFlushTimer = null;
+    }
+  }
+
+  function scheduleSseFlush(): void {
+    if (disposed || sseFlushRaf !== null || sseFlushTimer !== null) {
+      return;
+    }
+    sseFlushTimer = setTimeout(() => {
+      sseFlushTimer = null;
+      flushPendingSseEvents();
+    }, SSE_COALESCE_CAP_MS);
+    if (typeof requestAnimationFrame === 'function') {
+      sseFlushRaf = requestAnimationFrame(() => {
+        sseFlushRaf = null;
+        flushPendingSseEvents();
+      });
+    }
+  }
+
+  function flushPendingSseEvents(): void {
+    cancelSseFlush();
+    if (disposed || pendingSseEvents.length === 0) {
+      pendingSseEvents = [];
+      return;
+    }
+    const events = pendingSseEvents;
+    pendingSseEvents = [];
+
+    let workerMap: Map<string, WorkerRecord> | null = null;
+    let existingWorkers: WorkerRecord[] | null = null;
+    const insertedWorkerIds: string[] = [];
+    let workersChanged = false;
+
+    let jobMap: Map<string, JobRecord> | null = null;
+    let existingJobs: JobRecord[] | null = null;
+    const insertedJobIds: string[] = [];
+    let jobsChanged = false;
+
+    let nextActiveTasks: ActiveTaskView[] | null = null;
+    let activeTasksChanged = false;
+
+    let hasTelemetryUpdate = false;
+    let nextLastTelemetry: RunnerPerformanceTelemetry | null = null;
+    let hasGoalUpdate = false;
+    let nextLastGoal: TaskGoalTelemetry | null = null;
+
+    const newActivities: ActivityEntry[] = [];
+    const selfWorkerId = workerId();
+
+    const ensureWorkerMap = (): Map<string, WorkerRecord> => {
+      if (!workerMap) {
+        existingWorkers = workers();
+        workerMap = new Map(existingWorkers.map((w) => [w.id, w]));
+      }
+      return workerMap;
+    };
+
+    const ensureJobMap = (): Map<string, JobRecord> => {
+      if (!jobMap) {
+        existingJobs = jobs();
+        jobMap = new Map(existingJobs.map((j) => [j.id, j]));
+      }
+      return jobMap;
+    };
+
+    const ensureActiveTasks = (): ActiveTaskView[] => {
+      if (!nextActiveTasks) {
+        nextActiveTasks = activeTasks().slice();
+      }
+      return nextActiveTasks;
+    };
+
+    for (const event of events) {
+      switch (event.type) {
+        case 'worker.registered':
+        case 'worker.updated': {
+          const map = ensureWorkerMap();
+          if (!map.has(event.data.id)) {
+            insertedWorkerIds.push(event.data.id);
+          }
+          map.set(event.data.id, event.data);
+          workersChanged = true;
+          break;
+        }
+        case 'worker.offline': {
+          const map = ensureWorkerMap();
+          const existing = map.get(event.data.workerId);
+          if (existing) {
+            map.set(event.data.workerId, { ...existing, status: 'offline' as const });
+            workersChanged = true;
+          }
+          newActivities.push(
+            makeActivity('warn', 'fleet', `Worker offline: ${event.data.workerId}`)
+          );
+          break;
+        }
+        case 'job.created': {
+          const map = ensureJobMap();
+          if (!map.has(event.data.id)) {
+            insertedJobIds.push(event.data.id);
+          }
+          map.set(event.data.id, event.data);
+          jobsChanged = true;
+          newActivities.push(
+            makeActivity('info', 'jobs', `Job created: ${event.data.name}`)
+          );
+          break;
+        }
+        case 'job.updated': {
+          const map = ensureJobMap();
+          if (!map.has(event.data.id)) {
+            insertedJobIds.push(event.data.id);
+          }
+          map.set(event.data.id, event.data);
+          jobsChanged = true;
+          break;
+        }
+        case 'task.progress': {
+          const list = ensureActiveTasks();
+          const idx = list.findIndex((entry) => entry.task.id === event.data.taskId);
+          if (idx !== -1) {
+            const existing = list[idx]!;
+            list[idx] = {
+              ...existing,
+              progress: event.data.progress,
+              message: event.data.message
+            };
+            activeTasksChanged = true;
+          }
+          break;
+        }
+        case 'task.checkpointed': {
+          const list = ensureActiveTasks();
+          const idx = list.findIndex((entry) => entry.task.id === event.data.taskId);
+          if (idx !== -1) {
+            const existing = list[idx]!;
+            const currentSeq = existing.task.checkpoint?.seq ?? -1;
+            if (event.data.seq > currentSeq) {
+              list[idx] = {
+                ...existing,
+                progress: Math.max(existing.progress, event.data.progress),
+                message: event.data.stage ?? existing.message,
+                task: {
+                  ...existing.task,
+                  checkpoint: {
+                    taskId: event.data.taskId,
+                    jobId: event.data.jobId,
+                    workerId: event.data.workerId,
+                    seq: event.data.seq,
+                    progress: event.data.progress,
+                    state: existing.task.checkpoint?.state ?? null,
+                    ...(event.data.unitsDone !== undefined
+                      ? { unitsDone: event.data.unitsDone }
+                      : {}),
+                    ...(event.data.unitsTotal !== undefined
+                      ? { unitsTotal: event.data.unitsTotal }
+                      : {}),
+                    ...(event.data.stage !== undefined
+                      ? { stage: event.data.stage }
+                      : {}),
+                    savedAt: event.timestamp
+                  }
+                }
+              };
+              activeTasksChanged = true;
+            }
+          }
+          break;
+        }
+        case 'worker.telemetry': {
+          const map = ensureWorkerMap();
+          const existing = map.get(event.data.workerId);
+          if (existing) {
+            map.set(event.data.workerId, {
+              ...existing,
+              telemetry: event.data.telemetry,
+              ...(event.data.goal !== undefined ? { goal: event.data.goal } : {}),
+              ...(event.data.activeTaskId !== undefined
+                ? { activeTaskId: event.data.activeTaskId }
+                : {})
+            });
+            workersChanged = true;
+          }
+          if (selfWorkerId && event.data.workerId === selfWorkerId) {
+            hasTelemetryUpdate = true;
+            nextLastTelemetry = event.data.telemetry;
+            if (event.data.goal !== undefined) {
+              hasGoalUpdate = true;
+              nextLastGoal = event.data.goal;
+              if (event.data.activeTaskId) {
+                const list = ensureActiveTasks();
+                const idx = list.findIndex(
+                  (entry) => entry.task.id === event.data.activeTaskId
+                );
+                if (idx !== -1) {
+                  const active = list[idx]!;
+                  list[idx] = {
+                    ...active,
+                    task: { ...active.task, goal: event.data.goal }
+                  };
+                  activeTasksChanged = true;
+                }
+              }
+            }
+          }
+          break;
+        }
+        case 'task.completed':
+          newActivities.push(
+            makeActivity(
+              'success',
+              'task',
+              `Task ${event.data.taskId.slice(0, 8)} completed on ${event.data.workerId.slice(0, 8)}`
+            )
+          );
+          break;
+        case 'task.failed':
+          newActivities.push(
+            makeActivity(
+              event.data.requeued ? 'warn' : 'error',
+              'task',
+              `Task ${event.data.taskId.slice(0, 8)} failed: ${event.data.error}`
+            )
+          );
+          break;
+        case 'task.requeued':
+          newActivities.push(
+            makeActivity(
+              'warn',
+              'queue',
+              `Task ${event.data.taskId.slice(0, 8)} requeued (${event.data.reason})`
+            )
+          );
+          break;
+        case 'task.cancelled':
+          newActivities.push(
+            makeActivity(
+              'warn',
+              'queue',
+              `Task ${event.data.taskId.slice(0, 8)} cancelled`
+            )
+          );
+          break;
+        default:
+          break;
+      }
+    }
+
+    batch(() => {
+      if (workersChanged && workerMap && existingWorkers) {
+        const mergedWorkers: WorkerRecord[] = [];
+        for (let i = insertedWorkerIds.length - 1; i >= 0; i -= 1) {
+          const item = workerMap.get(insertedWorkerIds[i]!);
+          if (item) {
+            mergedWorkers.push(item);
+          }
+        }
+        for (const existing of existingWorkers) {
+          const item = workerMap.get(existing.id);
+          if (item) {
+            mergedWorkers.push(item);
+          }
+        }
+        setWorkers(mergedWorkers);
+      }
+      if (jobsChanged && jobMap && existingJobs) {
+        const mergedJobs: JobRecord[] = [];
+        for (let i = insertedJobIds.length - 1; i >= 0; i -= 1) {
+          const item = jobMap.get(insertedJobIds[i]!);
+          if (item) {
+            mergedJobs.push(item);
+          }
+        }
+        for (const existing of existingJobs) {
+          const item = jobMap.get(existing.id);
+          if (item) {
+            mergedJobs.push(item);
+          }
+        }
+        setJobs(mergedJobs);
+      }
+      if (activeTasksChanged && nextActiveTasks) {
+        setActiveTasks(nextActiveTasks);
+      }
+      if (hasTelemetryUpdate) {
+        setLastTelemetry(nextLastTelemetry);
+      }
+      if (hasGoalUpdate) {
+        setLastGoal(nextLastGoal);
+      }
+      if (newActivities.length > 0) {
+        newActivities.reverse();
+        setActivity((prev) => [...newActivities, ...prev].slice(0, MAX_ACTIVITY_ENTRIES));
+      }
+    });
+  }
 
   let preservingWakeLockForSoftReload = false;
   const wakeLockUnsubs: Array<() => void> = [];
@@ -716,7 +1112,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
 
   function setTheme(next: ThemeMode) {
     setThemeSignal(next);
-    safeStorageSet(STORAGE_KEY_THEME, next);
+    scheduleStorageSet(STORAGE_KEY_THEME, next);
     syncThemeToDom(next);
   }
 
@@ -814,19 +1210,21 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   function applyClusterSnapshot(snapshot: ClusterSnapshot) {
-    setWorkers(snapshot.workers ?? []);
-    setJobs(snapshot.jobs ?? []);
-    const maybeHttpsUrl = (snapshot as SnapshotWithHttps).httpsUrl;
-    if (typeof maybeHttpsUrl === 'string' && maybeHttpsUrl.trim().length > 0) {
-      const validated = validateCoordinatorUrl(maybeHttpsUrl);
-      if (validated && validated.startsWith('https://')) {
-        setServerHttpsUrl(validated);
+    batch(() => {
+      setWorkers(snapshot.workers ?? []);
+      setJobs(snapshot.jobs ?? []);
+      const maybeHttpsUrl = (snapshot as SnapshotWithHttps).httpsUrl;
+      if (typeof maybeHttpsUrl === 'string' && maybeHttpsUrl.trim().length > 0) {
+        const validated = validateCoordinatorUrl(maybeHttpsUrl);
+        if (validated && validated.startsWith('https://')) {
+          setServerHttpsUrl(validated);
+        } else {
+          setServerHttpsUrl(null);
+        }
       } else {
         setServerHttpsUrl(null);
       }
-    } else {
-      setServerHttpsUrl(null);
-    }
+    });
   }
 
   async function triggerGracefulReload(
@@ -970,148 +1368,18 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   function handleGridEvent(event: GridEvent) {
-    switch (event.type) {
-      case 'snapshot':
-        sseSnapshotReceived = true;
-        handleSnapshotSuccess(event.data);
-        break;
-      case 'worker.reload':
-        if (shouldHandleReloadEvent(event.data.workerId, workerId())) {
-          void triggerGracefulReload(event.data.reason);
-        }
-        break;
-      case 'worker.registered':
-      case 'worker.updated':
-        setWorkers((prev) => upsertById(prev, event.data));
-        break;
-      case 'worker.offline':
-        setWorkers((prev) =>
-          prev.map((w) =>
-            w.id === event.data.workerId ? { ...w, status: 'offline' as const } : w
-          )
-        );
-        pushActivity('warn', 'fleet', `Worker offline: ${event.data.workerId}`);
-        break;
-      case 'job.created':
-        setJobs((prev) => upsertById(prev, event.data));
-        pushActivity('info', 'jobs', `Job created: ${event.data.name}`);
-        break;
-      case 'job.updated':
-        setJobs((prev) => upsertById(prev, event.data));
-        break;
-      case 'task.progress':
-        setActiveTasks((prev) =>
-          prev.map((entry) =>
-            entry.task.id === event.data.taskId
-              ? {
-                  ...entry,
-                  progress: event.data.progress,
-                  message: event.data.message
-                }
-              : entry
-          )
-        );
-        break;
-      case 'task.checkpointed':
-        setActiveTasks((prev) =>
-          prev.map((entry) => {
-            if (entry.task.id !== event.data.taskId) {
-              return entry;
-            }
-            const currentSeq = entry.task.checkpoint?.seq ?? -1;
-            if (event.data.seq <= currentSeq) {
-              return entry;
-            }
-            return {
-              ...entry,
-              progress: Math.max(entry.progress, event.data.progress),
-              message: event.data.stage ?? entry.message,
-              task: {
-                ...entry.task,
-                checkpoint: {
-                  taskId: event.data.taskId,
-                  jobId: event.data.jobId,
-                  workerId: event.data.workerId,
-                  seq: event.data.seq,
-                  progress: event.data.progress,
-                  state: entry.task.checkpoint?.state ?? null,
-                  ...(event.data.unitsDone !== undefined
-                    ? { unitsDone: event.data.unitsDone }
-                    : {}),
-                  ...(event.data.unitsTotal !== undefined
-                    ? { unitsTotal: event.data.unitsTotal }
-                    : {}),
-                  ...(event.data.stage !== undefined
-                    ? { stage: event.data.stage }
-                    : {}),
-                  savedAt: event.timestamp
-                }
-              }
-            };
-          })
-        );
-        break;
-      case 'worker.telemetry':
-        setWorkers((prev) =>
-          prev.map((w) =>
-            w.id === event.data.workerId
-              ? {
-                  ...w,
-                  telemetry: event.data.telemetry,
-                  ...(event.data.goal !== undefined ? { goal: event.data.goal } : {}),
-                  ...(event.data.activeTaskId !== undefined
-                    ? { activeTaskId: event.data.activeTaskId }
-                    : {})
-                }
-              : w
-          )
-        );
-        if (workerId() && event.data.workerId === workerId()) {
-          setLastTelemetry(event.data.telemetry);
-          if (event.data.goal !== undefined) {
-            setLastGoal(event.data.goal);
-            if (event.data.activeTaskId) {
-              setActiveTasks((prev) =>
-                prev.map((entry) =>
-                  entry.task.id === event.data.activeTaskId
-                    ? { ...entry, task: { ...entry.task, goal: event.data.goal } }
-                    : entry
-                )
-              );
-            }
-          }
-        }
-        break;
-      case 'task.completed':
-        pushActivity(
-          'success',
-          'task',
-          `Task ${event.data.taskId.slice(0, 8)} completed on ${event.data.workerId.slice(0, 8)}`
-        );
-        break;
-      case 'task.failed':
-        pushActivity(
-          event.data.requeued ? 'warn' : 'error',
-          'task',
-          `Task ${event.data.taskId.slice(0, 8)} failed: ${event.data.error}`
-        );
-        break;
-      case 'task.requeued':
-        pushActivity(
-          'warn',
-          'queue',
-          `Task ${event.data.taskId.slice(0, 8)} requeued (${event.data.reason})`
-        );
-        break;
-      case 'task.cancelled':
-        pushActivity(
-          'warn',
-          'queue',
-          `Task ${event.data.taskId.slice(0, 8)} cancelled`
-        );
-        break;
-      default:
-        break;
+    if (event.type === 'snapshot') {
+      cancelSseFlush();
+      pendingSseEvents = [];
+      sseSnapshotReceived = true;
+      handleSnapshotSuccess(event.data);
+    } else if (event.type === 'worker.reload') {
+      if (shouldHandleReloadEvent(event.data.workerId, workerId())) {
+        void triggerGracefulReload(event.data.reason);
+      }
+    } else {
+      pendingSseEvents.push(event);
+      scheduleSseFlush();
     }
     node?.handleExternalEvent?.(event);
   }
@@ -1169,23 +1437,6 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   function syncNodeSnapshot(snapshot: VolunteerNodeSnapshot) {
-    setNodeStatus(mapVolunteerState(snapshot));
-    setWorkerId(snapshot.worker?.id ?? null);
-    if (snapshot.capabilities) {
-      setCapabilities(snapshot.capabilities);
-    }
-    setWakeLockActive(snapshot.wakeLockActive);
-    setCompletedCount(snapshot.telemetry.completed);
-    setFailedCount(snapshot.telemetry.failed);
-    setAvgDurationMs(
-      snapshot.telemetry.completed > 0 || snapshot.telemetry.failed > 0
-        ? snapshot.telemetry.avgMs
-        : null
-    );
-    setTelemetrySamples(snapshot.telemetry.samples ?? []);
-    setReconnectAttempts(snapshot.reconnectAttempts ?? 0);
-    setLastTelemetry(snapshot.lastTelemetry ?? null);
-    setLastGoal(snapshot.lastGoal ?? null);
     for (const task of snapshot.activeTasks) {
       taskMetaById.set(task.id, { key: task.key, executor: task.executor });
     }
@@ -1200,25 +1451,57 @@ export function createGridStore(options: GridStoreOptions = {}) {
         }
       }
     }
-    setActiveTasks((prev) => {
-      const prevById = new Map(prev.map((entry) => [entry.task.id, entry]));
-      return [...snapshot.activeTasks]
-        .sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id))
-        .map((task) => {
-          const existing = prevById.get(task.id);
-          const nextProgress = Math.max(task.progress ?? 0, existing?.progress ?? 0);
-          const nextMessage = task.progressMessage || existing?.message;
-          const nextGoal = task.goal ?? existing?.task.goal;
-          return {
-            task: nextGoal !== task.goal ? { ...task, goal: nextGoal } : task,
-            progress: nextProgress,
-            message: nextMessage,
-            startedAt: existing?.startedAt ?? task.startedAt ?? Date.now()
-          };
-        });
+
+    batch(() => {
+      setNodeStatus(mapVolunteerState(snapshot));
+      setWorkerId(snapshot.worker?.id ?? null);
+      if (snapshot.capabilities) {
+        setCapabilities(snapshot.capabilities);
+      }
+      setWakeLockActive(snapshot.wakeLockActive);
+      setCompletedCount(snapshot.telemetry.completed);
+      setFailedCount(snapshot.telemetry.failed);
+      setAvgDurationMs(
+        snapshot.telemetry.completed > 0 || snapshot.telemetry.failed > 0
+          ? snapshot.telemetry.avgMs
+          : null
+      );
+      const nextSamples = snapshot.telemetry.samples ?? [];
+      setTelemetrySamples((prev) =>
+        sameTelemetrySamples(prev, nextSamples) ? prev : nextSamples
+      );
+      setReconnectAttempts(snapshot.reconnectAttempts ?? 0);
+      setLastTelemetry(snapshot.lastTelemetry ?? null);
+      setLastGoal(snapshot.lastGoal ?? null);
+      setActiveTasks((prev) => {
+        if (snapshot.activeTasks.length === 0 && prev.length === 0) {
+          return prev;
+        }
+        const prevById = new Map(prev.map((entry) => [entry.task.id, entry]));
+        const nextList = [...snapshot.activeTasks]
+          .sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id))
+          .map((task) => {
+            const existing = prevById.get(task.id);
+            const nextProgress = Math.max(task.progress ?? 0, existing?.progress ?? 0);
+            const nextMessage = task.progressMessage || existing?.message;
+            const nextGoal = task.goal ?? existing?.task.goal;
+            return {
+              task: nextGoal !== task.goal ? { ...task, goal: nextGoal } : task,
+              progress: nextProgress,
+              message: nextMessage,
+              startedAt: existing?.startedAt ?? task.startedAt ?? Date.now()
+            };
+          });
+        return sameActiveTaskList(prev, nextList) ? prev : nextList;
+      });
+      if (snapshot.lastError) {
+        setErrorMessage(snapshot.lastError);
+      } else {
+        setErrorMessage(null);
+      }
     });
+
     if (snapshot.lastError) {
-      setErrorMessage(snapshot.lastError);
       if (snapshot.lastError !== lastReportedNodeError) {
         lastReportedNodeError = snapshot.lastError;
         reportClientDiagnostic(coordinatorUrl(), {
@@ -1231,7 +1514,6 @@ export function createGridStore(options: GridStoreOptions = {}) {
       }
     } else {
       lastReportedNodeError = null;
-      setErrorMessage(null);
     }
   }
 
@@ -1427,6 +1709,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
     stopHealthPollTimer();
     stopSubscribeStuckTimer();
+    cancelSseFlush();
+    pendingSseEvents = [];
+    flushPendingStorageWrites();
     clearAllToastTimers();
     if (cleanupErrorCapture) {
       cleanupErrorCapture();
@@ -1583,14 +1868,14 @@ export function createGridStore(options: GridStoreOptions = {}) {
 
   function setDeviceName(name: string) {
     setDeviceNameSignal(name);
-    safeStorageSet(STORAGE_KEY_NAME, name);
+    scheduleStorageSet(STORAGE_KEY_NAME, name);
     node?.setWorkerName?.(name);
   }
 
   function setConcurrency(value: number) {
     const clamped = Math.max(1, Math.min(8, Math.floor(value || 1)));
     setConcurrencySignal(clamped);
-    safeStorageSet(STORAGE_KEY_CONCURRENCY, String(clamped));
+    scheduleStorageSet(STORAGE_KEY_CONCURRENCY, String(clamped));
     node?.setMaxConcurrency(clamped);
   }
 
@@ -1646,7 +1931,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
 
   function setTagsInput(raw: string) {
     setTagsInputSignal(raw);
-    safeStorageSet(STORAGE_KEY_TAGS, raw);
+    scheduleStorageSet(STORAGE_KEY_TAGS, raw);
     const tags = parseTagsInput(raw);
     const currentCaps = capabilities();
     if (currentCaps) {
@@ -1677,6 +1962,8 @@ export function createGridStore(options: GridStoreOptions = {}) {
         return;
       }
       client = new GridClient(normalized);
+      cancelSseFlush();
+      pendingSseEvents = [];
       taskMetaById.clear();
       setWorkerId(null);
       setCoordinatorUrl(normalized);
