@@ -1,12 +1,14 @@
+export * from './gpu_types.js';
 export {
+  WASM_SIMD_PROBE,
   benchmarkCpuGflops,
   benchmarkGpuGflops,
+  computeRobustMedian,
+  detectWasmSimd,
   formatDeviceSummary,
   probeCapabilities,
-  type GpuAdapterInfoLike,
-  type GpuComputePassLike,
-  type GpuFeaturesLike,
-  type GpuLimitsLike,
+  type BenchmarkCpuOptions,
+  type BenchmarkGpuOptions,
   type ProbeCapabilitiesOptions
 } from './capabilities.js';
 export * from './opfs_cache.js';

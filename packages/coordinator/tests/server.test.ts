@@ -416,12 +416,27 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
     await rm(tmpDir, { recursive: true, force: true });
   });
 
-  it('serves health, CORS preflight, and COOP/COEP headers', async () => {
+  it('serves health, safe default CORS preflight, explicit CORS opt-in, and COOP/COEP headers', async () => {
     const preflight = await fetch(`${baseUrl}/api/jobs`, { method: 'OPTIONS' });
     expect(preflight.status).toBe(204);
-    expect(preflight.headers.get('access-control-allow-origin')).toBe('*');
+    expect(preflight.headers.get('access-control-allow-origin')).toBeNull();
     expect(preflight.headers.get('cross-origin-opener-policy')).toBe('same-origin');
     expect(preflight.headers.get('cross-origin-embedder-policy')).toBe('require-corp');
+
+    const corsCoord = createCoordinatorServer({
+      store,
+      corsOrigin: '*',
+      reaperIntervalMs: 0,
+      sseKeepaliveMs: 0
+    });
+    const corsUrl = await corsCoord.start(0, '127.0.0.1');
+    try {
+      const explicitPreflight = await fetch(`${corsUrl}/api/jobs`, { method: 'OPTIONS' });
+      expect(explicitPreflight.status).toBe(204);
+      expect(explicitPreflight.headers.get('access-control-allow-origin')).toBe('*');
+    } finally {
+      await corsCoord.stop();
+    }
 
     const health = await fetch(`${baseUrl}/api/health`);
     expect(health.status).toBe(200);
@@ -810,7 +825,7 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
     expect(psRes.headers.get('vary')).toBe('Host, X-Forwarded-Proto');
     const psText = await psRes.text();
     expect(psText).toContain(`Invoke-RestMethod "${baseUrl}/join.mjs" -OutFile $tmp`);
-    expect(psText).toContain(`& node $tmp --url "${baseUrl}" @args`);
+    expect(psText).toContain(`& node $tmp --url "${baseUrl}" @authArgs @args`);
 
     const mjsRes = await fetch(`${baseUrl}/join.mjs`);
     expect(mjsRes.status).toBe(200);
@@ -1346,7 +1361,8 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
       const uiRes = await fetch(`${shortUrl}/`);
       expect(uiRes.status).toBe(200);
       expect(uiRes.headers.get('x-content-type-options')).toBe('nosniff');
-      expect(uiRes.headers.get('content-security-policy')).toBeNull();
+      expect(uiRes.headers.get('x-frame-options')).toBe('DENY');
+      expect(uiRes.headers.get('content-security-policy')).toBe("frame-ancestors 'none'");
 
       // SSE cap -> 503 for second concurrent client.
       const ac1 = new AbortController();
@@ -2435,7 +2451,7 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
       expect(localPs1).toContain('ServerCertificateValidationCallback = { $true }');
       expect(localPs1).toContain('SkipCertificateCheck');
       expect(localPs1).toContain("$env:NODE_TLS_REJECT_UNAUTHORIZED = '0'");
-      expect(localPs1).toContain('& node $tmp --url "https://grid.home.arpa:8443" --insecure @args');
+      expect(localPs1).toContain('& node $tmp --url "https://grid.home.arpa:8443" --insecure @authArgs @args');
       expect(localPs1).toContain('[System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCallback');
       expect(localPs1).toContain('Remove-Item Env:NODE_TLS_REJECT_UNAUTHORIZED -ErrorAction SilentlyContinue');
 

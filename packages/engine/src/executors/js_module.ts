@@ -27,6 +27,10 @@ export interface JsModuleExecutorOptions {
   baseUrl?: string;
   /** Permit javascript data: URLs (disabled by default). */
   allowDataUrls?: boolean;
+  /** When true and baseUrl is set, reject http(s):// entrypoints from a different origin. */
+  sameOriginOnly?: boolean;
+  /** Optional explicit allowlist of permitted http(s) origins (e.g. ["https://cdn.example.com"]). */
+  allowedOrigins?: string[];
 }
 
 const SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
@@ -182,11 +186,70 @@ export class JsModuleExecutor implements TaskExecutor {
   private readonly customLoader?: JsModuleLoader;
   private readonly baseUrl?: string;
   private readonly allowDataUrls: boolean;
+  private readonly sameOriginOnly: boolean;
+  private readonly allowedOrigins?: string[];
 
   constructor(options: JsModuleExecutorOptions = {}) {
     this.customLoader = options.loader;
     this.baseUrl = options.baseUrl;
     this.allowDataUrls = options.allowDataUrls ?? false;
+    this.sameOriginOnly = options.sameOriginOnly ?? false;
+    this.allowedOrigins = options.allowedOrigins;
+  }
+
+  private assertOriginAllowed(resolvedUrl: string): void {
+    if (!/^https?:\/\//i.test(resolvedUrl)) {
+      return;
+    }
+
+    const hasExplicitAllowlist =
+      Array.isArray(this.allowedOrigins) && this.allowedOrigins.length > 0;
+    const enforceSameOrigin = this.sameOriginOnly && Boolean(this.baseUrl?.trim());
+    if (!enforceSameOrigin && !hasExplicitAllowlist) {
+      return;
+    }
+
+    const targetOrigin = new URL(resolvedUrl).origin;
+    const permittedOrigins = new Set<string>();
+    let baseOrigin: string | undefined;
+
+    if (enforceSameOrigin && this.baseUrl) {
+      try {
+        baseOrigin = new URL(this.baseUrl).origin;
+      } catch {
+        throw new Error(
+          `Invalid baseUrl "${this.baseUrl}" configured for sameOriginOnly js-module guard`,
+        );
+      }
+      permittedOrigins.add(baseOrigin);
+    }
+
+    if (hasExplicitAllowlist && this.allowedOrigins) {
+      for (const rawOrigin of this.allowedOrigins) {
+        const trimmed = rawOrigin.trim();
+        if (trimmed.length === 0) {
+          continue;
+        }
+        try {
+          permittedOrigins.add(new URL(trimmed).origin);
+        } catch {
+          throw new Error(
+            `Invalid origin "${rawOrigin}" configured in js-module allowedOrigins`,
+          );
+        }
+      }
+    }
+
+    if (!permittedOrigins.has(targetOrigin)) {
+      if (enforceSameOrigin && baseOrigin && !hasExplicitAllowlist) {
+        throw new Error(
+          `js-module entrypoint "${resolvedUrl}" origin "${targetOrigin}" is not allowed (sameOriginOnly requires "${baseOrigin}")`,
+        );
+      }
+      throw new Error(
+        `js-module entrypoint "${resolvedUrl}" origin "${targetOrigin}" is not in allowed origins`,
+      );
+    }
   }
 
   async execute(ctx: ExecutorContext): Promise<unknown> {
@@ -205,6 +268,8 @@ export class JsModuleExecutor implements TaskExecutor {
       resolvedCandidate !== validatedUrl
         ? validateModuleUrl(resolvedCandidate, { allowDataUrls: this.allowDataUrls })
         : validatedUrl;
+
+    this.assertOriginAllowed(resolvedUrl);
 
     ctx.reportProgress(clampProgress(0.1), `Loading module ${resolvedUrl}`);
     const mod = this.customLoader

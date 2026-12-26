@@ -152,7 +152,7 @@ function isSafeHttpUrl(raw?: string): boolean {
   }
 }
 
-const GUIDE_COLLAPSE_MS = 240;
+const GUIDE_COLLAPSE_MS = 440;
 
 function EnableGuide(props: { guide: EnableGuidance | null }) {
   const [mountedOpen, setMountedOpen] = createSignal(false);

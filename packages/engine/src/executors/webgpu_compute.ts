@@ -1,3 +1,16 @@
+import type {
+  GpuAdapterLike,
+  GpuBindGroupLike,
+  GpuBufferLike,
+  GpuCommandEncoderLike,
+  GpuCompilationMessageLike,
+  GpuComputePassEncoderLike,
+  GpuComputePipelineLike,
+  GpuDeviceLike,
+  GpuLike,
+  GpuQueueLike,
+  GpuShaderModuleLike,
+} from '../gpu_types.js';
 import {
   clampProgress,
   nowMs,
@@ -6,95 +19,19 @@ import {
   type TaskExecutor,
 } from './types.js';
 
-/** Minimal structural WebGPU types so this compiles cleanly without @webgpu/types. */
-export interface GpuBufferLike {
-  size?: number;
-  mapAsync(mode: number, offset?: number, size?: number): Promise<void>;
-  getMappedRange(offset?: number, size?: number): ArrayBuffer;
-  unmap(): void;
-  destroy?(): void;
-}
-
-export interface GpuCompilationMessageLike {
-  type: 'error' | 'warning' | 'info' | string;
-  message: string;
-  lineNum?: number;
-  linePos?: number;
-}
-
-export interface GpuShaderModuleLike {
-  getCompilationInfo?(): Promise<{ messages: GpuCompilationMessageLike[] }>;
-}
-
-export interface GpuComputePipelineLike {
-  getBindGroupLayout(index: number): unknown;
-}
-
-export interface GpuBindGroupLike {}
-
-export interface GpuComputePassEncoderLike {
-  setPipeline(pipeline: GpuComputePipelineLike): void;
-  setBindGroup(index: number, bindGroup: GpuBindGroupLike): void;
-  dispatchWorkgroups(x: number, y?: number, z?: number): void;
-  end(): void;
-}
-
-export interface GpuCommandEncoderLike {
-  beginComputePass(): GpuComputePassEncoderLike;
-  copyBufferToBuffer(
-    source: GpuBufferLike,
-    sourceOffset: number,
-    destination: GpuBufferLike,
-    destinationOffset: number,
-    size: number,
-  ): void;
-  finish(): unknown;
-}
-
-export interface GpuQueueLike {
-  writeBuffer(
-    buffer: GpuBufferLike,
-    bufferOffset: number,
-    data: ArrayBufferView | ArrayBuffer,
-    dataOffset?: number,
-    size?: number,
-  ): void;
-  submit(commandBuffers: unknown[]): void;
-  onSubmittedWorkDone?(): Promise<void>;
-}
-
-export interface GpuDeviceLike {
-  queue: GpuQueueLike;
-  limits?: {
-    maxBufferSize?: number;
-    maxStorageBufferBindingSize?: number;
-    maxComputeWorkgroupsPerDimension?: number;
-  };
-  createBuffer(descriptor: { size: number; usage: number; label?: string }): GpuBufferLike;
-  createShaderModule(descriptor: { code: string; label?: string }): GpuShaderModuleLike;
-  createComputePipeline(descriptor: {
-    layout: 'auto' | unknown;
-    compute: { module: GpuShaderModuleLike; entryPoint?: string };
-    label?: string;
-  }): GpuComputePipelineLike;
-  createBindGroup(descriptor: {
-    layout: unknown;
-    entries: Array<{ binding: number; resource: { buffer: GpuBufferLike } }>;
-    label?: string;
-  }): GpuBindGroupLike;
-  createCommandEncoder(descriptor?: { label?: string }): GpuCommandEncoderLike;
-  pushErrorScope?(filter: 'validation' | 'out-of-memory' | 'internal'): void;
-  popErrorScope?(): Promise<{ message?: string } | null>;
-  destroy?(): void;
-}
-
-export interface GpuAdapterLike {
-  requestDevice(descriptor?: unknown): Promise<GpuDeviceLike>;
-}
-
-export interface GpuLike {
-  requestAdapter(options?: unknown): Promise<GpuAdapterLike | null>;
-}
+export type {
+  GpuAdapterLike,
+  GpuBindGroupLike,
+  GpuBufferLike,
+  GpuCommandEncoderLike,
+  GpuCompilationMessageLike,
+  GpuComputePassEncoderLike,
+  GpuComputePipelineLike,
+  GpuDeviceLike,
+  GpuLike,
+  GpuQueueLike,
+  GpuShaderModuleLike,
+};
 
 export interface WebGpuComputePayload {
   wgsl: string;
@@ -244,7 +181,7 @@ export class WebGpuComputeExecutor implements TaskExecutor {
       );
     }
     const adapter = await gpu.requestAdapter();
-    if (!adapter) {
+    if (!adapter || typeof adapter.requestDevice !== 'function') {
       throw new Error(
         'WebGPU is unavailable: failed to acquire a compatible GPU adapter.',
       );
@@ -388,6 +325,11 @@ export class WebGpuComputeExecutor implements TaskExecutor {
         pass.setBindGroup(0, bindGroup);
         pass.dispatchWorkgroups(dispatchCount);
         pass.end();
+        if (typeof encoder.copyBufferToBuffer !== 'function') {
+          throw new Error(
+            'WebGPU command encoder does not support copyBufferToBuffer.',
+          );
+        }
         encoder.copyBufferToBuffer(outputBuffer, 0, readBuffer, 0, outputByteLength);
         device.queue.submit([encoder.finish()]);
       } catch (err) {
@@ -441,6 +383,15 @@ export class WebGpuComputeExecutor implements TaskExecutor {
         throwIfAborted(ctx.signal);
       }
 
+      if (
+        typeof readBuffer!.mapAsync !== 'function' ||
+        typeof readBuffer!.getMappedRange !== 'function' ||
+        typeof readBuffer!.unmap !== 'function'
+      ) {
+        throw new Error(
+          'WebGPU readback buffer does not support mapAsync/getMappedRange/unmap.',
+        );
+      }
       await readBuffer!.mapAsync(mapModeRead(), 0, outputByteLength);
       const gpuTimeMs = Math.max(0, nowMs() - startMs);
       throwIfAborted(ctx.signal);

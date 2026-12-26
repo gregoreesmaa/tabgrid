@@ -90,7 +90,7 @@ function DrawerChevron(props: { open?: boolean }) {
   );
 }
 
-const DRAWER_COLLAPSE_MS = 240;
+const DRAWER_COLLAPSE_MS = 440;
 
 interface CollapsibleDrawerProps {
   label: string;
@@ -594,6 +594,7 @@ export function App() {
         id="tab-device"
         type="button"
         role="tab"
+        tabIndex={activeTab() === 'device' ? 0 : -1}
         aria-selected={activeTab() === 'device'}
         aria-controls="panel-device"
         class={tabClass('device')}
@@ -606,6 +607,7 @@ export function App() {
         id="tab-fleet"
         type="button"
         role="tab"
+        tabIndex={activeTab() === 'fleet' ? 0 : -1}
         aria-selected={activeTab() === 'fleet'}
         aria-controls="panel-fleet"
         class={tabClass('fleet')}
@@ -618,6 +620,7 @@ export function App() {
         id="tab-jobs"
         type="button"
         role="tab"
+        tabIndex={activeTab() === 'jobs' ? 0 : -1}
         aria-selected={activeTab() === 'jobs'}
         aria-controls="panel-jobs"
         class={tabClass('jobs')}
@@ -630,6 +633,7 @@ export function App() {
         id="tab-metrics"
         type="button"
         role="tab"
+        tabIndex={activeTab() === 'metrics' ? 0 : -1}
         aria-selected={activeTab() === 'metrics'}
         aria-controls="panel-metrics"
         class={tabClass('metrics')}
@@ -643,6 +647,12 @@ export function App() {
 
   return (
     <div class="min-h-dvh flex flex-col">
+      <a
+        href="#main-content"
+        class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:border focus:border-accent focus:bg-surface focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-ink focus:shadow-md"
+      >
+        Skip to main content
+      </a>
       <header class="sticky top-0 z-30 pt-[env(safe-area-inset-top)]">
         <div
           aria-hidden="true"
@@ -656,10 +666,10 @@ export function App() {
                 store.sseConnected() ? 'bg-ok/85' : 'bg-warn/85'
               }`}
               role="status"
-              title={store.sseConnected() ? 'Coordinator live' : 'Connecting SSE'}
+              title={store.sseConnected() ? 'Coordinator live' : 'Connecting...'}
             >
               <span class="sr-only">
-                {store.sseConnected() ? 'Coordinator live' : 'Connecting SSE'}
+                {store.sseConnected() ? 'Coordinator live' : 'Connecting...'}
               </span>
             </span>
           </div>
@@ -732,7 +742,7 @@ export function App() {
         </div>
       </header>
 
-      <main class="flex-1 px-4 pt-6 pb-24 sm:px-6 sm:pt-8 sm:pb-12">
+      <main id="main-content" class="flex-1 px-4 pt-6 pb-24 sm:px-6 sm:pt-8 sm:pb-12">
         <div
           id="panel-device"
           role="tabpanel"
@@ -751,7 +761,10 @@ export function App() {
             wakeLockNeedsGesture={store.wakeLockNeedsGesture()}
             tagsInput={store.tagsInput()}
             coordinatorUrl={store.coordinatorUrl()}
+            authToken={store.authToken()}
             httpsUrl={store.serverHttpsUrl()}
+            hasJobs={store.jobs().length > 0}
+            demoBusy={store.jobActionBusy()}
             activeTasks={store.activeTasks()}
             recentRuns={store.recentLocalRuns()}
             completedCount={store.completedCount()}
@@ -769,6 +782,10 @@ export function App() {
             onWakeLockGesture={store.retryWakeLockFromGesture}
             onTagsInputChange={store.setTagsInput}
             onCoordinatorUrlApply={(url) => void store.applyCoordinatorUrl(url)}
+            onAuthTokenApply={(token) => void store.applyAuthToken(token)}
+            onRunDemo={() =>
+              void store.launchDemoJob('mandelbrot', { autoSubscribeIfIdle: true })
+            }
             onSubscribe={() => void store.subscribe()}
             onPause={store.pause}
             onResume={() => void store.resume()}
@@ -835,6 +852,7 @@ export function App() {
           <JobsPanel
             jobs={store.jobs()}
             busyAction={store.jobActionBusy()}
+            onlineWorkerCount={onlineWorkerCount()}
             onLaunchDemo={(kind) => void store.launchDemoJob(kind)}
             onOpenEnqueueModal={() => setEnqueueOpen(true)}
             onCancelJob={(jobId) => void store.cancelJob(jobId)}
@@ -876,6 +894,7 @@ export function App() {
           id="tab-device-mobile"
           type="button"
           role="tab"
+          tabIndex={activeTab() === 'device' ? 0 : -1}
           aria-selected={activeTab() === 'device'}
           aria-controls="panel-device"
           class={tabClass('device')}
@@ -887,6 +906,7 @@ export function App() {
           id="tab-fleet-mobile"
           type="button"
           role="tab"
+          tabIndex={activeTab() === 'fleet' ? 0 : -1}
           aria-selected={activeTab() === 'fleet'}
           aria-controls="panel-fleet"
           class={tabClass('fleet')}
@@ -899,6 +919,7 @@ export function App() {
           id="tab-jobs-mobile"
           type="button"
           role="tab"
+          tabIndex={activeTab() === 'jobs' ? 0 : -1}
           aria-selected={activeTab() === 'jobs'}
           aria-controls="panel-jobs"
           class={tabClass('jobs')}
@@ -911,6 +932,7 @@ export function App() {
           id="tab-metrics-mobile"
           type="button"
           role="tab"
+          tabIndex={activeTab() === 'metrics' ? 0 : -1}
           aria-selected={activeTab() === 'metrics'}
           aria-controls="panel-metrics"
           class={tabClass('metrics')}

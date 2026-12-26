@@ -496,7 +496,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
 
           <select
             ref={selectRef}
-            class="tg-obs-device-select min-w-[148px] max-w-full cursor-pointer rounded-lg border border-border/80 bg-surface/80 px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:border-border-strong focus:border-secondary/60 focus:outline-none"
+            class="tg-obs-device-select min-w-[148px] max-w-full cursor-pointer rounded-lg border border-border/80 bg-surface/80 px-2.5 py-1.5 text-base sm:text-xs font-medium text-ink transition-colors hover:border-border-strong focus:border-secondary/60 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
             aria-label="Filter by device"
             value={props.selectedWorkerId}
             onChange={(e) => props.onSelectWorker(e.currentTarget.value)}
@@ -974,6 +974,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                   : 'hover:bg-elevated/60'
                               }`}
                               data-selected={isSelected() ? 'true' : undefined}
+                              aria-selected={isSelected()}
                               tabIndex={0}
                               onClick={() => toggleWorker(device.workerId)}
                               onKeyDown={(e) => {

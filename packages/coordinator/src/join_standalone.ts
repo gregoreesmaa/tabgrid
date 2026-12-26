@@ -2,11 +2,13 @@ import { reportCliDiagnostic, runTerminalWorker } from './node_worker.js';
 
 interface ParsedJoinArgs {
   url: string;
+  authToken?: string;
   name?: string;
   concurrency?: number;
   gpuConcurrency?: number;
   tags: string[];
   runBenchmark: boolean;
+  allowRemoteJsModules: boolean;
   insecure: boolean;
   json: boolean;
   help: boolean;
@@ -23,15 +25,17 @@ Usage:
   node join.mjs [options]
 
 Options:
-  --url <url>           Coordinator base URL (default: ${DEFAULT_URL})
-  --name <name>         Worker display name (default: hostname)
-  --concurrency <N>     Maximum concurrent tasks (default: 1)
-  --gpu-concurrency <N> Maximum concurrent GPU tasks (default: 1 when GPU detected)
-  --tag <t>             Worker tag (repeatable or comma-separated)
-  --no-benchmark        Skip startup CPU/GPU GFLOPS micro-benchmark
-  --insecure            Disable TLS certificate verification for self-signed HTTPS
-  --json                Emit NDJSON lifecycle and activity events
-  -h, --help            Show this help message
+  --url <url>                 Coordinator base URL (default: ${DEFAULT_URL})
+  --auth-token <token>        Bearer auth token (env TABGRID_AUTH_TOKEN or TABGRID_TOKEN)
+  --name <name>               Worker display name (default: hostname)
+  --concurrency <N>           Maximum concurrent tasks (default: 1)
+  --gpu-concurrency <N>       Maximum concurrent GPU tasks (default: 1 when GPU detected)
+  --tag <t>                   Worker tag (repeatable or comma-separated)
+  --no-benchmark              Skip startup CPU/GPU GFLOPS micro-benchmark
+  --allow-remote-js-modules   Allow loading js-module entrypoints from non-coordinator origins
+  --insecure                  Disable TLS certificate verification for self-signed HTTPS
+  --json                      Emit NDJSON lifecycle and activity events
+  -h, --help                  Show this help message
 `;
 
 function parseBooleanFlagValue(flag: string, value: string): boolean {
@@ -49,11 +53,17 @@ function parseBooleanFlagValue(flag: string, value: string): boolean {
 
 function parseJoinArgs(argv: string[]): ParsedJoinArgs {
   let url = DEFAULT_URL;
+  const rawEnvToken = process.env.TABGRID_AUTH_TOKEN ?? process.env.TABGRID_TOKEN;
+  let authToken: string | undefined =
+    rawEnvToken !== undefined && rawEnvToken.trim().length > 0
+      ? rawEnvToken.trim()
+      : undefined;
   let name: string | undefined;
   let concurrency: number | undefined;
   let gpuConcurrency: number | undefined;
   const tags: string[] = [];
   let runBenchmark = true;
+  let allowRemoteJsModules = false;
   const envInsecure = process.env.TABGRID_INSECURE?.trim().toLowerCase();
   let insecure = envInsecure === '1' || envInsecure === 'true';
   let json = false;
@@ -96,6 +106,21 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
           throw new Error('--url must be a non-empty string');
         }
         url = trimmed;
+        break;
+      }
+      case 'auth-token': {
+        const [value, nextIdx] = takeValue(key, explicit, i);
+        i = nextIdx;
+        const trimmed = value.trim();
+        authToken = trimmed.length > 0 ? trimmed : undefined;
+        break;
+      }
+      case 'allow-remote-js-modules': {
+        if (explicit === undefined) {
+          allowRemoteJsModules = true;
+        } else {
+          allowRemoteJsModules = parseBooleanFlagValue(key, explicit);
+        }
         break;
       }
       case 'name': {
@@ -172,7 +197,40 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
     }
   }
 
-  return { url, name, concurrency, gpuConcurrency, tags, runBenchmark, insecure, json, help };
+  return {
+    url,
+    authToken,
+    name,
+    concurrency,
+    gpuConcurrency,
+    tags,
+    runBenchmark,
+    allowRemoteJsModules,
+    insecure,
+    json,
+    help
+  };
+}
+
+function extractAuthTokenFromArgv(argv: string[]): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === '--') {
+      break;
+    }
+    if (token === '--auth-token' && i + 1 < argv.length) {
+      const value = argv[i + 1].trim();
+      return value.length > 0 ? value : undefined;
+    }
+    if (token.startsWith('--auth-token=')) {
+      const value = token.slice('--auth-token='.length).trim();
+      return value.length > 0 ? value : undefined;
+    }
+  }
+  const envToken = process.env.TABGRID_AUTH_TOKEN ?? process.env.TABGRID_TOKEN;
+  return envToken !== undefined && envToken.trim().length > 0
+    ? envToken.trim()
+    : undefined;
 }
 
 function extractUrlFromArgv(argv: string[]): string {
@@ -223,6 +281,7 @@ function emitError(message: string, jsonMode: boolean): void {
 
 const rawArgv = process.argv.slice(2);
 let activeCoordinatorUrl = extractUrlFromArgv(rawArgv);
+let activeAuthToken = extractAuthTokenFromArgv(rawArgv);
 let activeJsonMode = hasJsonFlag(rawArgv);
 let fatalReported = false;
 
@@ -230,12 +289,17 @@ async function reportFatalAndWait(category: string, err: unknown): Promise<void>
   const message = err instanceof Error ? err.message : String(err);
   const stack = err instanceof Error ? err.stack : undefined;
   await waitAtMost(
-    reportCliDiagnostic(activeCoordinatorUrl, {
-      level: 'error',
-      category,
-      message,
-      ...(stack !== undefined ? { stack } : {})
-    }),
+    reportCliDiagnostic(
+      activeCoordinatorUrl,
+      {
+        level: 'error',
+        category,
+        message,
+        ...(stack !== undefined ? { stack } : {})
+      },
+      globalThis.fetch,
+      activeAuthToken
+    ),
     500
   );
 }
@@ -269,13 +333,26 @@ async function main(): Promise<void> {
     return;
   }
   activeCoordinatorUrl = args.url;
+  activeAuthToken = args.authToken;
   activeJsonMode = args.json;
   if (args.help) {
     if (args.json) {
       process.stdout.write(
         JSON.stringify({
           defaultUrl: DEFAULT_URL,
-          flags: ['--url', '--name', '--concurrency', '--gpu-concurrency', '--tag', '--no-benchmark', '--insecure', '--json', '--help']
+          flags: [
+            '--url',
+            '--auth-token',
+            '--name',
+            '--concurrency',
+            '--gpu-concurrency',
+            '--tag',
+            '--no-benchmark',
+            '--allow-remote-js-modules',
+            '--insecure',
+            '--json',
+            '--help'
+          ]
         }) + '\n'
       );
     } else {
@@ -290,11 +367,13 @@ async function main(): Promise<void> {
 
   await runTerminalWorker({
     url: args.url,
+    authToken: args.authToken,
     name: args.name,
     concurrency: args.concurrency,
     gpuConcurrency: args.gpuConcurrency,
     tags: args.tags,
     runBenchmark: args.runBenchmark,
+    allowRemoteJsModules: args.allowRemoteJsModules,
     json: args.json,
     reportFatalDiagnostic: false
   });

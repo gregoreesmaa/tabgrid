@@ -92,6 +92,7 @@ export interface CapabilityProbeOptions {
 
 export interface VolunteerNodeOptions {
   client: GridClient;
+  authToken?: string;
   registry?: ExecutorRegistry;
   cache?: OpfsAssetCache;
   wakeLock?: WakeLockManager;
@@ -313,6 +314,9 @@ export class VolunteerNode {
 
   constructor(opts: VolunteerNodeOptions) {
     this.client = opts.client;
+    if (opts.authToken !== undefined && typeof this.client.setAuthToken === 'function') {
+      this.client.setAuthToken(opts.authToken);
+    }
     const baseUrl =
       typeof this.client.getBaseUrl === 'function' ? this.client.getBaseUrl() : undefined;
     this.registry = opts.registry ?? createDefaultRegistry({ baseUrl });

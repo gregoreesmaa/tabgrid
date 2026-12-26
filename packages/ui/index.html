@@ -768,12 +768,12 @@
     <meta name="color-scheme" content="dark light" />
     <meta
       name="theme-color"
-      content="#090b10"
+      content="#0b0d11"
       media="(prefers-color-scheme: dark)"
     />
     <meta
       name="theme-color"
-      content="#f4f3ef"
+      content="#f6f7f9"
       media="(prefers-color-scheme: light)"
     />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -790,7 +790,7 @@
                 ? 'light'
                 : 'dark';
           document.documentElement.dataset.theme = mode;
-          var color = mode === 'light' ? '#f4f3ef' : '#090b10';
+          var color = mode === 'light' ? '#f6f7f9' : '#0b0d11';
           var metas = document.querySelectorAll('meta[name="theme-color"]');
           for (var i = 0; i < metas.length; i++) {
             metas[i].setAttribute('content', color);
@@ -806,6 +806,13 @@
       name="description"
       content="Subscribe this device's GPU, CPU, RAM, disk, and NPU to the TabGrid browser compute grid."
     />
+    <meta property="og:title" content="TabGrid – Browser Volunteer Compute Grid" />
+    <meta
+      property="og:description"
+      content="Subscribe this device's GPU, CPU, RAM, disk, and NPU to the TabGrid browser compute grid."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary" />
     <link
       rel="icon"
       type="image/svg+xml"

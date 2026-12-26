@@ -24,7 +24,10 @@ import {
   type GpuFeaturesLike,
   type GpuLike,
   type GpuLimitsLike,
+  type GridClientOptions,
+  type OpfsAssetCacheOptions,
   type TaskExecutor,
+  type VolunteerNodeOptions,
   type VolunteerNodeSnapshot,
   type VolunteerState
 } from '@tabgrid/engine';
@@ -334,11 +337,14 @@ export function resetHostBatteryCache(): void {
 
 export interface TerminalWorkerOptions {
   url: string;
+  authToken?: string;
   name?: string;
   concurrency?: number;
   gpuConcurrency?: number;
   tags?: string[];
   runBenchmark?: boolean;
+  /** Allow js-module entrypoints from origins other than the coordinator (default false). */
+  allowRemoteJsModules?: boolean;
   json?: boolean;
   signal?: AbortSignal;
   stdout?: (s: string) => void;
@@ -379,7 +385,8 @@ export interface CliDiagnosticReport {
 export function reportCliDiagnostic(
   coordinatorUrl: string,
   report: CliDiagnosticReport,
-  fetchImpl: typeof fetch = globalThis.fetch
+  fetchImpl: typeof fetch = globalThis.fetch,
+  authToken?: string
 ): Promise<boolean> {
   const base = coordinatorUrl.trim().replace(/\/+$/, '');
   if (!base || typeof fetchImpl !== 'function') {
@@ -398,11 +405,17 @@ export function reportCliDiagnostic(
   if (report.jobId !== undefined) body.jobId = report.jobId;
   if (report.context !== undefined) body.context = report.context;
 
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const trimmedToken = authToken?.trim();
+  if (trimmedToken) {
+    headers.Authorization = `Bearer ${trimmedToken}`;
+  }
+
   return Promise.resolve()
     .then(() =>
       fetchImpl(`${base}/api/diagnostics`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(2000)
       })
@@ -834,6 +847,116 @@ function throwIfAborted(signal: AbortSignal): void {
   }
 }
 
+const DEFAULT_MAX_ONNX_MODEL_BYTES = 512 * 1024 * 1024;
+
+/**
+ * Validates that a js-module entrypoint resolves to the same origin as the
+ * coordinator URL. Blocks cross-origin HTTP(S), data:, blob:, and file: URLs
+ * unless `--allow-remote-js-modules` is explicitly enabled.
+ */
+export function assertSameOriginModuleUrl(
+  entrypoint: string,
+  coordinatorUrl: string
+): string {
+  const trimmed = entrypoint.trim();
+  if (trimmed.length === 0 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new Error('js-module entrypoint is invalid');
+  }
+  if (trimmed.startsWith('//')) {
+    throw new Error(
+      `Refusing to load protocol-relative js-module "${trimmed}". Pass --allow-remote-js-modules to permit remote modules.`
+    );
+  }
+  let coordParsed: URL;
+  try {
+    coordParsed = new URL(coordinatorUrl);
+  } catch {
+    throw new Error(`Invalid coordinator URL "${coordinatorUrl}" for js-module origin check`);
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmed, coordParsed);
+  } catch {
+    throw new Error(`Invalid js-module entrypoint URL: "${trimmed}"`);
+  }
+  if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+    throw new Error(
+      `Refusing to load non-HTTP(S) js-module "${trimmed}" (scheme "${resolved.protocol}"). Pass --allow-remote-js-modules to permit remote modules.`
+    );
+  }
+  if (resolved.origin !== coordParsed.origin) {
+    throw new Error(
+      `Refusing to load cross-origin js-module "${trimmed}" (origin "${resolved.origin}" != coordinator origin "${coordParsed.origin}"). Pass --allow-remote-js-modules to permit remote modules.`
+    );
+  }
+  return resolved.href;
+}
+
+async function readResponseBytesWithLimit(
+  res: Response,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  const contentLengthRaw = res.headers?.get?.('content-length');
+  if (contentLengthRaw !== null && contentLengthRaw !== undefined) {
+    const contentLength = Number(contentLengthRaw);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(
+        `ONNX model exceeds maximum allowed size of ${maxBytes} bytes (Content-Length: ${contentLength})`
+      );
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        if (signal) {
+          throwIfAborted(signal);
+        }
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (value) {
+          const chunk =
+            value instanceof Uint8Array
+              ? value
+              : new Uint8Array(value as ArrayBufferLike);
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(
+              `ONNX model download exceeded maximum allowed size of ${maxBytes} bytes`
+            );
+          }
+          chunks.push(chunk);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return combined.buffer;
+  }
+
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > maxBytes) {
+    throw new Error(
+      `ONNX model download exceeded maximum allowed size of ${maxBytes} bytes (got ${buf.byteLength})`
+    );
+  }
+  return buf;
+}
+
 /**
  * Native terminal ONNX Runtime executor backed by optional `onnxruntime-node`.
  */
@@ -841,10 +964,19 @@ export class OnnxRuntimeNodeExecutor implements TaskExecutor {
   readonly kind = 'onnx-runtime' as const;
   private readonly ort: OnnxRuntimeNodeModule;
   private readonly defaultProviders: string[];
+  private readonly maxModelBytes: number;
 
-  constructor(ort: OnnxRuntimeNodeModule, defaultProviders: string[] = ['cpu']) {
+  constructor(
+    ort: OnnxRuntimeNodeModule,
+    defaultProviders: string[] = ['cpu'],
+    maxModelBytes: number = DEFAULT_MAX_ONNX_MODEL_BYTES
+  ) {
     this.ort = ort;
     this.defaultProviders = defaultProviders.length > 0 ? defaultProviders : ['cpu'];
+    this.maxModelBytes =
+      Number.isFinite(maxModelBytes) && maxModelBytes > 0
+        ? Math.floor(maxModelBytes)
+        : DEFAULT_MAX_ONNX_MODEL_BYTES;
   }
 
   async execute(ctx: ExecutorContext): Promise<{
@@ -871,9 +1003,10 @@ export class OnnxRuntimeNodeExecutor implements TaskExecutor {
       const safeUrl = validateRemoteModelUrl(modelUrl);
       const res = await fetch(safeUrl, { signal: ctx.signal });
       if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {});
         throw new Error(`Failed to fetch ONNX model (${res.status} ${res.statusText})`);
       }
-      modelBytes = await res.arrayBuffer();
+      modelBytes = await readResponseBytesWithLimit(res, this.maxModelBytes, ctx.signal);
     } else {
       throw new Error('onnx-runtime payload requires "modelAssetKey" or "modelUrl"');
     }
@@ -919,7 +1052,10 @@ export class OnnxRuntimeNodeExecutor implements TaskExecutor {
 
     try {
       throwIfAborted(ctx.signal);
-      const feeds: Record<string, OnnxTensorLike> = {};
+      const feeds: Record<string, OnnxTensorLike> = Object.create(null) as Record<
+        string,
+        OnnxTensorLike
+      >;
       for (const [name, spec] of Object.entries(rawInputs as Record<string, unknown>)) {
         if (Array.isArray(spec)) {
           feeds[name] = new TensorCtor('float32', toTypedOnnxData('float32', spec), [spec.length]);
@@ -1168,6 +1304,13 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
   const jsonMode = opts.json === true;
   const runBenchmark = opts.runBenchmark !== false;
   const normalizedUrl = opts.url.trim().replace(/\/+$/, '');
+  const rawAuthToken =
+    opts.authToken ?? process.env.TABGRID_AUTH_TOKEN ?? process.env.TABGRID_TOKEN;
+  const authToken =
+    rawAuthToken !== undefined && rawAuthToken.trim().length > 0
+      ? rawAuthToken.trim()
+      : undefined;
+  const allowRemoteJsModules = opts.allowRemoteJsModules === true;
   const workerName = opts.name?.trim() || os.hostname();
   const concurrency = Math.max(1, Math.floor(opts.concurrency ?? 1));
   const explicitGpuConcurrency =
@@ -1179,7 +1322,51 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     return;
   }
 
-  const client = new GridClient(normalizedUrl);
+  let coordinatorOrigin: string | null = null;
+  try {
+    coordinatorOrigin = new URL(normalizedUrl).origin;
+  } catch {
+    coordinatorOrigin = null;
+  }
+
+  const sameOriginAuthFetch: typeof fetch | undefined =
+    authToken && typeof globalThis.fetch === 'function'
+      ? (input, init) => {
+          const targetStr =
+            typeof input === 'string'
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          let isSameOrigin = false;
+          if (coordinatorOrigin) {
+            try {
+              isSameOrigin = new URL(targetStr, normalizedUrl).origin === coordinatorOrigin;
+            } catch {
+              isSameOrigin = false;
+            }
+          }
+          if (!isSameOrigin) {
+            return globalThis.fetch(input, init);
+          }
+          const headers = new Headers(
+            init?.headers ?? (input instanceof Request ? input.headers : undefined)
+          );
+          if (!headers.has('authorization')) {
+            headers.set('Authorization', `Bearer ${authToken}`);
+          }
+          return globalThis.fetch(input, { ...init, headers });
+        }
+      : undefined;
+
+  const clientOptions: GridClientOptions & { authToken?: string } = {};
+  if (authToken) {
+    clientOptions.authToken = authToken;
+  }
+  if (sameOriginAuthFetch) {
+    clientOptions.fetchImpl = sameOriginAuthFetch;
+  }
+  const client = new GridClient(normalizedUrl, clientOptions);
   const batteryReader = opts.readBattery ?? readHostBattery;
   const origHeartbeat = client.heartbeat.bind(client);
   client.heartbeat = async (workerId, body = {}) => {
@@ -1202,7 +1389,26 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     return origHeartbeat(workerId, body);
   };
   const registry = createDefaultRegistry({ baseUrl: normalizedUrl });
-  const cache = new OpfsAssetCache({ baseUrl: normalizedUrl });
+  if (!allowRemoteJsModules) {
+    const baseJsExecutor = registry.get('js-module');
+    if (baseJsExecutor) {
+      registry.register({
+        kind: 'js-module',
+        execute: async (ctx: ExecutorContext) => {
+          const entrypoint = ctx.task.entrypoint;
+          if (typeof entrypoint === 'string' && entrypoint.trim().length > 0) {
+            assertSameOriginModuleUrl(entrypoint, normalizedUrl);
+          }
+          return baseJsExecutor.execute(ctx);
+        }
+      });
+    }
+  }
+  const cacheOptions: OpfsAssetCacheOptions = {
+    baseUrl: normalizedUrl,
+    ...(sameOriginAuthFetch ? { fetchImpl: sameOriginAuthFetch } : {})
+  };
+  const cache = new OpfsAssetCache(cacheOptions);
   let registeredNativeOrt: OnnxRuntimeNodeModule | null = null;
   let registeredNativeGpu: GpuLike | null = null;
 
@@ -1269,7 +1475,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
   };
 
   const queueDropDiagnostic = (report: CliDiagnosticReport): void => {
-    void reportCliDiagnostic(normalizedUrl, report).then((ok) => {
+    void reportCliDiagnostic(normalizedUrl, report, globalThis.fetch, authToken).then((ok) => {
       if (!ok) {
         pendingDropDiagnostics.push(report);
         if (pendingDropDiagnostics.length > MAX_PENDING_DROP_DIAGNOSTICS) {
@@ -1285,11 +1491,11 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     }
     const batch = pendingDropDiagnostics.splice(0);
     for (const report of batch) {
-      void reportCliDiagnostic(normalizedUrl, report);
+      void reportCliDiagnostic(normalizedUrl, report, globalThis.fetch, authToken);
     }
   };
 
-  const node = new VolunteerNode({
+  const volunteerOpts: VolunteerNodeOptions & { authToken?: string } = {
     client,
     registry,
     cache,
@@ -1307,6 +1513,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     reconnectMaxMs: opts.reconnectMaxMs,
     pollMinBackoffMs: opts.pollMinBackoffMs,
     pollMaxBackoffMs: opts.pollMaxBackoffMs,
+    ...(authToken ? { authToken } : {}),
     probeFn: async (probeOpts) => {
       const probed = await probeNodeCapabilitiesAsync({
         tags: opts.tags,
@@ -1336,16 +1543,21 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
         if (entry.durationMs !== undefined) {
           context.durationMs = entry.durationMs;
         }
-        void reportCliDiagnostic(normalizedUrl, {
-          level: 'error',
-          category: entry.taskId ? 'task_failed' : 'worker_error',
-          message: entry.message,
-          timestamp: entry.timestamp,
-          ...(subscribedWorkerId ? { workerId: subscribedWorkerId } : {}),
-          ...(entry.taskId !== undefined ? { taskId: entry.taskId } : {}),
-          ...(entry.jobId !== undefined ? { jobId: entry.jobId } : {}),
-          ...(Object.keys(context).length > 0 ? { context } : {})
-        });
+        void reportCliDiagnostic(
+          normalizedUrl,
+          {
+            level: 'error',
+            category: entry.taskId ? 'task_failed' : 'worker_error',
+            message: entry.message,
+            timestamp: entry.timestamp,
+            ...(subscribedWorkerId ? { workerId: subscribedWorkerId } : {}),
+            ...(entry.taskId !== undefined ? { taskId: entry.taskId } : {}),
+            ...(entry.jobId !== undefined ? { jobId: entry.jobId } : {}),
+            ...(Object.keys(context).length > 0 ? { context } : {})
+          },
+          globalThis.fetch,
+          authToken
+        );
       }
       if (!subscribed) {
         bufferedActivity.push(entry);
@@ -1353,7 +1565,8 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
       }
       emitActivity(entry);
     }
-  });
+  };
+  const node = new VolunteerNode(volunteerOpts);
 
   const handleStateChange = (
     state: VolunteerState,
@@ -1419,15 +1632,20 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
         `[${formatTimeStamp(now)}] [OK  ] State: reconnected and running`
       );
       flushDropDiagnostics();
-      void reportCliDiagnostic(normalizedUrl, {
-        level: 'info',
-        category: 'connection_recovered',
-        message: `Terminal worker reconnected to coordinator after ${attempts} attempt(s)`,
-        timestamp: now,
-        ...(workerId ? { workerId } : {}),
-        ...(snapshot.lastTaskId ? { taskId: snapshot.lastTaskId } : {}),
-        context: { reconnectAttempts: attempts }
-      });
+      void reportCliDiagnostic(
+        normalizedUrl,
+        {
+          level: 'info',
+          category: 'connection_recovered',
+          message: `Terminal worker reconnected to coordinator after ${attempts} attempt(s)`,
+          timestamp: now,
+          ...(workerId ? { workerId } : {}),
+          ...(snapshot.lastTaskId ? { taskId: snapshot.lastTaskId } : {}),
+          context: { reconnectAttempts: attempts }
+        },
+        globalThis.fetch,
+        authToken
+      );
     } else if (state === 'error' && prevState !== 'error') {
       const errMsg = snapshot.lastError ?? 'Worker entered error state';
       emitStructured(
@@ -1619,8 +1837,12 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
       const MAX_SSE_BUFFER_BYTES = 256 * 1024;
       while (!controller.signal.aborted) {
         try {
+          const sseHeaders: Record<string, string> = { Accept: 'text/event-stream' };
+          if (authToken) {
+            sseHeaders.Authorization = `Bearer ${authToken}`;
+          }
           const res = await fetch(`${normalizedUrl}/api/events`, {
-            headers: { Accept: 'text/event-stream' },
+            headers: sseHeaders,
             signal: controller.signal
           });
           if (!res.ok || !res.body) {
@@ -1829,13 +2051,18 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     if (opts.reportFatalDiagnostic !== false) {
       const message = err instanceof Error ? err.message : String(err);
       const stack = err instanceof Error ? err.stack : undefined;
-      void reportCliDiagnostic(normalizedUrl, {
-        level: 'error',
-        category: 'uncaught_exception',
-        message,
-        ...(stack !== undefined ? { stack } : {}),
-        ...(subscribedWorkerId ? { workerId: subscribedWorkerId } : {})
-      });
+      void reportCliDiagnostic(
+        normalizedUrl,
+        {
+          level: 'error',
+          category: 'uncaught_exception',
+          message,
+          ...(stack !== undefined ? { stack } : {}),
+          ...(subscribedWorkerId ? { workerId: subscribedWorkerId } : {})
+        },
+        globalThis.fetch,
+        authToken
+      );
     }
     throw err;
   } finally {

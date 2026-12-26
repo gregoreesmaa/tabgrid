@@ -35,6 +35,34 @@ import {
 } from '@tabgrid/protocol';
 import { openDatabase } from './db.js';
 
+export class NotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NotFoundError';
+  }
+}
+
+export class ConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConflictError';
+  }
+}
+
+export interface DeleteJobOptions {
+  force?: boolean;
+}
+
+export interface PruneJobsOptions {
+  olderThanMs?: number;
+  statuses?: JobStatus[];
+}
+
+export interface PruneJobsResult {
+  deletedCount: number;
+  deletedJobIds: string[];
+}
+
 export interface GridStoreOptions {
   defaultLeaseMs?: number;
   workerOfflineMs?: number;
@@ -1345,27 +1373,34 @@ export class GridStore {
       const initialStatus: JobStatus = totalTasks === 0 ? 'completed' : 'pending';
       const finishedAt = totalTasks === 0 ? now : null;
 
-      this.db
-        .prepare(
-          `INSERT INTO jobs (
-             id, name, description, metadata_json, status, priority,
-             total_tasks, pending_tasks, leased_tasks, completed_tasks,
-             failed_tasks, cancelled_tasks, created_at, updated_at, finished_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)`
-        )
-        .run(
-          jobId,
-          spec.name,
-          spec.description ?? null,
-          spec.metadata !== undefined ? JSON.stringify(spec.metadata) : null,
-          initialStatus,
-          jobPriority,
-          totalTasks,
-          totalTasks,
-          now,
-          now,
-          finishedAt
-        );
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO jobs (
+               id, name, description, metadata_json, status, priority,
+               total_tasks, pending_tasks, leased_tasks, completed_tasks,
+               failed_tasks, cancelled_tasks, created_at, updated_at, finished_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)`
+          )
+          .run(
+            jobId,
+            spec.name,
+            spec.description ?? null,
+            spec.metadata !== undefined ? JSON.stringify(spec.metadata) : null,
+            initialStatus,
+            jobPriority,
+            totalTasks,
+            totalTasks,
+            now,
+            now,
+            finishedAt
+          );
+      } catch (err) {
+        if (err instanceof Error && /UNIQUE constraint failed|PRIMARY KEY/i.test(err.message)) {
+          throw new ConflictError(`Job "${jobId}" already exists`);
+        }
+        throw err;
+      }
 
       const insertTask = this.db.prepare(
         `INSERT INTO tasks (
@@ -1389,22 +1424,29 @@ export class GridStore {
         const maxAttempts = taskSpec.maxAttempts ?? DEFAULT_TASK_MAX_ATTEMPTS;
         const timeoutMs = taskSpec.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS;
 
-        insertTask.run(
-          taskId,
-          jobId,
-          key,
-          i,
-          taskSpec.executor,
-          taskSpec.entrypoint ?? null,
-          JSON.stringify(taskSpec.payload),
-          JSON.stringify(assets),
-          requirements !== undefined ? JSON.stringify(requirements) : null,
-          priority,
-          maxAttempts,
-          timeoutMs,
-          now,
-          now
-        );
+        try {
+          insertTask.run(
+            taskId,
+            jobId,
+            key,
+            i,
+            taskSpec.executor,
+            taskSpec.entrypoint ?? null,
+            JSON.stringify(taskSpec.payload),
+            JSON.stringify(assets),
+            requirements !== undefined ? JSON.stringify(requirements) : null,
+            priority,
+            maxAttempts,
+            timeoutMs,
+            now,
+            now
+          );
+        } catch (err) {
+          if (err instanceof Error && /UNIQUE constraint failed|PRIMARY KEY/i.test(err.message)) {
+            throw new ConflictError(`Task "${taskId}" already exists`);
+          }
+          throw err;
+        }
       }
 
       const job = mapJobRow(this.readJobRow(jobId)!);
@@ -1549,6 +1591,159 @@ export class GridStore {
     }
     this.emitAll(events);
     return { job, events };
+  }
+
+  deleteJob(jobId: string, opts: DeleteJobOptions = {}): JobRecord {
+    return this.deleteJobWithEvents(jobId, opts).job;
+  }
+
+  deleteJobWithEvents(
+    jobId: string,
+    opts: DeleteJobOptions = {}
+  ): { job: JobRecord; events: GridEvent[] } {
+    const now = Date.now();
+    const events: GridEvent[] = [];
+
+    const job = this.runInTransaction(() => {
+      const existing = this.readJobRow(jobId);
+      if (!existing) {
+        throw new NotFoundError(`Job "${jobId}" not found`);
+      }
+
+      const isActive = !isTerminalJobStatus(existing.status);
+      if (isActive && !opts.force) {
+        throw new ConflictError(
+          `Job "${jobId}" is active (${existing.status}); pass force=true to cancel and delete`
+        );
+      }
+
+      const releasedWorkers = new Set<string>();
+      if (isActive) {
+        const cancellable = this.db
+          .prepare(
+            `SELECT id, job_id, worker_id, lease_token, status
+             FROM tasks
+             WHERE job_id = ? AND status IN ('pending', 'leased')`
+          )
+          .all(jobId) as unknown as Array<{
+            id: string;
+            job_id: string;
+            worker_id: string | null;
+            lease_token: string | null;
+            status: TaskStatus;
+          }>;
+
+        for (const task of cancellable) {
+          if (
+            task.status === 'leased' &&
+            task.worker_id !== null &&
+            task.lease_token !== null
+          ) {
+            const updated = this.db
+              .prepare(
+                `UPDATE workers
+                 SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'online' END,
+                     active_task_id = NULL,
+                     active_lease_token = NULL
+                 WHERE id = ? AND active_lease_token = ?`
+              )
+              .run(task.worker_id, task.lease_token);
+            if (Number(updated.changes) > 0) {
+              releasedWorkers.add(task.worker_id);
+            }
+          }
+          events.push({
+            type: 'task.cancelled',
+            timestamp: now,
+            data: { taskId: task.id, jobId: task.job_id }
+          });
+        }
+      }
+
+      this.db.prepare('DELETE FROM jobs WHERE id = ?').run(jobId);
+
+      for (const workerId of releasedWorkers) {
+        const remaining = this.findAnyLeasedTask(workerId, now);
+        if (remaining && remaining.lease_token !== null) {
+          this.db
+            .prepare(
+              `UPDATE workers
+               SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'busy' END,
+                   active_task_id = ?,
+                   active_lease_token = ?
+               WHERE id = ?`
+            )
+            .run(remaining.id, remaining.lease_token, workerId);
+        }
+        const workerRow = this.readWorkerRow(workerId);
+        if (workerRow) {
+          events.push({
+            type: 'worker.updated',
+            timestamp: now,
+            data: mapWorkerRow(workerRow)
+          });
+        }
+      }
+
+      return mapJobRow(existing);
+    });
+
+    this.emitAll(events);
+    return { job, events };
+  }
+
+  pruneJobs(opts: PruneJobsOptions = {}): PruneJobsResult {
+    const now = Date.now();
+    const defaultStatuses: JobStatus[] = ['completed', 'failed', 'cancelled'];
+    const rawStatuses =
+      opts.statuses !== undefined && opts.statuses.length > 0
+        ? opts.statuses
+        : defaultStatuses;
+
+    const uniqueStatuses = Array.from(new Set(rawStatuses));
+    for (const status of uniqueStatuses) {
+      if (!isTerminalJobStatus(status)) {
+        throw new ConflictError(
+          `Cannot prune active job status "${status}"; only completed, failed, or cancelled jobs may be pruned`
+        );
+      }
+    }
+
+    const olderThanMs =
+      opts.olderThanMs !== undefined && Number.isFinite(opts.olderThanMs)
+        ? Math.max(0, opts.olderThanMs)
+        : undefined;
+
+    return this.runInTransaction(() => {
+      const placeholders = uniqueStatuses.map(() => '?').join(', ');
+      const params: Array<string | number> = [...uniqueStatuses];
+      let whereSql = `status IN (${placeholders})`;
+
+      if (olderThanMs !== undefined) {
+        const cutoff = now - olderThanMs;
+        whereSql += ' AND COALESCE(finished_at, updated_at) <= ?';
+        params.push(cutoff);
+      }
+
+      const matchingRows = this.db
+        .prepare(`SELECT id FROM jobs WHERE ${whereSql}`)
+        .all(...params) as unknown as Array<{ id: string }>;
+
+      if (matchingRows.length === 0) {
+        return { deletedCount: 0, deletedJobIds: [] };
+      }
+
+      const deletedJobIds = matchingRows.map((row) => row.id);
+      const idPlaceholders = deletedJobIds.map(() => '?').join(', ');
+      const res = this.db
+        .prepare(`DELETE FROM jobs WHERE id IN (${idPlaceholders})`)
+        .run(...deletedJobIds);
+
+      return {
+        deletedCount: Number(res.changes),
+        deletedJobIds
+      };
+    });
   }
 
   claimTask(

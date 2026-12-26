@@ -31,6 +31,8 @@ export class ExecutorRegistry {
 
 export interface DefaultRegistryOptions {
   baseUrl?: string;
+  sameOriginOnly?: boolean;
+  allowedOrigins?: string[];
 }
 
 /**
@@ -40,7 +42,13 @@ export function createDefaultRegistry(
   options: DefaultRegistryOptions = {},
 ): ExecutorRegistry {
   return new ExecutorRegistry()
-    .register(new JsModuleExecutor({ baseUrl: options.baseUrl }))
+    .register(
+      new JsModuleExecutor({
+        baseUrl: options.baseUrl,
+        sameOriginOnly: options.sameOriginOnly,
+        allowedOrigins: options.allowedOrigins,
+      }),
+    )
     .register(new WasmKernelExecutor())
     .register(new WebGpuComputeExecutor())
     .register(new BuiltinDemoExecutor());

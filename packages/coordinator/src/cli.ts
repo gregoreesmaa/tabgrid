@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,10 @@ import {
   type WorkerTelemetryRecord
 } from '@tabgrid/protocol';
 import { runTerminalWorker } from './node_worker.js';
-import { createCoordinatorServer } from './server.js';
+import {
+  createCoordinatorServer,
+  type CoordinatorServerOptions
+} from './server.js';
 import { GridStore, type DiagnosticEventRecord } from './store.js';
 
 export interface ParsedCliArgs {
@@ -27,16 +30,148 @@ export interface ParsedCliArgs {
 const BOOLEAN_FLAGS = new Set([
   'json',
   'help',
+  'version',
   'wait',
+  'force',
   'require-webgpu',
   'require-f16',
   'require-wasm-simd',
   'require-npu',
   'coop-coep',
   'no-benchmark',
+  'allow-remote-js-modules',
   'trust-proxy',
   'insecure'
 ]);
+
+const GLOBAL_FLAGS = new Set([
+  'url',
+  'auth-token',
+  'insecure',
+  'json',
+  'help',
+  'version'
+]);
+
+const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
+  serve: new Set([
+    'port',
+    'host',
+    'db',
+    'assets',
+    'ui',
+    'coop-coep',
+    'cors-origin',
+    'reaper-interval-ms',
+    'trust-proxy',
+    'tls-cert',
+    'tls-key',
+    'https-port'
+  ]),
+  join: new Set([
+    'name',
+    'concurrency',
+    'gpu-concurrency',
+    'tag',
+    'no-benchmark',
+    'allow-remote-js-modules'
+  ]),
+  subscribe: new Set([
+    'name',
+    'concurrency',
+    'gpu-concurrency',
+    'tag',
+    'no-benchmark',
+    'allow-remote-js-modules'
+  ]),
+  nodes: new Set([]),
+  telemetry: new Set(['since', 'limit']),
+  metrics: new Set(['since', 'worker', 'job', 'limit']),
+  history: new Set(['since', 'worker', 'job', 'limit']),
+  errors: new Set(['source', 'level', 'worker', 'since', 'limit']),
+  diagnostics: new Set(['source', 'level', 'worker', 'since', 'limit']),
+  reload: new Set(['worker', 'reason']),
+  enqueue: new Set([
+    'name',
+    'executor',
+    'entrypoint',
+    'payload',
+    'priority',
+    'max-attempts',
+    'timeout-ms',
+    'require-webgpu',
+    'require-f16',
+    'require-wasm-simd',
+    'require-npu',
+    'min-cores',
+    'min-ram',
+    'min-buffer-bytes',
+    'min-disk-bytes',
+    'min-cpu-gflops',
+    'min-gpu-gflops',
+    'tag',
+    'wait',
+    'timeout',
+    'poll'
+  ]),
+  jobs: new Set([]),
+  status: new Set([]),
+  wait: new Set(['timeout', 'poll']),
+  results: new Set(['out']),
+  cancel: new Set([]),
+  delete: new Set(['force']),
+  prune: new Set(['older-than']),
+  help: new Set([])
+};
+
+/**
+ * Validates that every parsed flag is allowed for the given CLI command.
+ */
+export function validateCommandFlags(
+  command: string,
+  flags: ParsedCliArgs['flags']
+): void {
+  const allowed = command ? COMMAND_ALLOWED_FLAGS[command] : undefined;
+  if (command && !allowed) {
+    return;
+  }
+  for (const key of Object.keys(flags)) {
+    if (GLOBAL_FLAGS.has(key) || allowed?.has(key)) {
+      continue;
+    }
+    if (command) {
+      throw new Error(
+        `Unknown flag "--${key}" for command "${command}". Run "tabgrid --help" for valid options.`
+      );
+    }
+    throw new Error(`Unknown flag "--${key}". Run "tabgrid --help" for valid options.`);
+  }
+}
+
+let cachedPackageVersion: string | null = null;
+
+function readPackageVersion(): string {
+  if (cachedPackageVersion !== null) {
+    return cachedPackageVersion;
+  }
+  try {
+    const pkgPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '..',
+      'package.json'
+    );
+    const raw = readFileSync(pkgPath, 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
+      cachedPackageVersion = parsed.version.trim();
+      return cachedPackageVersion;
+    }
+  } catch {
+    // Fallback if package.json is unavailable in a custom bundle.
+  }
+  cachedPackageVersion = '0.0.0';
+  return cachedPackageVersion;
+}
 
 const REPEATABLE_FLAGS = new Set(['tag']);
 
@@ -63,6 +198,11 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
 
     if (token === '-h') {
       flags.help = true;
+      continue;
+    }
+
+    if (token === '-v') {
+      flags.version = true;
       continue;
     }
 
@@ -779,22 +919,25 @@ Usage:
   tabgrid <command> [options]
 
 Global Options:
-  --url <url>        Coordinator base URL (env TABGRID_URL, default http://127.0.0.1:8765)
-  --insecure         Disable TLS certificate verification (env TABGRID_INSECURE=1)
-  --json             Emit structured JSON output
-  -h, --help         Show this help text
+  --url <url>          Coordinator base URL (env TABGRID_URL, default http://127.0.0.1:8765)
+  --auth-token <token> Bearer auth token (env TABGRID_AUTH_TOKEN or TABGRID_TOKEN)
+  --insecure           Disable TLS certificate verification (env TABGRID_INSECURE=1)
+  --json               Emit structured JSON output
+  -v, --version        Show CLI version
+  -h, --help           Show this help text
 
 Commands:
   serve              Start the coordinator HTTP/HTTPS/SSE server
                      [--port 8765] [--host 0.0.0.0] [--db ./tabgrid.db]
-                     [--assets ./assets] [--ui ./packages/ui/dist] [--coop-coep]
+                     [--assets ./assets] [--ui ./packages/ui/dist]
+                     [--auth-token <token>] [--coop-coep]
                      [--cors-origin *] [--reaper-interval-ms 5000]
                      [--trust-proxy] [--tls-cert <path> --tls-key <path>] [--https-port 8443]
   join               Subscribe this terminal machine as a worker node
                      (alias: subscribe)
-                     [--url http://127.0.0.1:8765] [--name <host>]
+                     [--url http://127.0.0.1:8765] [--auth-token <token>] [--name <host>]
                      [--concurrency 1] [--gpu-concurrency <n>] [--tag <t>]
-                     [--no-benchmark] [--insecure] [--json]
+                     [--no-benchmark] [--allow-remote-js-modules] [--insecure] [--json]
   nodes              List connected/registered worker nodes and capabilities
   telemetry <id>     Show recent runner performance & goal telemetry for a worker
                      [--since 1h|24h|7d|<ms>] [--limit 50] [--json]
@@ -815,6 +958,7 @@ Commands:
                      Or quick single-task flags:
                      --name <str> --executor <js-module|wasm-kernel|webgpu-compute|onnx-runtime|builtin-demo>
                      [--entrypoint <url>] [--payload <json>]
+                     [--priority N] [--max-attempts N] [--timeout-ms N]
                      [--require-webgpu] [--require-f16] [--require-wasm-simd] [--require-npu]
                      [--min-cores N] [--min-ram N] [--min-buffer-bytes N] [--min-disk-bytes N]
                      [--min-cpu-gflops N] [--min-gpu-gflops N] [--tag <t>]
@@ -825,6 +969,8 @@ Commands:
                      [--timeout 300] [--poll 1000]
   results <jobId>    Fetch task results [--out <file.jsonl>]
   cancel <jobId>     Cancel a job
+  delete <jobId>     Delete a job [--force]
+  prune              Prune old terminal jobs [--older-than 24h]
 `;
 
 export interface CliIo {
@@ -852,13 +998,84 @@ function isTerminalJobStatus(status: JobRecord['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
 }
 
+const TLS_ERROR_CODES = new Set([
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'CERT_HAS_EXPIRED',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'UNABLE_TO_GET_ISSUER_CERT',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY'
+]);
+
+function formatNetworkError(url: string, err: unknown): Error {
+  const baseMessage = err instanceof Error ? err.message : String(err);
+  const cause =
+    err instanceof Error && 'cause' in err
+      ? (err.cause as (NodeJS.ErrnoException & { message?: string }) | undefined)
+      : undefined;
+  const code =
+    typeof cause?.code === 'string' && cause.code.length > 0
+      ? cause.code
+      : typeof (err as NodeJS.ErrnoException | undefined)?.code === 'string'
+        ? (err as NodeJS.ErrnoException).code
+        : undefined;
+  const causeMessage =
+    typeof cause?.message === 'string' && cause.message.length > 0
+      ? cause.message
+      : undefined;
+
+  const details: string[] = [];
+  if (code) {
+    details.push(code);
+  }
+  if (causeMessage && causeMessage !== baseMessage && causeMessage !== code) {
+    details.push(causeMessage);
+  } else if (details.length === 0 && baseMessage) {
+    details.push(baseMessage);
+  }
+
+  let hint = '';
+  const combined = `${code ?? ''} ${causeMessage ?? ''} ${baseMessage}`;
+  if (
+    (code && TLS_ERROR_CODES.has(code)) ||
+    /self[- ]signed|certificate|unable to verify/i.test(combined)
+  ) {
+    hint =
+      ' (hint: pass --insecure or set TABGRID_INSECURE=1 for self-signed HTTPS certificates)';
+  } else if (code === 'ECONNREFUSED' || /ECONNREFUSED/i.test(combined)) {
+    hint =
+      ' (hint: is the coordinator running? Start it with "tabgrid serve" or check --url)';
+  }
+
+  const detailText = details.length > 0 ? `: ${details.join(' - ')}` : '';
+  return new Error(`Request to ${url} failed${detailText}${hint}`, { cause: err });
+}
+
 async function fetchJson<T>(
   fetchFn: typeof fetch,
   url: string,
-  init?: RequestInit
+  init?: RequestInit,
+  authToken?: string
 ): Promise<T> {
-  const res = await fetchFn(url, init);
-  const text = await res.text();
+  let requestInit = init;
+  if (authToken) {
+    const headers = new Headers(init?.headers);
+    if (!headers.has('authorization')) {
+      headers.set('Authorization', `Bearer ${authToken}`);
+    }
+    requestInit = { ...init, headers };
+  }
+
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetchFn(url, requestInit);
+    text = await res.text();
+  } catch (err) {
+    throw formatNetworkError(url, err);
+  }
+
   let parsed: unknown = undefined;
   if (text.length > 0) {
     try {
@@ -891,14 +1108,17 @@ async function waitForJobTerminal(
   timeoutSec: number,
   pollMs: number,
   jsonMode: boolean,
-  io: CliIo
+  io: CliIo,
+  authToken?: string
 ): Promise<number> {
   const deadline = Date.now() + timeoutSec * 1000;
 
   while (true) {
     const data = await fetchJson<{ job: JobRecord; tasks: TaskRecord[] }>(
       fetchFn,
-      `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`
+      `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`,
+      undefined,
+      authToken
     );
 
     if (isTerminalJobStatus(data.job.status)) {
@@ -972,29 +1192,93 @@ export async function runCli(
     env.TABGRID_URL ??
     'http://127.0.0.1:8765'
   ).replace(/\/+$/, '');
+  const rawAuthToken =
+    getStringFlag(parsed.flags, 'auth-token') ??
+    env.TABGRID_AUTH_TOKEN ??
+    env.TABGRID_TOKEN;
+  const authToken =
+    rawAuthToken !== undefined && rawAuthToken.trim().length > 0
+      ? rawAuthToken.trim()
+      : undefined;
 
-  if (getBoolFlag(parsed.flags, 'help') || !parsed.command || parsed.command === 'help') {
+  if (getBoolFlag(parsed.flags, 'version')) {
+    const version = readPackageVersion();
+    if (jsonMode) {
+      io.stdout(JSON.stringify({ name: '@tabgrid/coordinator', version }));
+    } else {
+      io.stdout(`tabgrid ${version}`);
+    }
+    return 0;
+  }
+
+  if (getBoolFlag(parsed.flags, 'help') || parsed.command === 'help') {
     if (jsonMode) {
       io.stdout(
         JSON.stringify({
-        commands: [
-          'serve',
-          'join',
-          'subscribe',
-          'nodes',
-          'telemetry',
-          'metrics',
-          'history',
-          'errors',
-          'diagnostics',
-          'reload',
-          'enqueue',
-          'jobs',
-          'status',
-          'wait',
-          'results',
-          'cancel'
-        ],
+          commands: [
+            'serve',
+            'join',
+            'subscribe',
+            'nodes',
+            'telemetry',
+            'metrics',
+            'history',
+            'errors',
+            'diagnostics',
+            'reload',
+            'enqueue',
+            'jobs',
+            'status',
+            'wait',
+            'results',
+            'cancel',
+            'delete',
+            'prune'
+          ],
+          url: baseUrl
+        })
+      );
+    } else {
+      io.stdout(HELP_TEXT.trimEnd());
+    }
+    return 0;
+  }
+
+  if (!parsed.command) {
+    try {
+      validateCommandFlags('', parsed.flags);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (jsonMode) {
+        io.stdout(JSON.stringify({ ok: false, error: message }));
+      } else {
+        io.stderr(`Error: ${message}`);
+      }
+      return 1;
+    }
+    if (jsonMode) {
+      io.stdout(
+        JSON.stringify({
+          commands: [
+            'serve',
+            'join',
+            'subscribe',
+            'nodes',
+            'telemetry',
+            'metrics',
+            'history',
+            'errors',
+            'diagnostics',
+            'reload',
+            'enqueue',
+            'jobs',
+            'status',
+            'wait',
+            'results',
+            'cancel',
+            'delete',
+            'prune'
+          ],
           url: baseUrl
         })
       );
@@ -1009,6 +1293,7 @@ export async function runCli(
   }
 
   try {
+    validateCommandFlags(parsed.command, parsed.flags);
     switch (parsed.command) {
       case 'serve': {
         const rawEnvPort = env.TABGRID_PORT?.trim();
@@ -1026,14 +1311,36 @@ export async function runCli(
           getStringFlag(parsed.flags, 'assets') ?? env.TABGRID_ASSETS ?? './assets';
         const uiDistDir =
           getStringFlag(parsed.flags, 'ui') ?? env.TABGRID_UI ?? './packages/ui/dist';
-        const crossOriginIsolation = getBoolFlag(parsed.flags, 'coop-coep');
+        const rawEnvCoopCoep = env.TABGRID_COOP_COEP?.trim().toLowerCase();
+        const crossOriginIsolation =
+          parsed.flags['coop-coep'] !== undefined
+            ? getBoolFlag(parsed.flags, 'coop-coep')
+            : rawEnvCoopCoep === 'true' || rawEnvCoopCoep === '1';
         const rawEnvTrustProxy = env.TABGRID_TRUST_PROXY?.trim().toLowerCase();
         const trustProxy =
           parsed.flags['trust-proxy'] !== undefined
             ? getBoolFlag(parsed.flags, 'trust-proxy')
             : rawEnvTrustProxy === 'true' || rawEnvTrustProxy === '1';
-        const corsOrigin = getStringFlag(parsed.flags, 'cors-origin') ?? '*';
-        const reaperIntervalMs = getNumberFlag(parsed.flags, 'reaper-interval-ms');
+        const rawEnvCorsOrigin = env.TABGRID_CORS_ORIGIN?.trim();
+        const corsOrigin =
+          getStringFlag(parsed.flags, 'cors-origin') ??
+          (rawEnvCorsOrigin !== undefined && rawEnvCorsOrigin.length > 0
+            ? rawEnvCorsOrigin
+            : undefined);
+        const rawEnvReaperIntervalMs = env.TABGRID_REAPER_INTERVAL_MS?.trim();
+        const reaperIntervalMs =
+          getNumberFlag(parsed.flags, 'reaper-interval-ms') ??
+          (rawEnvReaperIntervalMs !== undefined && rawEnvReaperIntervalMs.length > 0
+            ? Number(rawEnvReaperIntervalMs)
+            : undefined);
+        if (
+          reaperIntervalMs !== undefined &&
+          (!Number.isFinite(reaperIntervalMs) || reaperIntervalMs < 0)
+        ) {
+          throw new Error(
+            `Invalid reaper interval (${String(reaperIntervalMs)}). Must be a finite number >= 0.`
+          );
+        }
         const tlsCert = getStringFlag(parsed.flags, 'tls-cert') ?? env.TABGRID_TLS_CERT;
         const tlsKey = getStringFlag(parsed.flags, 'tls-key') ?? env.TABGRID_TLS_KEY;
         const rawEnvHttpsPort = env.TABGRID_HTTPS_PORT?.trim();
@@ -1066,7 +1373,7 @@ export async function runCli(
         let coord: ReturnType<typeof createCoordinatorServer>;
         let url: string;
         try {
-          coord = createCoordinatorServer({
+          const serverOpts: CoordinatorServerOptions & { authToken?: string } = {
             store,
             assetsDir: path.resolve(assetsDir),
             uiDistDir: path.resolve(uiDistDir),
@@ -1074,8 +1381,10 @@ export async function runCli(
             crossOriginIsolation,
             trustProxy,
             reaperIntervalMs,
+            ...(authToken ? { authToken } : {}),
             ...(tls ? { tls } : {})
-          });
+          };
+          coord = createCoordinatorServer(serverOpts);
 
           url = await coord.start(port, host);
         } catch (err) {
@@ -1147,13 +1456,16 @@ export async function runCli(
         }
         const tags = getTagsFlag(parsed.flags);
         const runBenchmark = !getBoolFlag(parsed.flags, 'no-benchmark');
+        const allowRemoteJsModules = getBoolFlag(parsed.flags, 'allow-remote-js-modules');
         await runTerminalWorker({
           url: baseUrl,
+          authToken,
           name,
           concurrency,
           gpuConcurrency,
           tags: tags.length > 0 ? tags : undefined,
           runBenchmark,
+          allowRemoteJsModules,
           json: jsonMode,
           stdout: io.stdout
         });
@@ -1163,7 +1475,9 @@ export async function runCli(
       case 'nodes': {
         const data = await fetchJson<{ workers: WorkerRecord[] }>(
           fetchFn,
-          `${baseUrl}/api/workers`
+          `${baseUrl}/api/workers`,
+          undefined,
+          authToken
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -1189,7 +1503,9 @@ export async function runCli(
         const query = params.toString();
         const data = await fetchJson<{ workerId: string; samples: WorkerTelemetryRecord[] }>(
           fetchFn,
-          `${baseUrl}/api/workers/${encodeURIComponent(workerId)}/telemetry${query ? `?${query}` : ''}`
+          `${baseUrl}/api/workers/${encodeURIComponent(workerId)}/telemetry${query ? `?${query}` : ''}`,
+          undefined,
+          authToken
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -1219,7 +1535,9 @@ export async function runCli(
         const query = params.toString();
         const data = await fetchJson<MetricsPayload>(
           fetchFn,
-          `${baseUrl}/api/metrics${query ? `?${query}` : ''}`
+          `${baseUrl}/api/metrics${query ? `?${query}` : ''}`,
+          undefined,
+          authToken
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -1249,7 +1567,9 @@ export async function runCli(
         const query = params.toString();
         const data = await fetchJson<MetricsPayload>(
           fetchFn,
-          `${baseUrl}/api/metrics${query ? `?${query}` : ''}`
+          `${baseUrl}/api/metrics${query ? `?${query}` : ''}`,
+          undefined,
+          authToken
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -1284,7 +1604,9 @@ export async function runCli(
         const query = params.toString();
         const data = await fetchJson<{ events: DiagnosticEventRecord[] }>(
           fetchFn,
-          `${baseUrl}/api/diagnostics${query ? `?${query}` : ''}`
+          `${baseUrl}/api/diagnostics${query ? `?${query}` : ''}`,
+          undefined,
+          authToken
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -1311,7 +1633,8 @@ export async function runCli(
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
-          }
+          },
+          authToken
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -1329,6 +1652,12 @@ export async function runCli(
         const shouldWait = getBoolFlag(parsed.flags, 'wait');
         const timeoutSec = getNumberFlag(parsed.flags, 'timeout') ?? 300;
         const pollMs = getNumberFlag(parsed.flags, 'poll') ?? 1000;
+        if (
+          (shouldWait || parsed.flags.timeout !== undefined) &&
+          (!Number.isFinite(timeoutSec) || timeoutSec <= 0)
+        ) {
+          throw new Error('--timeout must be a finite number > 0');
+        }
         if (shouldWait && (!Number.isFinite(pollMs) || pollMs < 10)) {
           throw new Error('--poll must be a finite number >= 10');
         }
@@ -1362,7 +1691,8 @@ export async function runCli(
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(spec)
-          }
+          },
+          authToken
         );
 
         if (shouldWait) {
@@ -1378,7 +1708,8 @@ export async function runCli(
             timeoutSec,
             pollMs,
             jsonMode,
-            io
+            io,
+            authToken
           );
         }
 
@@ -1395,7 +1726,9 @@ export async function runCli(
       case 'jobs': {
         const data = await fetchJson<{ jobs: JobRecord[] }>(
           fetchFn,
-          `${baseUrl}/api/jobs`
+          `${baseUrl}/api/jobs`,
+          undefined,
+          authToken
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -1412,7 +1745,9 @@ export async function runCli(
         }
         const data = await fetchJson<{ job: JobRecord; tasks: TaskRecord[] }>(
           fetchFn,
-          `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`
+          `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`,
+          undefined,
+          authToken
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -1461,6 +1796,9 @@ export async function runCli(
         }
         const timeoutSec = getNumberFlag(parsed.flags, 'timeout') ?? 300;
         const pollMs = getNumberFlag(parsed.flags, 'poll') ?? 1000;
+        if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
+          throw new Error('--timeout must be a finite number > 0');
+        }
         if (!Number.isFinite(pollMs) || pollMs < 10) {
           throw new Error('--poll must be a finite number >= 10');
         }
@@ -1471,7 +1809,8 @@ export async function runCli(
           timeoutSec,
           pollMs,
           jsonMode,
-          io
+          io,
+          authToken
         );
       }
 
@@ -1484,7 +1823,12 @@ export async function runCli(
           jobId: string;
           status: JobRecord['status'];
           results: Array<Record<string, unknown>>;
-        }>(fetchFn, `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}/results`);
+        }>(
+          fetchFn,
+          `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}/results`,
+          undefined,
+          authToken
+        );
 
         const outPath = getStringFlag(parsed.flags, 'out');
         if (outPath) {
@@ -1528,12 +1872,75 @@ export async function runCli(
         const data = await fetchJson<{ ok: true; job: JobRecord }>(
           fetchFn,
           `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}/cancel`,
-          { method: 'POST' }
+          { method: 'POST' },
+          authToken
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
         } else {
           io.stdout(`Cancelled job ${data.job.id} (status: ${data.job.status}).`);
+        }
+        return 0;
+      }
+
+      case 'delete': {
+        const jobId = parsed.positionals[0];
+        if (!jobId) {
+          throw new Error('delete requires <jobId>');
+        }
+        const force = getBoolFlag(parsed.flags, 'force');
+        const data = await fetchJson<{
+          ok?: boolean;
+          deleted?: boolean;
+          jobId?: string;
+        }>(
+          fetchFn,
+          `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}${force ? '?force=1' : ''}`,
+          { method: 'DELETE' },
+          authToken
+        );
+        if (jsonMode) {
+          io.stdout(JSON.stringify(data));
+        } else {
+          io.stdout(`Deleted job ${jobId}.`);
+        }
+        return 0;
+      }
+
+      case 'prune': {
+        const olderThanRaw = getStringFlag(parsed.flags, 'older-than') ?? '24h';
+        const now = Date.now();
+        const before = parseDurationSince(olderThanRaw, now);
+        const olderThanMs = Math.max(0, now - before);
+        const data = await fetchJson<{
+          ok?: boolean;
+          deletedCount?: number;
+          deletedJobIds?: string[];
+          deletedJobs?: number;
+          prunedJobs?: number;
+          deleted?: number;
+          pruned?: number;
+        }>(
+          fetchFn,
+          `${baseUrl}/api/jobs/prune`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ olderThanMs })
+          },
+          authToken
+        );
+        if (jsonMode) {
+          io.stdout(JSON.stringify(data));
+        } else {
+          const count =
+            data.deletedCount ??
+            data.deletedJobs ??
+            data.prunedJobs ??
+            data.deleted ??
+            data.pruned ??
+            0;
+          io.stdout(`Pruned ${count} job(s) older than ${olderThanRaw}.`);
         }
         return 0;
       }

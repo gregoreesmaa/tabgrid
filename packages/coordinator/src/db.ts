@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE TABLE IF NOT EXISTS workers (
   id TEXT PRIMARY KEY,
   name TEXT,
-  status TEXT NOT NULL CHECK (status IN ('online', 'busy', 'offline')),
+  status TEXT NOT NULL CHECK (status IN ('online', 'busy', 'reconnecting', 'offline')),
   capabilities_json TEXT NOT NULL,
   active_task_id TEXT,
   active_lease_token TEXT,
@@ -201,6 +201,7 @@ export function openDatabase(dbPath: string = ':memory:'): DatabaseSync {
   }
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA busy_timeout = 5000;');
   initSchema(db);

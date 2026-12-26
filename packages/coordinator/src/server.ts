@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import https from 'node:https';
@@ -17,13 +18,19 @@ import {
   validateWorkerReloadRequest,
   type ClusterSnapshot,
   type GridEvent,
+  type JobStatus,
   type TaskRecord,
   type WorkerRecord,
   type WorkerReloadResponse
 } from '@tabgrid/protocol';
 import { serveStaticFile, type ServeStaticOptions } from './assets.js';
 import { SseBroker } from './sse.js';
-import type { DiagnosticEventInput, GridStore } from './store.js';
+import {
+  ConflictError,
+  NotFoundError,
+  type DiagnosticEventInput,
+  type GridStore
+} from './store.js';
 
 export interface CoordinatorTlsOptions {
   certPath?: string;
@@ -37,7 +44,10 @@ export interface CoordinatorServerOptions {
   store: GridStore;
   assetsDir?: string;
   uiDistDir?: string;
-  corsOrigin?: string;
+  /** Optional CORS Access-Control-Allow-Origin value (default null = same-origin only). */
+  corsOrigin?: string | null;
+  /** Optional Bearer token protecting all /api/* routes except GET /api/health and GET /api/version. */
+  authToken?: string;
   reaperIntervalMs?: number;
   /** Opt-in COOP/COEP headers for SharedArrayBuffer / cross-origin isolation. */
   crossOriginIsolation?: boolean;
@@ -86,6 +96,30 @@ const JOIN_BUNDLE_CANDIDATES = [
   path.resolve(MODULE_DIR, '..', 'dist', 'join-bundle.mjs')
 ];
 const SAFE_HOST_PATTERN = /^[A-Za-z0-9._:\-[\]]+$/;
+const TERMINAL_JOB_STATUSES = new Set<JobStatus>(['completed', 'failed', 'cancelled']);
+const DEFAULT_DRAIN_TIMEOUT_MS = 3_000;
+
+function readPackageVersion(pkgPath: string, fallback: string): string {
+  try {
+    const raw = readFileSync(pkgPath, 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fall back when package.json is unavailable (e.g. bundled environments).
+  }
+  return fallback;
+}
+
+const COORDINATOR_VERSION = readPackageVersion(
+  path.resolve(MODULE_DIR, '..', 'package.json'),
+  '0.1.0'
+);
+const PROTOCOL_VERSION = readPackageVersion(
+  path.resolve(MODULE_DIR, '..', '..', 'protocol', 'package.json'),
+  COORDINATOR_VERSION
+);
 
 let joinBundleCache: {
   path: string;
@@ -309,21 +343,34 @@ function formatListenUrl(
   return `${protocol}://${host}:${fallbackPort}`;
 }
 
-function closeNodeServer(srv: http.Server | https.Server): Promise<void> {
+function closeNodeServer(
+  srv: http.Server | https.Server,
+  drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS
+): Promise<void> {
   return new Promise((resolve, reject) => {
     if (!srv.listening) {
       resolve();
       return;
     }
+    let settled = false;
+    const drainTimer = setTimeout(() => {
+      if (!settled && typeof srv.closeAllConnections === 'function') {
+        srv.closeAllConnections();
+      }
+    }, drainTimeoutMs);
+    drainTimer.unref();
+
     srv.close((err) => {
+      settled = true;
+      clearTimeout(drainTimer);
       if (err) {
         reject(err);
       } else {
         resolve();
       }
     });
-    if (typeof srv.closeAllConnections === 'function') {
-      srv.closeAllConnections();
+    if (typeof srv.closeIdleConnections === 'function') {
+      srv.closeIdleConnections();
     }
   });
 }
@@ -392,7 +439,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 class HttpError extends Error {
   constructor(
     readonly statusCode: number,
-    message: string
+    message: string,
+    readonly headers?: Record<string, string>
   ) {
     super(message);
     this.name = 'HttpError';
@@ -469,42 +517,98 @@ function decodeSegment(raw: string): string {
 
 function applyBaseHeaders(
   res: ServerResponse,
-  corsOrigin: string,
+  corsOrigin: string | null,
   crossOriginIsolation: boolean
 ): void {
-  res.setHeader('Access-Control-Allow-Origin', corsOrigin);
-  res.setHeader(
-    'Access-Control-Allow-Methods',
-    'GET, POST, PUT, PATCH, DELETE, OPTIONS'
-  );
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-Requested-With, Range'
-  );
-  res.setHeader(
-    'Access-Control-Expose-Headers',
-    'Content-Length, Content-Range, ETag, Accept-Ranges'
-  );
+  if (typeof corsOrigin === 'string' && corsOrigin.trim().length > 0) {
+    res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+    res.setHeader(
+      'Access-Control-Allow-Methods',
+      'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+    );
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Requested-With, Range'
+    );
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, ETag, Accept-Ranges'
+    );
+  }
   if (crossOriginIsolation) {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
   }
 }
 
-function isNotFoundError(err: unknown): boolean {
-  if (!(err instanceof Error)) {
+function timingSafeTokenMatches(
+  provided: string | undefined,
+  expectedBuf: Buffer
+): boolean {
+  if (!provided) {
     return false;
   }
-  return /not found/i.test(err.message);
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(providedBuf, expectedBuf);
 }
 
-function isConflictError(err: unknown): boolean {
-  if (!(err instanceof Error)) {
-    return false;
+function extractBearerToken(req: IncomingMessage): string | undefined {
+  const header = req.headers.authorization;
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (typeof raw !== 'string') {
+    return undefined;
   }
-  return /lease|conflict|token|mismatch|expired|not leased|already|UNIQUE constraint failed|PRIMARY KEY/i.test(
-    err.message
-  );
+  const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
+  if (!match) {
+    return undefined;
+  }
+  const token = match[1]!.trim();
+  return token.length > 0 ? token : undefined;
+}
+
+function getAllowedMethodsForApiPath(pathname: string): string[] | null {
+  if (
+    pathname === '/api/health' ||
+    pathname === '/api/version' ||
+    pathname === '/api/snapshot' ||
+    pathname === '/api/metrics' ||
+    pathname === '/api/events' ||
+    pathname === '/api/workers'
+  ) {
+    return ['GET'];
+  }
+  if (pathname === '/api/diagnostics' || pathname === '/api/jobs') {
+    return ['GET', 'POST'];
+  }
+  if (
+    pathname === '/api/workers/register' ||
+    pathname === '/api/workers/reload' ||
+    pathname === '/api/jobs/prune'
+  ) {
+    return ['POST'];
+  }
+  if (/^\/api\/workers\/[^/]+\/telemetry$/.test(pathname)) {
+    return ['GET'];
+  }
+  if (/^\/api\/workers\/[^/]+\/(heartbeat|offline|claim)$/.test(pathname)) {
+    return ['POST'];
+  }
+  if (/^\/api\/tasks\/[^/]+\/(complete|fail|checkpoint)$/.test(pathname)) {
+    return ['POST'];
+  }
+  if (/^\/api\/jobs\/[^/]+\/results$/.test(pathname)) {
+    return ['GET'];
+  }
+  if (/^\/api\/jobs\/[^/]+\/cancel$/.test(pathname)) {
+    return ['POST'];
+  }
+  if (/^\/api\/jobs\/[^/]+$/.test(pathname)) {
+    return ['GET', 'DELETE'];
+  }
+  return null;
 }
 
 function parseOptionalNumber(
@@ -678,7 +782,8 @@ export function createCoordinatorServer(
     store,
     assetsDir,
     uiDistDir,
-    corsOrigin = '*',
+    corsOrigin = null,
+    authToken,
     reaperIntervalMs = DEFAULT_REAPER_INTERVAL_MS,
     crossOriginIsolation = false,
     sseKeepaliveMs = 15_000,
@@ -689,13 +794,18 @@ export function createCoordinatorServer(
     tls
   } = opts;
 
+  const expectedAuthTokenBuf =
+    typeof authToken === 'string' && authToken.trim().length > 0
+      ? Buffer.from(authToken.trim(), 'utf8')
+      : undefined;
+
   const broker = new SseBroker({
     keepaliveIntervalMs: sseKeepaliveMs,
     ...(sseMaxClients !== undefined ? { maxClients: sseMaxClients } : {}),
     ...(sseMaxBufferedBytes !== undefined ? { maxBufferedBytes: sseMaxBufferedBytes } : {})
   });
   const startedAt = Date.now();
-  const fallbackBuildVersion = `0.1.0-nobuild-${startedAt}`;
+  const fallbackBuildVersion = `${COORDINATOR_VERSION}-nobuild-${startedAt}`;
   let buildVersionCache: {
     path: string;
     mtimeMs: number;
@@ -732,7 +842,7 @@ export function createCoordinatorServer(
       }
       const content = await readFile(indexPath);
       const hash = createHash('sha256').update(content).digest('hex').slice(0, 16);
-      const version = `0.1.0-${hash}`;
+      const version = `${COORDINATOR_VERSION}-${hash}`;
       buildVersionCache = {
         path: indexPath,
         mtimeMs: info.mtimeMs,
@@ -789,6 +899,24 @@ export function createCoordinatorServer(
     // ------------------------------------------------------------------
     // API Routes
     // ------------------------------------------------------------------
+    if (expectedAuthTokenBuf && pathname.startsWith('/api/')) {
+      const isPublicApiRoute =
+        method === 'GET' && (pathname === '/api/health' || pathname === '/api/version');
+      if (!isPublicApiRoute) {
+        const bearerToken = extractBearerToken(req);
+        const queryToken =
+          pathname === '/api/events' && method === 'GET'
+            ? (parsedUrl.searchParams.get('token')?.trim() || undefined)
+            : undefined;
+        const authorized =
+          timingSafeTokenMatches(bearerToken, expectedAuthTokenBuf) ||
+          timingSafeTokenMatches(queryToken, expectedAuthTokenBuf);
+        if (!authorized) {
+          throw new HttpError(401, 'Unauthorized', { 'WWW-Authenticate': 'Bearer' });
+        }
+      }
+    }
+
     if (pathname === '/api/health' && method === 'GET') {
       const now = Date.now();
       const httpsUrl = requestHttpsUrl(req);
@@ -799,6 +927,17 @@ export function createCoordinatorServer(
         uptimeMs: now - startedAt,
         now,
         ...(httpsUrl ? { httpsUrl } : {})
+      });
+      return;
+    }
+
+    if (pathname === '/api/version' && method === 'GET') {
+      const buildVersion = await getBuildVersion();
+      sendJson(res, 200, {
+        version: COORDINATOR_VERSION,
+        buildVersion,
+        protocolVersion: PROTOCOL_VERSION,
+        nodeVersion: process.version
       });
       return;
     }
@@ -1491,8 +1630,56 @@ export function createCoordinatorServer(
       return;
     }
 
+    if (pathname === '/api/jobs/prune' && method === 'POST') {
+      const body = await readJsonBody(req, maxBodyBytes);
+      if (!isRecord(body)) {
+        throw new HttpError(400, 'Request body must be an object');
+      }
+
+      let olderThanMs: number | undefined;
+      if (body.olderThanMs !== undefined && body.olderThanMs !== null) {
+        if (
+          typeof body.olderThanMs !== 'number' ||
+          !Number.isFinite(body.olderThanMs) ||
+          body.olderThanMs < 0
+        ) {
+          throw new HttpError(400, 'Field "olderThanMs" must be a non-negative finite number');
+        }
+        olderThanMs = body.olderThanMs;
+      }
+
+      let statuses: JobStatus[] | undefined;
+      if (body.statuses !== undefined && body.statuses !== null) {
+        if (!Array.isArray(body.statuses) || body.statuses.length === 0) {
+          throw new HttpError(400, 'Field "statuses" must be a non-empty array of terminal job statuses');
+        }
+        const parsedStatuses: JobStatus[] = [];
+        for (const item of body.statuses) {
+          if (typeof item !== 'string' || !TERMINAL_JOB_STATUSES.has(item as JobStatus)) {
+            throw new HttpError(
+              400,
+              'Field "statuses" may only contain terminal statuses: completed, failed, cancelled'
+            );
+          }
+          parsedStatuses.push(item as JobStatus);
+        }
+        statuses = parsedStatuses;
+      }
+
+      const pruned = store.pruneJobs({
+        ...(olderThanMs !== undefined ? { olderThanMs } : {}),
+        ...(statuses !== undefined ? { statuses } : {})
+      });
+      sendJson(res, 200, {
+        ok: true,
+        deletedCount: pruned.deletedCount,
+        deletedJobIds: pruned.deletedJobIds
+      });
+      return;
+    }
+
     const jobMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
-    if (jobMatch && method === 'GET') {
+    if (jobMatch && method === 'GET' && jobMatch[1] !== 'prune') {
       const jobId = decodeSegment(jobMatch[1]);
       const job = store.getJob(jobId);
       if (!job) {
@@ -1503,7 +1690,23 @@ export function createCoordinatorServer(
       return;
     }
 
+    if (jobMatch && method === 'DELETE' && jobMatch[1] !== 'prune') {
+      const jobId = decodeSegment(jobMatch[1]);
+      const forceParam = parsedUrl.searchParams.get('force');
+      const force = forceParam === 'true' || forceParam === '1';
+      const deleted = store.deleteJobWithEvents(jobId, { force });
+      for (const ev of deleted.events) {
+        emit(ev);
+      }
+      sendJson(res, 200, { ok: true, jobId: deleted.job.id, job: deleted.job });
+      return;
+    }
+
     if (pathname.startsWith('/api/')) {
+      const allowed = getAllowedMethodsForApiPath(pathname);
+      if (allowed !== null) {
+        throw new HttpError(405, 'Method Not Allowed', { Allow: allowed.join(', ') });
+      }
       throw new HttpError(404, `Unknown API route: ${method} ${pathname}`);
     }
 
@@ -1582,9 +1785,13 @@ export function createCoordinatorServer(
         '#!/usr/bin/env sh',
         'set -eu',
         'command -v node >/dev/null 2>&1 || { echo "Error: Node.js (>=20) is required to run TabGrid worker." >&2; exit 1; }',
+        'command -v curl >/dev/null 2>&1 || { echo "Error: curl is required to download TabGrid worker." >&2; exit 1; }',
         'TMPDIR_RUN="$(mktemp -d "${TMPDIR:-/tmp}/tabgrid-join.XXXXXX")"',
         'TMP="$TMPDIR_RUN/join.mjs"',
         'trap \'rm -rf "$TMPDIR_RUN"\' EXIT INT TERM',
+        'if [ -n "${TABGRID_AUTH_TOKEN:-}" ]; then',
+        '  set -- --auth-token "$TABGRID_AUTH_TOKEN" "$@"',
+        'fi',
         curlCmd,
         nodeCmd,
         ''
@@ -1610,8 +1817,12 @@ export function createCoordinatorServer(
       const script = localHttps
         ? [
             "$ErrorActionPreference = 'Stop'",
+            '[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12',
             'if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Error "Node.js (>=20) is required to run TabGrid worker."; exit 1 }',
-            '$tmp = Join-Path ([System.IO.Path]::GetTempPath()) "tabgrid-join-$PID.mjs"',
+            '$tmpDir = (New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("tabgrid-join-" + [Guid]::NewGuid().ToString("N")))).FullName',
+            '$tmp = Join-Path $tmpDir "join.mjs"',
+            '$authArgs = @()',
+            'if (-not [string]::IsNullOrWhiteSpace($env:TABGRID_AUTH_TOKEN)) { $authArgs = @("--auth-token", $env:TABGRID_AUTH_TOKEN) }',
             '$prevCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback',
             '$hadNodeTls = Test-Path Env:NODE_TLS_REJECT_UNAUTHORIZED',
             '$prevNodeTls = $env:NODE_TLS_REJECT_UNAUTHORIZED',
@@ -1624,7 +1835,7 @@ export function createCoordinatorServer(
             '  }',
             '  Invoke-RestMethod @irmParams',
             "  $env:NODE_TLS_REJECT_UNAUTHORIZED = '0'",
-            `  & node $tmp --url "${origin}" --insecure @args`,
+            `  & node $tmp --url "${origin}" --insecure @authArgs @args`,
             '} finally {',
             '  [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCallback',
             '  if ($hadNodeTls) {',
@@ -1632,19 +1843,23 @@ export function createCoordinatorServer(
             '  } else {',
             '    Remove-Item Env:NODE_TLS_REJECT_UNAUTHORIZED -ErrorAction SilentlyContinue',
             '  }',
-            '  Remove-Item -Force -ErrorAction SilentlyContinue $tmp',
+            '  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir',
             '}',
             ''
           ].join('\n')
         : [
             "$ErrorActionPreference = 'Stop'",
+            '[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12',
             'if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Error "Node.js (>=20) is required to run TabGrid worker."; exit 1 }',
-            '$tmp = Join-Path ([System.IO.Path]::GetTempPath()) "tabgrid-join-$PID.mjs"',
+            '$tmpDir = (New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("tabgrid-join-" + [Guid]::NewGuid().ToString("N")))).FullName',
+            '$tmp = Join-Path $tmpDir "join.mjs"',
+            '$authArgs = @()',
+            'if (-not [string]::IsNullOrWhiteSpace($env:TABGRID_AUTH_TOKEN)) { $authArgs = @("--auth-token", $env:TABGRID_AUTH_TOKEN) }',
             'try {',
             `  Invoke-RestMethod "${origin}/join.mjs" -OutFile $tmp`,
-            `  & node $tmp --url "${origin}" @args`,
+            `  & node $tmp --url "${origin}" @authArgs @args`,
             '} finally {',
-            '  Remove-Item -Force -ErrorAction SilentlyContinue $tmp',
+            '  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir',
             '}',
             ''
           ].join('\n');
@@ -1668,13 +1883,18 @@ export function createCoordinatorServer(
     // ------------------------------------------------------------------
     if (uiDistDir) {
       if (method !== 'GET' && method !== 'HEAD') {
-        throw new HttpError(405, 'Method Not Allowed');
+        throw new HttpError(405, 'Method Not Allowed', { Allow: 'GET, HEAD' });
       }
+      const htmlSecurityHeaders: Record<string, string> = {
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': "frame-ancestors 'none'"
+      };
       const indexHtmlOptions: ServeStaticOptions = {
         cacheControl: 'no-store, no-cache, must-revalidate, max-age=0',
         extraHeaders: {
           Pragma: 'no-cache',
-          Expires: '0'
+          Expires: '0',
+          ...htmlSecurityHeaders
         },
         disableValidators: true
       };
@@ -1695,13 +1915,20 @@ export function createCoordinatorServer(
       if (normalizedRel === '..' || normalizedRel.startsWith('../')) {
         throw new HttpError(403, 'Forbidden');
       }
-      const isIndexHtml = normalizedRel.toLowerCase() === 'index.html';
+      const lowerNormalizedRel = normalizedRel.toLowerCase();
+      const isIndexHtml = lowerNormalizedRel === 'index.html';
+      const isHtmlFile = lowerNormalizedRel.endsWith('.html') || lowerNormalizedRel.endsWith('.htm');
       const isHashedUiAsset = normalizedRel.startsWith('_ui/');
       const staticOptions: ServeStaticOptions = isIndexHtml
         ? indexHtmlOptions
-        : isHashedUiAsset
-          ? { cacheControl: 'public, max-age=31536000, immutable' }
-          : { cacheControl: 'no-cache, must-revalidate' };
+        : isHtmlFile
+          ? {
+              cacheControl: 'no-cache, must-revalidate',
+              extraHeaders: htmlSecurityHeaders
+            }
+          : isHashedUiAsset
+            ? { cacheControl: 'public, max-age=31536000, immutable' }
+            : { cacheControl: 'no-cache, must-revalidate' };
       const encodedNormalizedRel = normalizedRel.split('/').map(encodeURIComponent).join('/');
       const outcome = await serveStaticFile(req, res, uiDistDir, encodedNormalizedRel, staticOptions);
       if (outcome === 'served') {
@@ -1734,27 +1961,34 @@ export function createCoordinatorServer(
         return;
       }
       if (err instanceof HttpError) {
+        if (err.headers) {
+          for (const [name, value] of Object.entries(err.headers)) {
+            res.setHeader(name, value);
+          }
+        }
         if (err.statusCode === 413) {
           res.setHeader('Connection', 'close');
         }
         if (err.statusCode >= 500) {
           recordHttp5xxDiagnostic(store, req, err.statusCode, err.message, err.stack);
         }
-        sendJson(res, err.statusCode, { error: err.message });
+        const clientMessage =
+          err.statusCode === 500 ? 'Internal Server Error' : err.message;
+        sendJson(res, err.statusCode, { error: clientMessage });
         return;
       }
-      if (isNotFoundError(err)) {
-        sendJson(res, 404, { error: (err as Error).message });
+      if (err instanceof NotFoundError) {
+        sendJson(res, 404, { error: err.message });
         return;
       }
-      if (isConflictError(err)) {
-        sendJson(res, 409, { error: (err as Error).message });
+      if (err instanceof ConflictError) {
+        sendJson(res, 409, { error: err.message });
         return;
       }
       const message = err instanceof Error ? err.message : 'Internal Server Error';
       const stack = err instanceof Error ? err.stack : undefined;
       recordHttp5xxDiagnostic(store, req, 500, message, stack);
-      sendJson(res, 500, { error: message });
+      sendJson(res, 500, { error: 'Internal Server Error' });
     });
   };
 

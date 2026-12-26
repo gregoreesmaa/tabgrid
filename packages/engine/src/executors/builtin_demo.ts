@@ -380,7 +380,7 @@ async function tryMatmulWebGpu(
 ): Promise<Float32Array | null> {
   const adapter = await gpu.requestAdapter();
   throwIfAborted(ctx.signal);
-  if (!adapter) {
+  if (!adapter || typeof adapter.requestDevice !== 'function') {
     return null;
   }
   const device: GpuDeviceLike | null = await adapter.requestDevice();
@@ -506,8 +506,12 @@ async function tryMatmulWebGpu(
         pass.setBindGroup(0, bindGroup);
         pass.dispatchWorkgroups(groups, groups, 1);
         pass.end();
-        encoder.copyBufferToBuffer(bufC, 0, bufRead, 0, byteSize);
-        device.queue.submit([encoder.finish()]);
+        if (typeof encoder.copyBufferToBuffer !== 'function') {
+          shaderCompilationFailed = true;
+        } else {
+          encoder.copyBufferToBuffer(bufC, 0, bufRead, 0, byteSize);
+          device.queue.submit([encoder.finish()]);
+        }
       }
     } catch (err) {
       primaryErr = err;
@@ -542,11 +546,18 @@ async function tryMatmulWebGpu(
       throwIfAborted(ctx.signal);
     }
 
-    await bufRead!.mapAsync(READ, 0, byteSize);
+    if (
+      typeof bufRead?.mapAsync !== 'function' ||
+      typeof bufRead?.getMappedRange !== 'function' ||
+      typeof bufRead?.unmap !== 'function'
+    ) {
+      return null;
+    }
+    await bufRead.mapAsync(READ, 0, byteSize);
     throwIfAborted(ctx.signal);
-    const mapped = bufRead!.getMappedRange(0, byteSize);
+    const mapped = bufRead.getMappedRange(0, byteSize);
     const out = new Float32Array(mapped.slice(0));
-    bufRead!.unmap();
+    bufRead.unmap();
     return out;
   } finally {
     bufA?.destroy?.();

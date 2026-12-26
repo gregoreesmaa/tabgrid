@@ -1,72 +1,32 @@
 import type { DeviceCapabilities } from '@tabgrid/protocol';
+import type {
+  GpuAdapterInfoLike,
+  GpuAdapterLike,
+  GpuBufferLike,
+  GpuCommandEncoderLike,
+  GpuComputePassLike,
+  GpuDeviceLike,
+  GpuFeaturesLike,
+  GpuLike,
+  GpuLimitsLike,
+  GpuQueueLike
+} from './gpu_types.js';
 
-export interface GpuAdapterInfoLike {
-  vendor?: string;
-  architecture?: string;
-  device?: string;
-  description?: string;
-}
-
-export interface GpuLimitsLike {
-  maxBufferSize?: number;
-}
-
-export interface GpuFeaturesLike {
-  has(feature: string): boolean;
-}
-
-export interface GpuBufferLike {
-  destroy?(): void;
-}
-
-export interface GpuQueueLike {
-  writeBuffer(buffer: GpuBufferLike, bufferOffset: number, data: ArrayBufferView | ArrayBuffer): void;
-  submit(commandBuffers: unknown[]): void;
-  onSubmittedWorkDone(): Promise<void>;
-}
-
-export interface GpuComputePassLike {
-  setPipeline(pipeline: unknown): void;
-  setBindGroup(index: number, bindGroup: unknown): void;
-  dispatchWorkgroups(x: number, y?: number, z?: number): void;
-  end(): void;
-}
-
-export interface GpuCommandEncoderLike {
-  beginComputePass(): GpuComputePassLike;
-  finish(): unknown;
-}
-
-export interface GpuDeviceLike {
-  queue: GpuQueueLike;
-  createShaderModule(desc: { code: string }): unknown;
-  createBuffer(desc: { size: number; usage: number }): GpuBufferLike;
-  createComputePipeline(desc: {
-    layout: 'auto';
-    compute: { module: unknown; entryPoint: string };
-  }): { getBindGroupLayout(index: number): unknown };
-  createBindGroup(desc: {
-    layout: unknown;
-    entries: Array<{ binding: number; resource: { buffer: GpuBufferLike } }>;
-  }): unknown;
-  createCommandEncoder(): GpuCommandEncoderLike;
-  pushErrorScope?(filter: 'validation' | 'out-of-memory' | 'internal'): void;
-  popErrorScope?(): Promise<{ message?: string } | null>;
-  destroy?(): void;
-}
-
-export interface GpuAdapterLike {
-  features?: GpuFeaturesLike;
-  limits?: GpuLimitsLike;
-  info?: GpuAdapterInfoLike;
-  requestAdapterInfo?(): Promise<GpuAdapterInfoLike>;
-  requestDevice?(): Promise<GpuDeviceLike>;
-}
+export type {
+  GpuAdapterInfoLike,
+  GpuAdapterLike,
+  GpuBufferLike,
+  GpuCommandEncoderLike,
+  GpuComputePassLike,
+  GpuDeviceLike,
+  GpuFeaturesLike,
+  GpuLike,
+  GpuLimitsLike,
+  GpuQueueLike
+};
 
 interface NavigatorWithCapabilities {
-  gpu?: {
-    requestAdapter(): Promise<GpuAdapterLike | null>;
-  };
+  gpu?: GpuLike;
   ml?: {
     createContext(options?: { deviceType?: string }): Promise<unknown>;
   };
@@ -131,7 +91,7 @@ export interface ProbeCapabilitiesOptions {
  * Minimal valid WebAssembly module exercising a 128-bit SIMD instruction
  * (`v128.const`). Returns true in `WebAssembly.validate` iff SIMD is supported.
  */
-const WASM_SIMD_PROBE = new Uint8Array([
+export const WASM_SIMD_PROBE = new Uint8Array([
   0x00, 0x61, 0x73, 0x6d, // \0asm
   0x01, 0x00, 0x00, 0x00, // version 1
   0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b, // type: () -> v128
@@ -199,7 +159,7 @@ export function computeRobustMedian(samples: readonly number[]): number {
   return (core[mid - 1]! + core[mid]!) / 2;
 }
 
-function detectWasmSimd(): boolean {
+export function detectWasmSimd(): boolean {
   try {
     return typeof WebAssembly?.validate === 'function' && WebAssembly.validate(WASM_SIMD_PROBE);
   } catch {
@@ -521,7 +481,7 @@ export async function benchmarkGpuGflops(
 
   try {
     device = await adapter.requestDevice();
-    if (!device || !device.queue) {
+    if (!device || !device.queue || typeof device.queue.onSubmittedWorkDone !== 'function') {
       return 0;
     }
 
@@ -580,7 +540,7 @@ export async function benchmarkGpuGflops(
         pass.dispatchWorkgroups(wg);
         pass.end();
         device!.queue.submit([encoder.finish()]);
-        await device!.queue.onSubmittedWorkDone();
+        await device!.queue.onSubmittedWorkDone!();
         return clock() - t0;
       };
 

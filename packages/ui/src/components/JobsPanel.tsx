@@ -12,6 +12,7 @@ import { MandelbrotMosaic, type MandelbrotTile } from './MandelbrotMosaic';
 export interface JobsPanelProps {
   jobs: JobRecord[];
   busyAction?: boolean;
+  onlineWorkerCount?: number;
   onLaunchDemo: (kind: DemoJobKind) => void;
   onOpenEnqueueModal: () => void;
   onCancelJob: (jobId: string) => void;
@@ -441,6 +442,9 @@ export function JobsPanel(props: JobsPanelProps) {
       class="flex flex-col gap-5 rounded-2xl border border-border bg-surface p-5 shadow-[var(--tg-shadow-panel)] animate-panel-in sm:p-6"
       aria-label="Jobs and Queue"
     >
+      <span class="sr-only" role="status" aria-live="polite">
+        {copiedJobId() ? `Copied job ID ${copiedJobId()} to clipboard` : ''}
+      </span>
       <div class="flex flex-col gap-3.5 sm:flex-row sm:items-center sm:justify-between">
         <div class="min-w-0">
           <h2 class="text-base font-semibold tracking-tight text-ink">Jobs &amp; Queue</h2>
@@ -475,6 +479,16 @@ export function JobsPanel(props: JobsPanelProps) {
           </button>
         </div>
       </div>
+
+      <Show when={props.onlineWorkerCount === 0}>
+        <div
+          class="rounded-xl border border-warn/25 bg-warn/[0.06] px-3.5 py-2 text-xs text-muted"
+          role="status"
+        >
+          No online workers connected yet – launching a demo will automatically subscribe this
+          browser tab so tasks start right away.
+        </div>
+      </Show>
 
       <Show
         when={props.jobs.length > 0}

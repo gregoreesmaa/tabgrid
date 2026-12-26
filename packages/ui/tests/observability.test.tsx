@@ -456,10 +456,10 @@ describe('ObservabilityPanel', () => {
     const svg = container.querySelector('.tg-obs-chart') as SVGElement;
     expect(svg).toHaveAttribute('role', 'group');
 
-    // Leaderboard row uses data-selected, not aria-selected, and guards NaN shareOfWorkPct.
+    // Leaderboard row uses data-selected and aria-selected, and guards NaN shareOfWorkPct.
     const row = container.querySelector('.tg-obs-device-row') as HTMLTableRowElement;
     expect(row).toHaveAttribute('data-selected', 'true');
-    expect(row).not.toHaveAttribute('aria-selected');
+    expect(row).toHaveAttribute('aria-selected', 'true');
     expect(row.textContent).toContain('0.0%');
 
     // Legend prefers recent[].workerName over truncated timeline worker ID.

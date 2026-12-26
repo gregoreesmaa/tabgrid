@@ -1,19 +1,19 @@
 # TabGrid CLI Reference
 
-The `tabgrid` CLI (`packages/coordinator/dist/cli.js`) is designed for both human
-operators and autonomous AI agents. Pass `--json` to any command to receive
-single-document structured JSON on stdout.
+The `tabgrid` CLI (`packages/coordinator/dist/cli.js`, or `npm run tabgrid -- <command>`) is designed for both human operators and autonomous AI agents. Pass `--json` to any command to emit structured JSON (or NDJSON event streams for `join --json`) on stdout.
 
 ## Global Options
 
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--url <url>` | `TABGRID_URL` or `http://127.0.0.1:8765` | Coordinator base URL |
-| `--json` | `false` | Emit structured JSON output |
-| `-h`, `--help` | `false` | Show help (or JSON command list with `--json`) |
+| Flag | Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `--url <url>` | `TABGRID_URL` | `http://127.0.0.1:8765` | Coordinator base URL |
+| `--auth-token <secret>` | `TABGRID_AUTH_TOKEN` or `TABGRID_TOKEN` | – | Bearer token sent as `Authorization: Bearer <secret>` (or enforced by `serve`) |
+| `--insecure` | `TABGRID_INSECURE=1` | `false` | Disable TLS certificate verification for self-signed LAN certificates |
+| `--json` | – | `false` | Emit structured JSON output on stdout |
+| `-v`, `--version` | – | `false` | Print the TabGrid CLI version and exit |
+| `-h`, `--help` | – | `false` | Show help text (or JSON command list with `--json`) |
 
-Exit code is `0` on success and `1` on errors, timeouts, or non-`completed`
-terminal job statuses in `wait`.
+Exit code is `0` on success and `1` on errors, timeouts, or non-`completed` terminal job statuses in `wait` / `enqueue --wait`.
 
 ---
 
@@ -21,47 +21,65 @@ terminal job statuses in `wait`.
 
 ### `serve`
 
-Start the HTTP/HTTPS/SSE coordinator server, SQLite WAL database, static asset
-host, and built WebUI.
+Start the HTTP/HTTPS/SSE coordinator server, SQLite WAL database, static asset host, and built SolidJS WebUI.
 
-Flags: `--port` (`8765`), `--host` (`0.0.0.0`), `--db` (`./tabgrid.db`),
-`--assets` (`./assets`), `--ui` (`./packages/ui/dist`), `--coop-coep`,
-`--cors-origin` (`*`), `--reaper-interval-ms`, `--tls-cert <path>`,
-`--tls-key <path>`, `--https-port` (`8443`).
+| Flag | Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `--host <addr>` | `TABGRID_HOST` | `0.0.0.0` | Network interface to bind |
+| `--port <port>` | `TABGRID_PORT` | `8765` | HTTP/SSE listen port (`0`–`65535`) |
+| `--db <path>` | `TABGRID_DB` | `./tabgrid.db` | SQLite WAL database file path |
+| `--assets <dir>` | `TABGRID_ASSETS` | `./assets` | Static assets directory served at `/assets/*` |
+| `--ui <dir>` | `TABGRID_UI` | `./packages/ui/dist` | Built WebUI static directory |
+| `--auth-token <secret>` | `TABGRID_AUTH_TOKEN` / `TABGRID_TOKEN` | – | Require `Authorization: Bearer <secret>` on protected API & worker routes |
+| `--cors-origin <origin>` | `TABGRID_CORS_ORIGIN` | Same-origin (no wildcard) | Explicit `Access-Control-Allow-Origin` header value (e.g. `https://app.local` or `*`) |
+| `--trust-proxy` | `TABGRID_TRUST_PROXY=1` | `false` | Trust `X-Forwarded-Proto` when behind a TLS-terminating reverse proxy |
+| `--coop-coep` | `TABGRID_COOP_COEP=1` | `false` | Send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for `SharedArrayBuffer` |
+| `--reaper-interval-ms <ms>` | `TABGRID_REAPER_INTERVAL_MS` | `5000` | Background lease/worker expiration reaper interval in milliseconds (`>= 0`) |
+| `--tls-cert <path>` | `TABGRID_TLS_CERT` | – | Path to PEM TLS certificate (must be paired with `--tls-key`) |
+| `--tls-key <path>` | `TABGRID_TLS_KEY` | – | Path to PEM TLS private key (must be paired with `--tls-cert`) |
+| `--https-port <port>` | `TABGRID_HTTPS_PORT` | `8443` | Native HTTPS port when TLS cert/key are provided |
 
-Supply `--tls-cert` and `--tls-key` together (or env vars `TABGRID_TLS_CERT`,
-`TABGRID_TLS_KEY`, `TABGRID_HTTPS_PORT`) to run native HTTPS alongside HTTP.
-Remote LAN browsers require a secure context (`https://`) to enable **WebGPU**,
-**OPFS**, **Screen Wake Lock**, **WebNN**, and **`crypto.subtle`** (SHA-256
-asset verification).
+Supply `--tls-cert` and `--tls-key` together to serve native HTTPS alongside HTTP. Remote LAN browsers require a secure context (`https://`) to enable **WebGPU**, **OPFS**, **Screen Wake Lock**, **WebNN**, and **`crypto.subtle`** SHA-256 verification.
 
 ```bash
+# Standard local/LAN coordinator
 tabgrid serve --host 0.0.0.0 --port 8765 --assets ./assets --db ./tabgrid.db --json
 
-# Dual HTTP + native HTTPS for remote LAN browsers
+# Authenticated dual HTTP + native HTTPS coordinator
 tabgrid serve --host 0.0.0.0 --port 8765 \
-  --tls-cert ./certs/lan.crt --tls-key ./certs/lan.key --https-port 8443 \
+  --auth-token "$(openssl rand -hex 32)" \
+  --tls-cert ./certs/lan.pem --tls-key ./certs/lan-key.pem --https-port 8443 \
   --assets ./assets --db ./tabgrid.db --json
 ```
 
-Example output (startup line):
+Example startup JSON output:
 
 ```json
-{"ok":true,"url":"http://127.0.0.1:8765","httpsUrl":"https://127.0.0.1:8443","host":"0.0.0.0","port":8765,"httpsPort":8443,"db":"/path/to/tabgrid.db","assetsDir":"/path/to/assets","uiDistDir":"/path/to/packages/ui/dist"}
+{
+  "ok": true,
+  "url": "http://127.0.0.1:8765",
+  "httpsUrl": "https://127.0.0.1:8443",
+  "host": "0.0.0.0",
+  "port": 8765,
+  "httpsPort": 8443,
+  "db": "/path/to/tabgrid.db",
+  "assetsDir": "/path/to/assets",
+  "uiDistDir": "/path/to/packages/ui/dist"
+}
 ```
 
 ---
 
 ### Zero-Clone Terminal Join (No Repo Required)
 
-Any machine with Node.js (`>= 20`) can join a running coordinator with a single command – no `git clone` or `npm install` required:
+Any machine with Node.js (`>= 20`) can join a running coordinator in one command without cloning the repository or installing npm packages:
 
 ```sh
 # Linux / macOS
 curl -fsSL http://<host>:8765/join.sh | sh
 
 # Pass worker flags through to join.mjs
-curl -fsSL http://<host>:8765/join.sh | sh -s -- --name linux-box --concurrency 2 --tag cpu
+curl -fsSL http://<host>:8765/join.sh | sh -s -- --name linux-box --concurrency 4 --gpu-concurrency 1 --tag cpu
 ```
 
 ```powershell
@@ -69,35 +87,46 @@ curl -fsSL http://<host>:8765/join.sh | sh -s -- --name linux-box --concurrency 
 irm http://<host>:8765/join.ps1 | iex
 ```
 
-The coordinator also serves the self-contained single-file ESM bundle directly at `GET /join.mjs` with `globalThis.__TABGRID_DEFAULT_URL__` pre-populated from the request origin (`x-forwarded-proto` + `Host`).
+The coordinator also serves the self-contained single-file ESM bundle directly at `GET /join.mjs` with `globalThis.__TABGRID_DEFAULT_URL__` pre-populated from the request origin (`Host` and, when `--trust-proxy` is enabled, `X-Forwarded-Proto`). For local/private HTTPS origins, `/join.sh` and `/join.ps1` automatically pass `--insecure` for self-signed LAN certificates.
 
 ---
 
 ### `join` (alias: `subscribe`)
 
-Subscribe the current terminal machine (desktop tower, Mac, Linux SSH host,
-handheld, or CI runner) as a headless worker node without opening a browser.
-Probes native OS resources (`os.cpus()`, `os.totalmem()`, `fs.statfsSync()`,
-WASM SIMD, and an optional CPU GFLOPS micro-benchmark) and honestly reports
-`webgpu=false`, `npu=false`, `opfs=false`, and `wakeLock=false`.
+Subscribe the current terminal machine (desktop, laptop, Linux server, or CI runner) as a headless worker node.
 
-Flags: `--url <url>`, `--name <host>`, `--concurrency <N>` (default `1`),
-`--tag <t>` (repeatable or comma-separated; `node-cli` and CPU arch are added
-automatically), `--no-benchmark`, `--json` (streams NDJSON lifecycle and task
-events).
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--url <url>` | `TABGRID_URL` or `http://127.0.0.1:8765` | Coordinator URL |
+| `--auth-token <secret>` | `TABGRID_AUTH_TOKEN` / `TABGRID_TOKEN` | Bearer token for authenticated coordinators |
+| `--name <host>` | `os.hostname()` | Display name for this worker |
+| `--concurrency <N>` | `1` | Total concurrent task lanes (`>= 1`) |
+| `--gpu-concurrency <N>` | Auto (`1` if GPU present) | Maximum concurrent GPU tasks (`>= 0`; `0` disables claiming GPU tasks; enforces GPU lane mutual exclusion via `allowGpu: false` when saturated) |
+| `--allow-remote-js-modules` | `false` | Opt-in to allow executing remote `http:` / `https:` `js-module` entrypoints in this Node process (see security note below) |
+| `--tag <t>` | – | Custom capability tag (repeatable or comma-separated) |
+| `--no-benchmark` | `false` | Skip startup CPU/GPU GFLOPS micro-benchmarks |
+| `--insecure` | `false` | Skip TLS certificate validation for self-signed LAN certs |
+| `--json` | `false` | Stream NDJSON lifecycle, activity, telemetry, and shutdown events |
 
-Send `SIGINT` (`Ctrl+C`) or `SIGTERM` to drain active tasks and mark the worker
-offline cleanly.
+**Automatic Hardware & NVIDIA CUDA Detection:**
+- Probes native OS CPU cores (`os.cpus()`), RAM (`os.totalmem()`), disk space (`fs.statfsSync()`), WASM SIMD, host battery status (Linux sysfs / macOS `pmset`), and optional CPU/GPU GFLOPS micro-benchmarks.
+- Automatically runs `nvidia-smi` (2 s timeout, silent fallback if absent) to detect local NVIDIA GPUs, populating `gpuVendor: "nvidia"`, `gpuRenderer: "<GPU Name>"`, and capability tags `nvidia`, `cuda`, and `vram-<N>gb`.
+- Optionally loads native `webgpu` (Dawn) and `onnxruntime-node` (`coreml`, `cuda`, `tensorrt`, `directml`, `cpu`) if installed in the environment.
+- Automatically appends `node-cli` and CPU architecture (e.g., `x64`, `arm64`) tags.
+
+> **Security Note:** On Node CLI workers, `js-module` executors run with **full host OS user privileges**. Remote `js-module` URLs are blocked by default unless you explicitly pass `--allow-remote-js-modules` on a trusted coordinator.
+
+Send `SIGINT` (`Ctrl+C`) or `SIGTERM` to drain in-flight tasks and mark the worker offline cleanly.
 
 ```bash
-tabgrid join --url http://coordinator.local:8765 --name linux-tower --concurrency 2 --tag linux,cpu
-tabgrid subscribe --url http://coordinator.local:8765 --name steam-deck --no-benchmark --json
+tabgrid join --url http://coordinator.local:8765 --name gpu-box --concurrency 4 --gpu-concurrency 1 --tag linux,workstation
+tabgrid subscribe --url https://coordinator.local:8443 --insecure --no-benchmark --json
 ```
 
-Example NDJSON output with `--json`:
+Example NDJSON output (`--json`):
 
 ```json
-{"event":"subscribed","timestamp":1766754000000,"url":"http://coordinator.local:8765","worker":{"id":"wrk_91ab...","name":"linux-tower","status":"online"},"concurrency":2,"capabilities":{"webgpu":false,"shaderF16":false,"maxBufferSize":0,"wasmSimd":true,"cores":16,"memoryGb":32,"opfs":false,"wakeLock":false,"platform":"linux","gpuVendor":"","gpuRenderer":"","npu":false,"diskQuotaBytes":500000000000,"diskAvailableBytes":320000000000,"cpuGflops":24.8,"gpuGflops":0,"tags":["node-cli","x64","linux","cpu"]}}
+{"event":"subscribed","timestamp":1766754000000,"url":"http://coordinator.local:8765","worker":{"id":"wrk_91ab...","name":"gpu-box","status":"online"},"concurrency":4,"gpuConcurrency":1,"capabilities":{"webgpu":false,"shaderF16":false,"maxBufferSize":0,"wasmSimd":true,"cores":16,"memoryGb":64,"opfs":false,"wakeLock":false,"platform":"linux","gpuVendor":"nvidia","gpuRenderer":"NVIDIA GeForce RTX 4080","npu":false,"diskQuotaBytes":1000000000000,"diskAvailableBytes":640000000000,"cpuGflops":28.4,"gpuGflops":0,"tags":["node-cli","x64","nvidia","cuda","vram-16gb","linux","workstation"]}}
 {"event":"activity","timestamp":1766754002100,"level":"success","message":"Completed task \"task-0\" in 18ms","taskId":"tsk_4f2c...","jobId":"job_9a7b...","durationMs":18}
 {"event":"draining","timestamp":1766754010000,"reason":"SIGINT","workerId":"wrk_91ab..."}
 {"event":"stopped","timestamp":1766754010020,"workerId":"wrk_91ab..."}
@@ -105,141 +134,28 @@ Example NDJSON output with `--json`:
 
 ---
 
-### `nodes`
-
-List all registered/connected worker nodes, their reported capabilities, and
-latest live telemetry (`RTT`, `RATE` in tasks/min with active/max lanes, and
-current `GOAL` completion/stage). Workers in transit after a network drop show
-status `reconnecting`.
-
-```bash
-tabgrid nodes --json
-```
-
-Example output:
-
-```json
-{
-  "workers": [
-    {
-      "id": "wrk_1c9e...",
-      "name": "studio-laptop",
-      "status": "online",
-      "capabilities": {
-        "webgpu": true,
-        "shaderF16": true,
-        "maxBufferSize": 2147483648,
-        "wasmSimd": true,
-        "cores": 14,
-        "memoryGb": 32,
-        "opfs": true,
-        "wakeLock": true,
-        "platform": "macos",
-        "gpuVendor": "apple",
-        "gpuRenderer": "apple-m3-max",
-        "npu": false,
-        "diskQuotaBytes": 53687091200,
-        "diskAvailableBytes": 48318382080,
-        "cpuGflops": 18.4,
-        "gpuGflops": 3120.5,
-        "tags": ["gpu-eval"]
-      },
-      "completedTasks": 12,
-      "failedTasks": 0,
-      "lastHeartbeatAt": 1766754000000,
-      "connectedAt": 1766753000000
-    }
-  ]
-}
-```
-
----
-
-### `telemetry <workerId>`
-
-Query `GET /api/workers/:id/telemetry` and print recent runner performance
-samples (`Timestamp`, `Conn`, `Lanes`, `CPU%`, `Heap MB`, `Tasks/min`,
-`Avg ms`, `P95 ms`, `RTT ms`, `Battery`, and goal progress/units/stage/`eta`).
-
-Flags: `--since <30m|1h|24h|7d|ISO|<epochMs>>`, `--limit <N>` (default `50`),
-`--json`.
-
-```bash
-tabgrid telemetry wrk_1c9e... --since 1h --limit 50
-tabgrid telemetry wrk_1c9e... --json
-```
-
----
-
-### `errors`
-
-Query `GET /api/diagnostics` to inspect unified client diagnostic and error
-reports captured automatically from subscribed browser UI tabs and CLI runners.
-
-```bash
-tabgrid errors
-tabgrid errors --json
-```
-
----
-
-### `metrics`
-
-Query `GET /api/metrics` and print a cluster summary header plus a per-device
-historical leaderboard table (`Device`, `Completed`, `Failed`, `Share %`,
-`Avg ms`, `P95 ms`, `Total Compute`, `Tasks/min`).
-
-Flags: `--since <30m|1h|24h|7d|ISO|<epochMs>>`, `--worker <id>`, `--job <id>`,
-`--limit <N>` (default `20`), `--json`.
-
-```bash
-tabgrid metrics --since 24h
-tabgrid metrics --since 7d --worker wrk_1c9e... --limit 20 --json
-```
-
----
-
-### `history`
-
-Query `GET /api/metrics` and print a chronological task execution ledger
-(`Timestamp`, `Device`, `Executor`, `Task`, `Status`, `Duration ms`).
-
-Flags: `--limit <N>` (default `50`), `--worker <id>`, `--job <id>`,
-`--since <30m|1h|24h|7d|ISO|<epochMs>>`, `--json`.
-
-```bash
-tabgrid history --limit 50 --since 24h
-tabgrid history --worker wrk_1c9e... --job job_9a7b... --json
-```
-
----
-
 ### `enqueue`
 
-Submit either a full `JobSpec` JSON file (`<file.json>`), stdin (`-`), or a
-quick single-task job via flags.
+Submit a `JobSpec` JSON file (`<file.json>`), read a `JobSpec` from stdin (`-`), or submit a quick single-task job via CLI flags.
 
 Quick-enqueue flags:
-- `--name <str>` (required when no file is given)
-- `--executor <js-module|wasm-kernel|webgpu-compute|builtin-demo>` (required)
+- `--name <str>` (required when no file is provided)
+- `--executor <js-module|wasm-kernel|webgpu-compute|onnx-runtime|builtin-demo>` (required)
 - `--entrypoint <url>`
-- `--payload <json>` (defaults to `{}`)
+- `--payload <json>` (JSON object, defaults to `{}`)
 - `--require-webgpu`, `--require-f16`, `--require-wasm-simd`, `--require-npu`
 - `--min-cores <N>`, `--min-ram <N>`, `--min-buffer-bytes <N>`, `--min-disk-bytes <N>`
 - `--min-cpu-gflops <N>`, `--min-gpu-gflops <N>`
 - `--tag <t>` (repeatable or comma-separated)
 - `--priority <N>`, `--max-attempts <N>`, `--timeout-ms <N>`
-
-From a file or stdin:
-
-```bash
-tabgrid enqueue job.json --json
-cat job.json | tabgrid enqueue - --json
-```
-
-Quick single-task enqueue:
+- `--wait` (block until job reaches terminal status), `--timeout <sec>` (`300`), `--poll <ms>` (`1000`)
 
 ```bash
+# From file or stdin
+tabgrid enqueue examples/js-module-hello/job.json --json
+cat job.json | tabgrid enqueue - --wait --timeout 600 --json
+
+# Quick single-task enqueue
 tabgrid enqueue \
   --name "matmul-smoke" \
   --executor builtin-demo \
@@ -291,38 +207,18 @@ Example output:
 List all jobs ordered from newest to oldest.
 
 ```bash
+tabgrid jobs
 tabgrid jobs --json
-```
-
-Example output:
-
-```json
-{
-  "jobs": [
-    {
-      "id": "job_9a7b...",
-      "name": "matmul-smoke",
-      "status": "running",
-      "totalTasks": 1,
-      "pendingTasks": 0,
-      "leasedTasks": 1,
-      "completedTasks": 0,
-      "failedTasks": 0,
-      "cancelledTasks": 0
-    }
-  ]
-}
 ```
 
 ---
 
 ### `status <jobId>`
 
-Inspect a single job and all of its tasks (status, worker assignment, progress,
-checkpoint sequence/units/stage/`(resumed)` marker, goal ETA, attempts, timing,
-and errors).
+Inspect a single job and all of its tasks (status, worker assignment, progress, checkpoint sequence/units/stage/`(resumed)` marker, goal ETA, attempts, timing, and errors).
 
 ```bash
+tabgrid status job_9a7b...
 tabgrid status job_9a7b... --json
 ```
 
@@ -330,24 +226,21 @@ tabgrid status job_9a7b... --json
 
 ### `wait <jobId>`
 
-Block until the job reaches a terminal status (`completed`, `failed`, or
-`cancelled`), or until `--timeout` seconds elapse.
+Block until the job reaches a terminal status (`completed`, `failed`, or `cancelled`), or until `--timeout` seconds elapse.
 
-Flags: `--timeout <seconds>` (`300`), `--poll <ms>` (`1000`).
+Flags: `--timeout <seconds>` (`300`), `--poll <ms>` (`1000`, must be `>= 10`).
 
 ```bash
 tabgrid wait job_9a7b... --timeout 600 --poll 1000 --json
 ```
 
-Returns exit code `0` if `status === "completed"`, or `1` if failed, cancelled,
-or timed out (`{"timedOut": true, ...}`).
+Returns exit code `0` if `status === "completed"`, or `1` if `failed`, `cancelled`, or timed out (`{"timedOut": true, ...}`).
 
 ---
 
 ### `results <jobId>`
 
-Fetch completed, failed, and cancelled task results. Pass `--out <file.jsonl>`
-to stream newline-delimited JSON directly to disk.
+Fetch completed, failed, and cancelled task results. Pass `--out <file.jsonl>` to write newline-delimited JSON directly to disk.
 
 ```bash
 tabgrid results job_9a7b... --json
@@ -357,31 +250,141 @@ tabgrid results job_9a7b... --out results.jsonl --json
 Example output with `--out`:
 
 ```json
-{"ok":true,"jobId":"job_9a7b...","status":"completed","count":1,"out":"/path/to/results.jsonl"}
+{"ok":true,"jobId":"job_9a7b...","status":"completed","count":8,"out":"/path/to/results.jsonl"}
 ```
 
 ---
 
 ### `cancel <jobId>`
 
-Cancel all `pending` and `leased` tasks in a job and emit `task.cancelled`
-events over SSE so subscribed browsers abort active work.
+Cancel all `pending` and `leased` tasks in a job and broadcast `task.cancelled` events over SSE so active workers abort cleanly.
 
 ```bash
 tabgrid cancel job_9a7b... --json
 ```
 
-Example output:
+---
 
-```json
-{
-  "ok": true,
-  "job": {
-    "id": "job_9a7b...",
-    "status": "cancelled",
-    "cancelledTasks": 1
-  }
-}
+### `delete <jobId>`
+
+Permanently delete a job and its associated tasks from the SQLite database (`DELETE /api/jobs/:id[?force=1]`). By default, active (`pending` or `running`) jobs return HTTP `409` unless `--force` is passed (which cancels active tasks and deletes the job atomically).
+
+Flags:
+- `--force` (cancel an active job before deleting it)
+
+```bash
+tabgrid delete job_9a7b... --json
+tabgrid delete job_9a7b... --force --json
+```
+
+---
+
+### `prune`
+
+Prune historical terminal (`completed`, `failed`, or `cancelled`) jobs older than a retention window from the coordinator database (`POST /api/jobs/prune`).
+
+Flags:
+- `--older-than <duration>` (e.g., `30m`, `24h`, `7d`, `30d`, epoch ms, or ISO date; defaults to `24h`)
+
+```bash
+tabgrid prune --json
+tabgrid prune --older-than 7d --json
+```
+
+---
+
+### `nodes`
+
+List all registered/connected worker nodes, reported capabilities, live telemetry (`RTT`, `RATE` in tasks/min with active/max lanes), and current `GOAL` progress/stage.
+
+```bash
+tabgrid nodes
+tabgrid nodes --json
+```
+
+---
+
+### `telemetry <workerId>`
+
+Query `GET /api/workers/:id/telemetry` and print recent runner performance samples (`Timestamp`, `Conn`, `Lanes`, `CPU%`, `Heap MB`, `Tasks/min`, `Avg ms`, `P95 ms`, `RTT ms`, `Battery`, and `Goal`).
+
+Flags: `--since <30m|1h|24h|7d|ISO|<epochMs>>`, `--limit <N>` (`50`), `--json`.
+
+```bash
+tabgrid telemetry wrk_1c9e... --since 1h --limit 50
+tabgrid telemetry wrk_1c9e... --json
+```
+
+---
+
+### `metrics`
+
+Query `GET /api/metrics` and print a cluster summary header plus a per-device historical leaderboard (`Device`, `Completed`, `Failed`, `Share %`, `Avg ms`, `P95 ms`, `Total Compute`, `Tasks/min`).
+
+Flags: `--since <30m|1h|24h|7d|ISO|<epochMs>>`, `--worker <id>`, `--job <id>`, `--limit <N>` (`20`), `--json`.
+
+```bash
+tabgrid metrics --since 24h
+tabgrid metrics --since 7d --worker wrk_1c9e... --limit 20 --json
+```
+
+---
+
+### `history`
+
+Query `GET /api/metrics` and print a chronological task execution ledger (`Timestamp`, `Device`, `Executor`, `Task`, `Status`, `Duration ms`).
+
+Flags: `--limit <N>` (`50`), `--worker <id>`, `--job <id>`, `--since <30m|1h|24h|7d|ISO|<epochMs>>`, `--json`.
+
+```bash
+tabgrid history --limit 50 --since 24h
+tabgrid history --worker wrk_1c9e... --job job_9a7b... --json
+```
+
+---
+
+### `errors` (alias: `diagnostics`)
+
+Query `GET /api/diagnostics` to inspect unified diagnostic and error events captured from browser UI tabs, engines, executors, CLI runners, and coordinator 5xx responses.
+
+Flags:
+- `--source <ui|cli|engine|executor|coordinator>`
+- `--level <info|warn|error>`
+- `--worker <workerId>`
+- `--since <30m|1h|24h|7d|ISO|<epochMs>>`
+- `--limit <N>` (`50`, max `500`)
+- `--json`
+
+```bash
+tabgrid errors --level error --since 24h
+tabgrid diagnostics --source ui --limit 25 --json
+```
+
+---
+
+### `reload`
+
+Broadcast a `worker.reload` SSE event (`POST /api/workers/reload`) to instruct connected browser tabs to reload cleanly (for example, after deploying an updated UI bundle).
+
+Flags:
+- `--worker <workerId>` (target a single worker; omit to reload all connected clients)
+- `--reason "<text>"` (optional human-readable reason)
+- `--json`
+
+```bash
+tabgrid reload --reason "Updated WebUI bundle" --json
+tabgrid reload --worker wrk_1c9e... --reason "Refresh stale tab" --json
+```
+
+---
+
+### `--version` (`-v`)
+
+Print the TabGrid package version (`tabgrid <version>`, or `{"name":"@tabgrid/coordinator","version":"..."}` with `--json`) and exit `0`.
+
+```bash
+tabgrid --version
+tabgrid --version --json
 ```
 
 ---
@@ -390,25 +393,25 @@ Example output:
 
 ```bash
 set -euo pipefail
-export TABGRID_URL="http://coordinator.local:8765"
+export TABGRID_URL="https://coordinator.local:8443"
+export TABGRID_AUTH_TOKEN="your-shared-secret"
 
-# 1. Confirm at least one WebGPU node is online before submitting GPU work
-GPU_COUNT=$(tabgrid nodes --json | node -e "
-  const { workers } = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-  console.log(workers.filter(w => w.status !== 'offline' && w.capabilities.webgpu).length);
+# 1. Confirm at least one online worker is available
+ONLINE_COUNT=$(tabgrid nodes --json | node -e "
+  const { workers } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+  console.log(workers.filter(w => w.status === 'online' || w.status === 'busy').length);
 ")
-test "$GPU_COUNT" -ge 1
+test "$ONLINE_COUNT" -ge 1
 
-# 2. Generate a JobSpec from an external manifest and pipe straight into enqueue
-JOB_ID=$(node examples/omr-batch/generate_omr_job.mjs \
-  --manifest pages.jsonl \
-  --name "agent-batch-01" \
-  --assets-base-url "$TABGRID_URL/assets" \
-  --require-webgpu \
-  | tabgrid enqueue - --json \
-  | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).job.id);")
+# 2. Enqueue a multi-shard JobSpec and capture its job ID
+JOB_ID=$(tabgrid enqueue examples/js-module-hello/job.json --json \
+  | node -e "console.log(JSON.parse(require('node:fs').readFileSync(0,'utf8')).job.id);")
 
-# 3. Wait for completion and save JSONL outputs for downstream grading
-tabgrid wait "$JOB_ID" --timeout 1800 --json
-tabgrid results "$JOB_ID" --out agent-batch-01.jsonl --json
+# 3. Wait for completion and save results as NDJSON
+tabgrid wait "$JOB_ID" --timeout 600 --json
+tabgrid results "$JOB_ID" --out results.jsonl --json
+
+# 4. Inspect diagnostics if any task failed, then clean up old completed jobs
+tabgrid errors --level error --since 1h --json
+tabgrid prune --older-than 7d --json
 ```

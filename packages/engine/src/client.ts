@@ -25,6 +25,7 @@ export interface GridClientOptions {
   eventSourceImpl?: typeof EventSource;
   sseReconnectBaseMs?: number;
   sseReconnectMaxMs?: number;
+  authToken?: string;
 }
 
 export interface HeartbeatBody {
@@ -113,6 +114,14 @@ function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.trim().replace(/\/+$/, '');
 }
 
+function normalizeAuthToken(token: string | undefined): string | undefined {
+  if (typeof token !== 'string') {
+    return undefined;
+  }
+  const trimmed = token.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 function extractErrorMessage(status: number, body: unknown): string {
   if (typeof body === 'object' && body !== null) {
     const record = body as Record<string, unknown>;
@@ -160,6 +169,7 @@ export class GridClient {
   private readonly eventSourceImpl?: typeof EventSource;
   private readonly sseReconnectBaseMs: number;
   private readonly sseReconnectMaxMs: number;
+  private authToken?: string;
   private readonly leaseTaskIds = new Map<string, string>();
 
   constructor(baseUrl: string, opts: GridClientOptions = {}) {
@@ -168,14 +178,27 @@ export class GridClient {
     this.eventSourceImpl = opts.eventSourceImpl;
     this.sseReconnectBaseMs = opts.sseReconnectBaseMs ?? DEFAULT_SSE_RECONNECT_BASE_MS;
     this.sseReconnectMaxMs = opts.sseReconnectMaxMs ?? DEFAULT_SSE_RECONNECT_MAX_MS;
+    this.authToken = normalizeAuthToken(opts.authToken);
   }
 
   getBaseUrl(): string {
     return this.baseUrl;
   }
 
+  getAuthToken(): string | undefined {
+    return this.authToken;
+  }
+
+  setAuthToken(token: string | undefined): void {
+    this.authToken = normalizeAuthToken(token);
+  }
+
   getOfflineUrl(workerId: string): string {
-    return `${this.baseUrl}/api/workers/${encodeURIComponent(workerId)}/offline`;
+    const base = `${this.baseUrl}/api/workers/${encodeURIComponent(workerId)}/offline`;
+    if (this.authToken) {
+      return `${base}?token=${encodeURIComponent(this.authToken)}`;
+    }
+    return base;
   }
 
   async pingHealth(timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS): Promise<HealthPingResponse> {
@@ -521,7 +544,10 @@ export class GridClient {
 
       let source: EventSource;
       try {
-        source = new EventSourceCtor(`${this.baseUrl}/api/events`);
+        const eventsUrl = this.authToken
+          ? `${this.baseUrl}/api/events?token=${encodeURIComponent(this.authToken)}`
+          : `${this.baseUrl}/api/events`;
+        source = new EventSourceCtor(eventsUrl);
       } catch {
         notifyStatus(false);
         scheduleReconnect();
@@ -616,9 +642,16 @@ export class GridClient {
       method
     };
 
+    const headers: Record<string, string> = {};
     if (body !== undefined) {
-      init.headers = { 'Content-Type': 'application/json' };
+      headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
+    }
+    if (this.authToken) {
+      headers['Authorization'] = `Bearer ${this.authToken}`;
+    }
+    if (Object.keys(headers).length > 0) {
+      init.headers = headers;
     }
 
     if (signal !== undefined) {

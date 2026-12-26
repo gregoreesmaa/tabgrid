@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal } from 'solid-js';
+import { For, Show, createMemo, createSignal, createUniqueId } from 'solid-js';
 import type { WorkerRecord } from '@tabgrid/protocol';
 import {
   deduplicateFleetWorkers,
@@ -119,6 +119,7 @@ function initialRadarOpen(): boolean {
 export function FleetPanel(props: FleetPanelProps) {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [radarOpen, setRadarOpen] = createSignal<boolean>(initialRadarOpen());
+  const radarPanelId = `${createUniqueId()}-fleet-radar`;
 
   const visibleWorkers = createMemo(() => deduplicateFleetWorkers(props.workers));
   const workerById = createMemo(() => {
@@ -230,6 +231,7 @@ export function FleetPanel(props: FleetPanelProps) {
                 : 'border-border bg-transparent text-muted hover:border-border-strong hover:text-ink'
             }`}
             aria-expanded={radarOpen()}
+            aria-controls={radarPanelId}
             onClick={() => setRadarOpen((open) => !open)}
           >
             <svg
@@ -265,13 +267,13 @@ export function FleetPanel(props: FleetPanelProps) {
               class="h-1.5 w-1.5 rounded-full transition-colors duration-300"
               style={{ background: props.connected ? '#10b981' : '#fbbf24' }}
             />
-            {props.connected ? 'SSE Live' : 'Reconnecting'}
+            {props.connected ? 'Live' : 'Reconnecting'}
           </span>
         </div>
       </header>
 
-      <div class="fleet-summary flex flex-wrap divide-y divide-border rounded-xl border border-border bg-subtle/40 lg:flex-nowrap lg:divide-x lg:divide-y-0">
-        <div class="flex min-w-[96px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
+      <div class="fleet-summary grid grid-cols-2 sm:grid-cols-3 gap-px overflow-hidden rounded-xl border border-border bg-border lg:flex lg:flex-nowrap lg:gap-0 lg:divide-x lg:divide-border lg:bg-subtle/40">
+        <div class="flex min-w-[96px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">Online</span>
           <span
             class={`text-sm font-semibold tabular-nums ${
@@ -281,7 +283,7 @@ export function FleetPanel(props: FleetPanelProps) {
             {summary().online}
           </span>
         </div>
-        <div class="flex min-w-[88px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
+        <div class="flex min-w-[88px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">Busy</span>
           <span
             class={`text-sm font-semibold tabular-nums ${
@@ -291,24 +293,24 @@ export function FleetPanel(props: FleetPanelProps) {
             {summary().busy}
           </span>
         </div>
-        <div class="flex min-w-[116px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
+        <div class="flex min-w-[116px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">Total Cores</span>
           <span class="text-sm font-semibold tabular-nums text-ink">{summary().totalCores}</span>
         </div>
-        <div class="flex min-w-[128px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
+        <div class="flex min-w-[128px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">
             {summary().nativeGpuNodes > 0 ? 'GPU Nodes' : 'WebGPU Nodes'}
           </span>
           <span class="text-sm font-semibold tabular-nums text-ink">{summary().gpuNodes}</span>
         </div>
-        <div class="flex min-w-[120px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
+        <div class="flex min-w-[120px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">Total Disk</span>
           <span class="text-sm font-semibold tabular-nums text-ink">
             {summary().totalDiskBytes > 0 ? formatBytes(summary().totalDiskBytes) : '0 B'}
           </span>
         </div>
         <Show when={summary().npuNodes > 0}>
-          <div class="flex min-w-[116px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
+          <div class="flex min-w-[116px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
             <span class="text-[11px] font-medium text-muted">NPU Nodes</span>
             <span class="text-sm font-semibold tabular-nums text-ink">{summary().npuNodes}</span>
           </div>
@@ -316,6 +318,7 @@ export function FleetPanel(props: FleetPanelProps) {
       </div>
 
       <div
+        id={radarPanelId}
         class="tg-collapse"
         data-open={radarOpen() ? 'true' : 'false'}
         aria-hidden={!radarOpen()}
@@ -398,6 +401,7 @@ export function FleetPanel(props: FleetPanelProps) {
                               : 'border-border bg-surface hover:bg-elevated/55 md:bg-transparent'
                           }`}
                           tabIndex={0}
+                          aria-selected={isSelected()}
                           data-worker-id={workerId}
                           data-selected={isSelected() ? 'true' : undefined}
                           onClick={() => setSelectedId(isSelected() ? null : workerId)}

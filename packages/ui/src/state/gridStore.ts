@@ -66,6 +66,7 @@ const STORAGE_KEY_CONCURRENCY = 'tabgrid.concurrency';
 const STORAGE_KEY_URL = 'tabgrid.coordinatorUrl';
 const STORAGE_KEY_THEME = 'tabgrid.theme';
 const STORAGE_KEY_WORKER_ID = 'tabgrid.deviceWorkerId';
+const STORAGE_KEY_AUTH_TOKEN = 'tabgrid.authToken';
 
 function mintDeviceWorkerId(): string {
   try {
@@ -105,6 +106,79 @@ function safeStorageSet(key: string, value: string): void {
   } catch {
     // Ignore storage quota or private-mode errors.
   }
+}
+
+function safeSessionGet(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.sessionStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeSessionSet(key: string, value: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+function safeSessionRemove(key: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function appendTokenParam(url: string, token: string): string {
+  try {
+    const base =
+      typeof window !== 'undefined' && window.location?.href
+        ? window.location.href
+        : 'http://127.0.0.1';
+    const parsed = new URL(url, base);
+    parsed.searchParams.set('token', token);
+    return parsed.toString();
+  } catch {
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}token=${encodeURIComponent(token)}`;
+  }
+}
+
+function createAuthenticatedClient(baseUrl: string, rawToken: string): GridClient {
+  const token = rawToken.trim();
+  if (!token) {
+    return new GridClient(baseUrl);
+  }
+  const fetchImpl: typeof fetch = (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (!headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    return globalThis.fetch(input, { ...init, headers });
+  };
+  const eventSourceImpl =
+    typeof globalThis.EventSource === 'function'
+      ? (class AuthenticatedEventSource {
+          static readonly CONNECTING = globalThis.EventSource.CONNECTING ?? 0;
+          static readonly OPEN = globalThis.EventSource.OPEN ?? 1;
+          static readonly CLOSED = globalThis.EventSource.CLOSED ?? 2;
+          constructor(url: string | URL, init?: EventSourceInit) {
+            const authedUrl = appendTokenParam(String(url), token);
+            return new globalThis.EventSource(authedUrl, init);
+          }
+        } as unknown as typeof EventSource)
+      : undefined;
+  return new GridClient(baseUrl, {
+    fetchImpl,
+    ...(eventSourceImpl ? { eventSourceImpl } : {})
+  });
 }
 
 function validateCoordinatorUrl(rawUrl: string): string | null {
@@ -161,7 +235,7 @@ function syncThemeToDom(mode: ThemeMode): void {
   try {
     if (typeof document !== 'undefined' && document.documentElement) {
       document.documentElement.dataset.theme = mode;
-      const color = mode === 'light' ? '#f4f3ef' : '#090b10';
+      const color = mode === 'light' ? '#f6f7f9' : '#0b0d11';
       const metas = document.querySelectorAll('meta[name="theme-color"]');
       for (const meta of metas) {
         meta.setAttribute('content', color);
@@ -437,6 +511,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
     safeStorageGet(STORAGE_KEY_TAGS) ?? ''
   );
   const [coordinatorUrl, setCoordinatorUrl] = createSignal(initialUrl);
+  const [authToken, setAuthTokenSignal] = createSignal(
+    (safeSessionGet(STORAGE_KEY_AUTH_TOKEN) ?? '').trim()
+  );
   const [serverHttpsUrl, setServerHttpsUrl] = createSignal<string | null>(null);
   const [sseConnected, setSseConnected] = createSignal(false);
 
@@ -852,7 +929,19 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
   } as unknown as WakeLockManager;
 
-  let client = new GridClient(initialUrl);
+  let client = createAuthenticatedClient(initialUrl, authToken());
+
+  function fetchWithAuth(url: string, init?: RequestInit): Promise<Response> {
+    const token = authToken().trim();
+    if (!token) {
+      return init !== undefined ? fetch(url, init) : fetch(url);
+    }
+    const headers = new Headers(init?.headers);
+    if (!headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    return fetch(url, { ...init, headers });
+  }
   let node: ExtendedVolunteerNode | null = null;
   let drainingNode: ExtendedVolunteerNode | null = null;
   const nodeUnsubscribes = new Map<ExtendedVolunteerNode, () => void>();
@@ -912,7 +1001,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     const polledUrl = coordinatorUrl();
     healthPollInFlight = true;
     try {
-      const res = await fetch(`${polledUrl}/api/health?_t=${Date.now()}`, {
+      const res = await fetchWithAuth(`${polledUrl}/api/health?_t=${Date.now()}`, {
         cache: 'no-store'
       });
       if (!res.ok || disposed || isReloading || coordinatorUrl() !== polledUrl) {
@@ -1155,7 +1244,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     setMetricsLoading(true);
     setMetricsError(null);
     try {
-      const res = await fetch(url);
+      const res = await fetchWithAuth(url);
       if (!res.ok) {
         throw new Error(`Failed to fetch metrics (HTTP ${res.status})`);
       }
@@ -1186,7 +1275,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   async function fetchDiagnostics(): Promise<void> {
     const reqId = ++diagnosticsRequestSeq;
     try {
-      const res = await fetch(`${coordinatorUrl()}/api/diagnostics?limit=50`);
+      const res = await fetchWithAuth(`${coordinatorUrl()}/api/diagnostics?limit=50`);
       if (!res.ok) {
         return;
       }
@@ -1961,7 +2050,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
       if (disposed || seq !== switchSeq) {
         return;
       }
-      client = new GridClient(normalized);
+      client = createAuthenticatedClient(normalized, authToken());
       cancelSseFlush();
       pendingSseEvents = [];
       taskMetaById.clear();
@@ -1983,6 +2072,53 @@ export function createGridStore(options: GridStoreOptions = {}) {
       setErrorMessage(null);
       pushActivity('info', 'coordinator', `Switched coordinator to ${normalized}`);
       pushToast('info', `Coordinator set to ${normalized}`);
+      connectClusterFeed();
+      if (metricsInitialized) {
+        void fetchMetrics();
+        void fetchDiagnostics();
+      }
+    } finally {
+      if (seq === switchSeq) {
+        switchingCoordinator = false;
+      }
+    }
+    if (wasSubscribed && !disposed && seq === switchSeq) {
+      await subscribe();
+    }
+  }
+
+  async function applyAuthToken(rawToken: string) {
+    const trimmed = rawToken.trim();
+    if (trimmed) {
+      safeSessionSet(STORAGE_KEY_AUTH_TOKEN, trimmed);
+    } else {
+      safeSessionRemove(STORAGE_KEY_AUTH_TOKEN);
+    }
+    setAuthTokenSignal(trimmed);
+
+    const isUserDraining = drainingNode !== null && node === null;
+    const wasSubscribed =
+      !isUserDraining && nodeStatus() !== 'idle' && nodeStatus() !== 'error';
+    const seq = ++switchSeq;
+    switchingCoordinator = true;
+    try {
+      if (wasSubscribed) {
+        await teardownNode(true);
+        if (disposed || seq !== switchSeq) {
+          return;
+        }
+      }
+      client = createAuthenticatedClient(coordinatorUrl(), trimmed);
+      setSseConnected(false);
+      pushActivity(
+        'info',
+        'coordinator',
+        trimmed ? 'Access token updated' : 'Access token cleared'
+      );
+      pushToast(
+        'info',
+        trimmed ? 'Access token saved – reconnecting.' : 'Access token cleared.'
+      );
       connectClusterFeed();
       if (metricsInitialized) {
         void fetchMetrics();
@@ -2033,7 +2169,37 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
   }
 
-  async function launchDemoJob(kind: DemoJobKind = 'mandelbrot'): Promise<void> {
+  async function launchDemoJob(
+    kind: DemoJobKind = 'mandelbrot',
+    opts: { autoSubscribeIfIdle?: boolean } = {}
+  ): Promise<void> {
+    const hasOnlineWorker = workers().some((w) => w.status !== 'offline');
+    if (opts.autoSubscribeIfIdle || !hasOnlineWorker) {
+      const status = nodeStatus();
+      if (status === 'idle' || status === 'error') {
+        if (!hasOnlineWorker) {
+          pushToast(
+            'info',
+            'No online workers detected – subscribing this tab to run the demo.'
+          );
+        }
+        await subscribe();
+        if (disposed || nodeStatus() === 'error') {
+          return;
+        }
+      } else if (status === 'paused') {
+        if (!hasOnlineWorker) {
+          pushToast(
+            'info',
+            'No online workers detected – resuming this tab to run the demo.'
+          );
+        }
+        await resume();
+        if (disposed || nodeStatus() === 'error') {
+          return;
+        }
+      }
+    }
     const spec = buildDemoJobSpec(kind, 8);
     try {
       await enqueueJob(spec);
@@ -2045,7 +2211,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   async function cancelJob(jobId: string): Promise<void> {
     setJobActionBusy(true);
     try {
-      const res = await fetch(
+      const res = await fetchWithAuth(
         `${coordinatorUrl()}/api/jobs/${encodeURIComponent(jobId)}/cancel`,
         { method: 'POST' }
       );
@@ -2090,7 +2256,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   async function fetchJobResults(jobId: string): Promise<TaskRecord[]> {
-    const res = await fetch(`${coordinatorUrl()}/api/jobs/${encodeURIComponent(jobId)}`);
+    const res = await fetchWithAuth(`${coordinatorUrl()}/api/jobs/${encodeURIComponent(jobId)}`);
     if (!res.ok) {
       throw new Error(`Failed to fetch job results (HTTP ${res.status})`);
     }
@@ -2120,6 +2286,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     wakeLockNeedsGesture,
     tagsInput,
     coordinatorUrl,
+    authToken,
     serverHttpsUrl,
     sseConnected,
     workers,
@@ -2158,6 +2325,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     retryWakeLockFromGesture,
     setTagsInput,
     applyCoordinatorUrl,
+    applyAuthToken,
     launchDemoJob,
     enqueueJob,
     cancelJob,

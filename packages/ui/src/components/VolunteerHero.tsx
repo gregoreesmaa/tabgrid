@@ -54,7 +54,10 @@ export interface VolunteerHeroProps {
   wakeLockNeedsGesture?: boolean;
   tagsInput: string;
   coordinatorUrl: string;
+  authToken?: string;
   httpsUrl?: string | null;
+  hasJobs?: boolean;
+  demoBusy?: boolean;
   activeTasks: ActiveTaskView[];
   recentRuns?: RecentRunView[];
   completedCount: number;
@@ -73,6 +76,8 @@ export interface VolunteerHeroProps {
   onWakeLockGesture?: () => void;
   onTagsInputChange: (raw: string) => void;
   onCoordinatorUrlApply: (url: string) => void;
+  onAuthTokenApply?: (token: string) => void;
+  onRunDemo?: () => void;
   onSubscribe: () => void;
   onPause: () => void;
   onResume: () => void;
@@ -379,6 +384,7 @@ function StatusRing(props: { status: NodeLifecycleState; busy?: boolean }) {
 
 export function VolunteerHero(props: VolunteerHeroProps) {
   const [urlDraft, setUrlDraft] = createSignal(props.coordinatorUrl);
+  const [tokenDraft, setTokenDraft] = createSignal(props.authToken ?? '');
   const [tagDraft, setTagDraft] = createSignal('');
   const [localSamples, setLocalSamples] = createSignal<ThroughputSample[]>([]);
   const [nowMs, setNowMs] = createSignal(Date.now());
@@ -659,6 +665,10 @@ export function VolunteerHero(props: VolunteerHeroProps) {
 
   createEffect(() => {
     setUrlDraft(props.coordinatorUrl);
+  });
+
+  createEffect(() => {
+    setTokenDraft(props.authToken ?? '');
   });
 
   createEffect(() => {
@@ -1273,6 +1283,8 @@ export function VolunteerHero(props: VolunteerHeroProps) {
             props.status,
             displayBusy()
           )}`}
+          role="status"
+          aria-live="polite"
           data-testid="node-status"
           data-busy={displayBusy() ? 'true' : 'false'}
         >
@@ -1297,6 +1309,38 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                 <polygon points="4 2.5 13 8 4 13.5 4 2.5" />
               </svg>
               <span>Subscribe to Tasks</span>
+            </button>
+          </Show>
+
+          <Show
+            when={
+              Boolean(props.onRunDemo) &&
+              (props.completedCount === 0 || props.hasJobs === false) &&
+              (props.status === 'idle' ||
+                props.status === 'error' ||
+                props.status === 'online')
+            }
+          >
+            <button
+              type="button"
+              data-testid="run-demo-cta"
+              disabled={props.demoBusy}
+              class="inline-flex min-h-12 cursor-pointer items-center justify-center gap-2 rounded-xl border border-border-strong bg-elevated/80 px-5 py-3 text-sm font-medium text-ink transition-all duration-150 hover:border-accent/40 hover:bg-elevated active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-55"
+              onClick={() => props.onRunDemo?.()}
+            >
+              <svg
+                class="h-3.5 w-3.5 shrink-0 text-accent"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M8.5 1.5 3.5 9h4.5l-.5 5.5 5-7.5H8l.5-5.5Z" />
+              </svg>
+              <span>Run Demo Job</span>
             </button>
           </Show>
 
@@ -1436,7 +1480,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
               href={url()}
               class="mt-3 inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-full border border-accent/25 bg-accent/10 px-3.5 py-1.5 text-xs text-muted transition-colors hover:border-accent/45 hover:bg-accent/15 hover:text-ink"
             >
-              <span>Unlock WebGPU &amp; OPFS:</span>
+              <span>Unlock WebGPU &amp; local cache:</span>
               <strong class="font-semibold text-accent">
                 Open {url()} &rarr;
               </strong>
@@ -1674,7 +1718,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                       commitTagDraft();
                     }
                   }}
-                  class="min-w-[72px] flex-1 bg-transparent px-1 py-0.5 text-base sm:text-xs text-ink placeholder:text-dim focus:outline-none"
+                  class="min-w-[72px] flex-1 bg-transparent px-1 py-0.5 text-base sm:text-xs text-ink placeholder:text-dim focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
                 />
               </div>
             </div>
@@ -1691,7 +1735,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                 value={props.deviceName}
                 placeholder="e.g. M3-Air, Steam-Deck"
                 onInput={(e) => props.onDeviceNameChange(e.currentTarget.value)}
-                class="min-h-[38px] w-full rounded-lg border border-border bg-surface px-3 py-1.5 text-base sm:text-xs text-ink placeholder:text-dim focus:border-accent/50 focus:outline-none"
+                class="min-h-[38px] w-full rounded-lg border border-border bg-surface px-3 py-1.5 text-base sm:text-xs text-ink placeholder:text-dim focus:border-accent/50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
               />
             </label>
 
@@ -1711,7 +1755,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                   value={urlDraft()}
                   placeholder="http://127.0.0.1:8765"
                   onInput={(e) => setUrlDraft(e.currentTarget.value)}
-                  class="min-h-[38px] w-full min-w-0 rounded-lg border border-border bg-surface px-3 py-1.5 font-mono text-base text-ink placeholder:text-dim focus:border-accent/50 focus:outline-none sm:flex-1 sm:text-xs"
+                  class="min-h-[38px] w-full min-w-0 rounded-lg border border-border bg-surface px-3 py-1.5 font-mono text-base text-ink placeholder:text-dim focus:border-accent/50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent sm:flex-1 sm:text-xs"
                 />
                 <button
                   type="submit"
@@ -1721,6 +1765,37 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                 </button>
               </div>
             </form>
+
+            <Show when={props.onAuthTokenApply}>
+              <form
+                class="flex flex-col gap-1.5 sm:col-span-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  props.onAuthTokenApply?.(tokenDraft().trim());
+                }}
+              >
+                <span class="text-[11px] font-medium uppercase tracking-wider text-dim">
+                  Access Token (Optional)
+                </span>
+                <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <input
+                    type="password"
+                    aria-label="Access Token"
+                    autocomplete="off"
+                    value={tokenDraft()}
+                    placeholder="Bearer token for protected coordinators"
+                    onInput={(e) => setTokenDraft(e.currentTarget.value)}
+                    class="min-h-[38px] w-full min-w-0 rounded-lg border border-border bg-surface px-3 py-1.5 font-mono text-base text-ink placeholder:text-dim focus:border-accent/50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent sm:flex-1 sm:text-xs"
+                  />
+                  <button
+                    type="submit"
+                    class="min-h-[38px] w-full shrink-0 cursor-pointer rounded-lg border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition-colors hover:bg-surface sm:w-auto"
+                  >
+                    Save Token
+                  </button>
+                </div>
+              </form>
+            </Show>
 
             <Show when={props.workerId}>
               <div class="sm:col-span-2 text-[11px] text-dim">

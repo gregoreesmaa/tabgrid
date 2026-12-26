@@ -720,7 +720,7 @@ describe('FleetPanel', () => {
     expect(screen.getByText('webnn-npu')).toBeInTheDocument();
     expect(screen.getByText(/4\.25 TFLOPS/i)).toBeInTheDocument();
     expect(screen.getByText(/820 GFLOPS/i)).toBeInTheDocument();
-    expect(screen.getByText('SSE Live')).toBeInTheDocument();
+    expect(screen.getAllByText('Live').length).toBeGreaterThanOrEqual(2);
   });
 
   it('shows empty state and Reconnecting badge when no workers are registered', () => {
@@ -1888,7 +1888,10 @@ describe('Live Telemetry, Reconnecting Banner, Checkpoint Badges & Diagnostics',
     ));
 
     expect(screen.getByTestId('node-status')).toHaveTextContent('Reconnecting...');
-    const banner = screen.getByRole('status');
+    const banner = screen
+      .getAllByRole('status')
+      .find((el) => el.textContent?.includes('Connection lost'));
+    expect(banner).toBeDefined();
     expect(banner).toHaveTextContent(
       'Connection lost – in-flight work ceased. Waiting to resubscribe (attempt 3)...'
     );
@@ -2518,7 +2521,7 @@ describe('Round-1 audit regression tests', () => {
   it('rejects non-http/https coordinator URLs and updates theme-color meta on theme change', async () => {
     const meta = document.createElement('meta');
     meta.setAttribute('name', 'theme-color');
-    meta.setAttribute('content', '#090b10');
+    meta.setAttribute('content', '#0b0d11');
     document.head.appendChild(meta);
 
     try {
@@ -2535,11 +2538,11 @@ describe('Round-1 audit regression tests', () => {
 
       store.setTheme('light');
       expect(document.documentElement.dataset.theme).toBe('light');
-      expect(meta.getAttribute('content')).toBe('#f4f3ef');
+      expect(meta.getAttribute('content')).toBe('#f6f7f9');
 
       store.setTheme('dark');
       expect(document.documentElement.dataset.theme).toBe('dark');
-      expect(meta.getAttribute('content')).toBe('#090b10');
+      expect(meta.getAttribute('content')).toBe('#0b0d11');
 
       await store.dispose();
     } finally {
@@ -3567,15 +3570,15 @@ describe('Round 3 UI polish & regression fixes', () => {
     expect(bar.parentElement?.textContent).not.toContain('99/100 stale-units');
   });
 
-  it('uses data-selected without aria-selected on FleetPanel rows', () => {
+  it('uses data-selected and aria-selected on FleetPanel rows', () => {
     const { container } = render(() => (
       <FleetPanel workers={REMOTE_WORKERS} localWorkerId={null} connected={true} />
     ));
     const row = container.querySelector('tbody tr') as HTMLTableRowElement;
-    expect(row).not.toHaveAttribute('aria-selected');
+    expect(row).toHaveAttribute('aria-selected', 'false');
     fireEvent.click(row);
     expect(row).toHaveAttribute('data-selected', 'true');
-    expect(row).not.toHaveAttribute('aria-selected');
+    expect(row).toHaveAttribute('aria-selected', 'true');
   });
 
   it('supports Tab trapping and text-base sm:text-sm input in CommandPalette', () => {
@@ -3869,8 +3872,12 @@ describe('Local-SSL TerminalJoinCard, iOS wake-lock UX, and Round 4 UI polish', 
         onStop={vi.fn()}
       />
     ));
-    expect(screen.getByRole('status')).toHaveTextContent('attempt 1');
-    expect(screen.getByRole('status').textContent).not.toContain('NaN');
+    const reconnectBanner = screen
+      .getAllByRole('status')
+      .find((el) => el.textContent?.includes('Connection lost'));
+    expect(reconnectBanner).toBeDefined();
+    expect(reconnectBanner).toHaveTextContent('attempt 1');
+    expect(reconnectBanner?.textContent).not.toContain('NaN');
   });
 });
 
@@ -5806,5 +5813,222 @@ describe('Native CLI GPU rendering (CUDA / non-WebGPU)', () => {
 
     expect(screen.getByText(/NVIDIA GeForce RTX 4080 SUPER \(CUDA\)/)).toBeInTheDocument();
     expect(screen.queryByText(/CPU Mode/i)).not.toBeInTheDocument();
+  });
+});
+
+describe('TG-16 public UI/UX polish, 1-click demo CTA, auth token & accessibility', () => {
+  it('renders Run Demo Job CTA in VolunteerHero when completedCount is 0 and invokes onRunDemo', () => {
+    const onRunDemo = vi.fn();
+    const { unmount } = render(() => (
+      <VolunteerHero
+        status="idle"
+        workerId={null}
+        deviceName="Newcomer"
+        concurrency={2}
+        wakeLockEnabled={false}
+        wakeLockSupported={false}
+        wakeLockActive={false}
+        tagsInput=""
+        coordinatorUrl="http://127.0.0.1:8765"
+        hasJobs={false}
+        activeTasks={[]}
+        completedCount={0}
+        failedCount={0}
+        avgDurationMs={null}
+        errorMessage={null}
+        onDeviceNameChange={vi.fn()}
+        onConcurrencyChange={vi.fn()}
+        onWakeLockToggle={vi.fn()}
+        onTagsInputChange={vi.fn()}
+        onCoordinatorUrlApply={vi.fn()}
+        onRunDemo={onRunDemo}
+        onSubscribe={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDrain={vi.fn()}
+        onStop={vi.fn()}
+      />
+    ));
+
+    const statusPill = screen.getByTestId('node-status');
+    expect(statusPill).toHaveAttribute('role', 'status');
+    expect(statusPill).toHaveAttribute('aria-live', 'polite');
+
+    const cta = screen.getByTestId('run-demo-cta');
+    expect(cta).toHaveTextContent('Run Demo Job');
+    fireEvent.click(cta);
+    expect(onRunDemo).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // Hidden once completedCount > 0 and hasJobs is true
+    render(() => (
+      <VolunteerHero
+        status="idle"
+        workerId={null}
+        deviceName="Returning"
+        concurrency={2}
+        wakeLockEnabled={false}
+        wakeLockSupported={false}
+        wakeLockActive={false}
+        tagsInput=""
+        coordinatorUrl="http://127.0.0.1:8765"
+        hasJobs={true}
+        activeTasks={[]}
+        completedCount={3}
+        failedCount={0}
+        avgDurationMs={120}
+        errorMessage={null}
+        onDeviceNameChange={vi.fn()}
+        onConcurrencyChange={vi.fn()}
+        onWakeLockToggle={vi.fn()}
+        onTagsInputChange={vi.fn()}
+        onCoordinatorUrlApply={vi.fn()}
+        onRunDemo={onRunDemo}
+        onSubscribe={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDrain={vi.fn()}
+        onStop={vi.fn()}
+      />
+    ));
+    expect(screen.queryByTestId('run-demo-cta')).not.toBeInTheDocument();
+  });
+
+  it('saves Access Token in VolunteerHero settings and attaches Bearer + SSE ?token= in gridStore', async () => {
+    const onAuthTokenApply = vi.fn();
+    render(() => (
+      <VolunteerHero
+        status="idle"
+        workerId={null}
+        deviceName="SecureNode"
+        concurrency={2}
+        wakeLockEnabled={false}
+        wakeLockSupported={false}
+        wakeLockActive={false}
+        tagsInput=""
+        coordinatorUrl="http://127.0.0.1:8765"
+        authToken=""
+        defaultSettingsOpen={true}
+        activeTasks={[]}
+        completedCount={0}
+        failedCount={0}
+        avgDurationMs={null}
+        errorMessage={null}
+        onDeviceNameChange={vi.fn()}
+        onConcurrencyChange={vi.fn()}
+        onWakeLockToggle={vi.fn()}
+        onTagsInputChange={vi.fn()}
+        onCoordinatorUrlApply={vi.fn()}
+        onAuthTokenApply={onAuthTokenApply}
+        onSubscribe={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDrain={vi.fn()}
+        onStop={vi.fn()}
+      />
+    ));
+
+    const tokenInput = screen.getByLabelText('Access Token') as HTMLInputElement;
+    expect(tokenInput.type).toBe('password');
+    fireEvent.input(tokenInput, { target: { value: '  secret-123  ' } });
+    fireEvent.submit(tokenInput.closest('form')!);
+    expect(onAuthTokenApply).toHaveBeenCalledWith('secret-123');
+
+    // Verify gridStore persists to sessionStorage and forwards Bearer header + SSE ?token=
+    const capturedUrls: string[] = [];
+    const capturedAuthHeaders: Array<string | null> = [];
+    const origEventSource = globalThis.EventSource;
+    const origFetch = globalThis.fetch;
+
+    class MockES {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 2;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        capturedUrls.push(url);
+      }
+      addEventListener() {}
+      removeEventListener() {}
+      close() {
+        this.readyState = 2;
+      }
+    }
+
+    globalThis.EventSource = MockES as unknown as typeof EventSource;
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      capturedAuthHeaders.push(headers.get('Authorization'));
+      return new Response(JSON.stringify({ workers: [], jobs: [], timestamp: Date.now() }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }) as typeof fetch;
+
+    try {
+      const store = createGridStore({
+        initialCoordinatorUrl: 'http://127.0.0.1:8765'
+      });
+      await store.applyAuthToken('tok-abc');
+      expect(window.sessionStorage.getItem('tabgrid.authToken')).toBe('tok-abc');
+      expect(capturedUrls.some((u) => u.includes('/api/events?token=tok-abc'))).toBe(true);
+      expect(capturedAuthHeaders.some((h) => h === 'Bearer tok-abc')).toBe(true);
+
+      await store.applyAuthToken('');
+      expect(window.sessionStorage.getItem('tabgrid.authToken')).toBeNull();
+      await store.dispose();
+    } finally {
+      globalThis.EventSource = origEventSource;
+      globalThis.fetch = origFetch;
+      window.sessionStorage.removeItem('tabgrid.authToken');
+    }
+  });
+
+  it('wires skip link, #main-content, roving tabIndex, aria-selected rows, aria-controls radar, and no-workers demo hint', () => {
+    const app = render(() => <App />);
+    const skipLink = screen.getByRole('link', { name: 'Skip to main content' });
+    expect(skipLink).toHaveAttribute('href', '#main-content');
+    expect(app.container.querySelector('main#main-content')).toBeInTheDocument();
+
+    // Roving tabIndex on desktop tabs
+    const deviceTab = app.container.querySelector('#tab-device') as HTMLButtonElement;
+    const fleetTab = app.container.querySelector('#tab-fleet') as HTMLButtonElement;
+    expect(deviceTab).toHaveAttribute('tabindex', '0');
+    expect(fleetTab).toHaveAttribute('tabindex', '-1');
+    fireEvent.click(fleetTab);
+    expect(deviceTab).toHaveAttribute('tabindex', '-1');
+    expect(fleetTab).toHaveAttribute('tabindex', '0');
+    app.unmount();
+
+    // FleetPanel aria-controls on radar toggle & aria-selected on rows
+    const fleet = render(() => (
+      <FleetPanel workers={REMOTE_WORKERS} localWorkerId={null} connected={true} />
+    ));
+    const radarBtn = screen.getByRole('button', { name: /Topology Radar/i });
+    const controlsId = radarBtn.getAttribute('aria-controls');
+    expect(controlsId).toBeTruthy();
+    expect(fleet.container.querySelector(`#${CSS.escape(controlsId!)}`)).toBeInTheDocument();
+
+    const row = fleet.container.querySelector('tr[data-worker-id="worker-mac-1234"]') as HTMLElement;
+    expect(row).toHaveAttribute('aria-selected', 'false');
+    fireEvent.click(row);
+    expect(row).toHaveAttribute('aria-selected', 'true');
+    fleet.unmount();
+
+    // JobsPanel shows helpful hint when onlineWorkerCount === 0
+    render(() => (
+      <JobsPanel
+        jobs={[]}
+        onlineWorkerCount={0}
+        onLaunchDemo={vi.fn()}
+        onOpenEnqueueModal={vi.fn()}
+        onCancelJob={vi.fn()}
+        onFetchJobResults={vi.fn(async () => [])}
+      />
+    ));
+    expect(screen.getByText(/No online workers connected yet/i)).toBeInTheDocument();
   });
 });
