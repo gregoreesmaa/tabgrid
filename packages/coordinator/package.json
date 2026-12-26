@@ -1,0 +1,33 @@
+{
+  "name": "@tabgrid/coordinator",
+  "version": "0.1.0",
+  "description": "SQLite-backed HTTP/SSE task coordinator server for TabGrid.",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "tabgrid": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run tests",
+    "dev": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@tabgrid/engine": "*",
+    "@tabgrid/protocol": "*"
+  }
+}

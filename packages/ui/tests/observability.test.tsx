@@ -1,0 +1,363 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library';
+import { createSignal } from 'solid-js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { MetricsSnapshot } from '@tabgrid/protocol';
+import { MandelbrotMosaic } from '../src/components/MandelbrotMosaic';
+import {
+  ObservabilityPanel,
+  type MetricsRange
+} from '../src/components/ObservabilityPanel';
+import { ThroughputSparkline } from '../src/components/ThroughputSparkline';
+
+afterEach(() => {
+  cleanup();
+});
+
+function encodeRgbaBase64(width: number, height: number, r: number, g: number, b: number): string {
+  const bytes = new Uint8Array(width * height * 4);
+  for (let i = 0; i < bytes.length; i += 4) {
+    bytes[i] = r;
+    bytes[i + 1] = g;
+    bytes[i + 2] = b;
+    bytes[i + 3] = 255;
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i] ?? 0);
+  }
+  return btoa(binary);
+}
+
+const SAMPLE_METRICS: MetricsSnapshot = {
+  generatedAt: Date.now(),
+  since: Date.now() - 3_600_000,
+  until: Date.now(),
+  summary: {
+    totalExecutions: 20,
+    completed: 18,
+    failed: 1,
+    expired: 1,
+    successRate: 0.9,
+    totalComputeMs: 5400,
+    avgMs: 300,
+    p50Ms: 240,
+    p95Ms: 620,
+    tasksPerMin: 12.5
+  },
+  devices: [
+    {
+      workerId: 'w-mac',
+      workerName: 'MacBook-Pro',
+      platform: 'macos',
+      gpuRenderer: 'Apple M3 Max',
+      completed: 12,
+      failed: 0,
+      expired: 0,
+      successRate: 1,
+      totalComputeMs: 2800,
+      avgMs: 233,
+      p50Ms: 210,
+      p95Ms: 410,
+      minMs: 120,
+      maxMs: 480,
+      tasksPerMin: 8.2,
+      shareOfWorkPct: 66.7,
+      firstSeenAt: Date.now() - 3_000_000,
+      lastActiveAt: Date.now() - 5_000
+    },
+    {
+      workerId: 'w-win',
+      workerName: 'Desktop-4080S',
+      platform: 'windows',
+      gpuRenderer: 'NVIDIA RTX 4080 SUPER',
+      completed: 6,
+      failed: 1,
+      expired: 1,
+      successRate: 0.75,
+      totalComputeMs: 2600,
+      avgMs: 433,
+      p50Ms: 390,
+      p95Ms: 680,
+      minMs: 250,
+      maxMs: 700,
+      tasksPerMin: 4.3,
+      shareOfWorkPct: 33.3,
+      firstSeenAt: Date.now() - 2_000_000,
+      lastActiveAt: Date.now() - 15_000
+    }
+  ],
+  executors: [
+    {
+      executor: 'builtin-demo',
+      completed: 14,
+      failed: 1,
+      expired: 0,
+      avgMs: 260,
+      p95Ms: 520,
+      totalComputeMs: 3640
+    },
+    {
+      executor: 'webgpu-compute',
+      completed: 4,
+      failed: 0,
+      expired: 1,
+      avgMs: 440,
+      p95Ms: 680,
+      totalComputeMs: 1760
+    }
+  ],
+  timeline: [
+    {
+      bucketStart: Date.now() - 120_000,
+      bucketEnd: Date.now() - 60_000,
+      completed: 8,
+      failed: 0,
+      expired: 0,
+      avgDurationMs: 260,
+      totalComputeMs: 2080,
+      byWorker: { 'w-mac': 5, 'w-win': 3 }
+    },
+    {
+      bucketStart: Date.now() - 60_000,
+      bucketEnd: Date.now(),
+      completed: 10,
+      failed: 1,
+      expired: 1,
+      avgDurationMs: 332,
+      totalComputeMs: 3320,
+      byWorker: { 'w-mac': 7, 'w-win': 3 }
+    }
+  ],
+  recent: [
+    {
+      id: 2,
+      taskId: 't-2',
+      jobId: 'j-1',
+      taskKey: 'mandelbrot-1x0',
+      executor: 'builtin-demo',
+      workerId: 'w-mac',
+      workerName: 'MacBook-Pro',
+      platform: 'macos',
+      gpuRenderer: 'Apple M3 Max',
+      status: 'completed',
+      attempt: 1,
+      startedAt: Date.now() - 6_000,
+      finishedAt: Date.now() - 5_750,
+      durationMs: 250
+    },
+    {
+      id: 1,
+      taskId: 't-1',
+      jobId: 'j-1',
+      taskKey: 'matmul-0',
+      executor: 'webgpu-compute',
+      workerId: 'w-win',
+      workerName: 'Desktop-4080S',
+      platform: 'windows',
+      gpuRenderer: 'NVIDIA RTX 4080 SUPER',
+      status: 'failed',
+      attempt: 2,
+      startedAt: Date.now() - 12_000,
+      finishedAt: Date.now() - 11_500,
+      durationMs: 500,
+      error: 'GPU buffer timeout'
+    }
+  ]
+};
+
+describe('ThroughputSparkline', () => {
+  it('shows graceful flat-line empty state with fewer than 2 samples', () => {
+    render(() => <ThroughputSparkline samples={[]} label="Cluster Speed" />);
+    expect(screen.getByText('Cluster Speed')).toBeInTheDocument();
+    expect(screen.getByText('Waiting for telemetry')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /waiting for samples/i })).toBeInTheDocument();
+  });
+
+  it('renders SVG trend path and latest tabular readout for multiple samples', () => {
+    const now = Date.now();
+    const { container } = render(() => (
+      <ThroughputSparkline
+        height={64}
+        label="Live Rate"
+        samples={[
+          { timestamp: now - 20_000, tasksPerMin: 4, avgMs: 250, activeLanes: 1 },
+          { timestamp: now - 10_000, tasksPerMin: 9.5, avgMs: 180, activeLanes: 2 },
+          { timestamp: now, tasksPerMin: 14, avgMs: 150, activeLanes: 3 }
+        ]}
+      />
+    ));
+
+    expect(screen.getByText('Live Rate')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /latest 14\.0 tasks per minute/i })).toBeInTheDocument();
+    expect(container.querySelector('.tg-sparkline-line')).toBeInTheDocument();
+    expect(container.querySelector('.tg-sparkline-area')).toBeInTheDocument();
+    expect(screen.getByText(/Avg 150 ms \| 3 lanes/i)).toBeInTheDocument();
+  });
+});
+
+describe('MandelbrotMosaic', () => {
+  it('handles null getContext("2d") safely in jsdom and tracks tile badge', () => {
+    const tile0 = encodeRgbaBase64(4, 4, 56, 189, 248);
+    const tile1 = encodeRgbaBase64(4, 4, 52, 211, 153);
+
+    render(() => (
+      <MandelbrotMosaic
+        tilesX={2}
+        tilesY={2}
+        tiles={[
+          { tileX: 0, tileY: 0, width: 4, height: 4, previewRgbaBase64: tile0 },
+          { tileX: 1, tileY: 0, width: 4, height: 4, previewRgbaBase64: tile1 },
+          // Duplicate coordinate should not double-count.
+          { tileX: 0, tileY: 0, width: 4, height: 4, previewRgbaBase64: tile0 }
+        ]}
+      />
+    ));
+
+    expect(screen.getByText('2 / 4 tiles rendered')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /2 of 4 tiles rendered/i })).toBeInTheDocument();
+  });
+
+  it('draws decoded ImageData tiles when 2D canvas context is provided', () => {
+    const putImageData = vi.fn();
+    const fillRect = vi.fn();
+    const strokeRect = vi.fn();
+    const save = vi.fn();
+    const restore = vi.fn();
+    const setLineDash = vi.fn();
+    const createImageData = vi.fn((w: number, h: number) => ({
+      width: w,
+      height: h,
+      data: new Uint8ClampedArray(w * h * 4)
+    }));
+
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+      putImageData,
+      fillRect,
+      strokeRect,
+      save,
+      restore,
+      setLineDash,
+      createImageData,
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+    try {
+      render(() => (
+        <MandelbrotMosaic
+          tilesX={2}
+          tilesY={1}
+          tiles={[
+            {
+              tileX: 0,
+              tileY: 0,
+              width: 4,
+              height: 4,
+              previewRgbaBase64: encodeRgbaBase64(4, 4, 10, 20, 30)
+            },
+            {
+              tileX: 1,
+              tileY: 0,
+              width: 4,
+              height: 4,
+              previewRgbaBase64: '!!!invalid-base64!!!'
+            }
+          ]}
+        />
+      ));
+      expect(putImageData).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('1 / 2 tiles rendered')).toBeInTheDocument();
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+    }
+  });
+});
+
+describe('ObservabilityPanel', () => {
+  it('renders KPIs, stacked timeline with tooltip, leaderboard, executors, and filters ledger', () => {
+    const [range, setRange] = createSignal<MetricsRange>('1h');
+    const [selectedWorkerId, setSelectedWorkerId] = createSignal('');
+    const onRefresh = vi.fn();
+
+    const { container } = render(() => (
+      <ObservabilityPanel
+        metrics={SAMPLE_METRICS}
+        loading={false}
+        error={null}
+        range={range()}
+        onRangeChange={setRange}
+        onRefresh={onRefresh}
+        selectedWorkerId={selectedWorkerId()}
+        onSelectWorker={setSelectedWorkerId}
+      />
+    ));
+
+    // KPI strip
+    expect(screen.getByText('20')).toBeInTheDocument();
+    expect(screen.getByText(/90% success/i)).toBeInTheDocument();
+    expect(screen.getByText('5.40 s')).toBeInTheDocument();
+    expect(screen.getByText(/240 ms \/ 620 ms/i)).toBeInTheDocument();
+    expect(screen.getByText(/12\.5/)).toBeInTheDocument();
+
+    // Time range pills & refresh
+    fireEvent.click(screen.getByRole('button', { name: '24h' }));
+    expect(range()).toBe('24h');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    // Stacked SVG chart & hover tooltip
+    const hitTargets = container.querySelectorAll('.tg-obs-hit');
+    expect(hitTargets.length).toBe(2);
+    expect(container.querySelectorAll('.tg-obs-marker-failed').length).toBe(1);
+    expect(container.querySelectorAll('.tg-obs-marker-expired').length).toBe(1);
+    fireEvent.mouseEnter(hitTargets[1]!);
+    expect(screen.getByRole('status')).toHaveTextContent(/10 completed/i);
+    expect(screen.getByRole('status')).toHaveTextContent(/332 ms/i);
+
+    // Executor pills (all 4 canonical executors shown)
+    const executorSection = container.querySelector('.tg-obs-executors') as HTMLElement;
+    expect(within(executorSection).getByText('builtin-demo')).toBeInTheDocument();
+    expect(within(executorSection).getByText('js-module')).toBeInTheDocument();
+    expect(within(executorSection).getByText('wasm-kernel')).toBeInTheDocument();
+    expect(within(executorSection).getByText('webgpu-compute')).toBeInTheDocument();
+
+    // Ledger initially shows both executions
+    const ledger = container.querySelector('.tg-obs-ledger-table') as HTMLElement;
+    expect(within(ledger).getByText('mandelbrot-1x0')).toBeInTheDocument();
+    expect(within(ledger).getByText('matmul-0')).toBeInTheDocument();
+    expect(within(ledger).getByText('GPU buffer timeout')).toBeInTheDocument();
+
+    // Clicking a device row in leaderboard filters the execution ledger
+    const leaderboard = container.querySelector('.tg-obs-leaderboard') as HTMLElement;
+    fireEvent.click(within(leaderboard).getByText('MacBook-Pro'));
+    expect(selectedWorkerId()).toBe('w-mac');
+    expect(within(ledger).getByText('mandelbrot-1x0')).toBeInTheDocument();
+    expect(within(ledger).queryByText('matmul-0')).not.toBeInTheDocument();
+
+    // Clear filter restores all records
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filter' }));
+    expect(selectedWorkerId()).toBe('');
+    expect(within(ledger).getByText('matmul-0')).toBeInTheDocument();
+  });
+
+  it('shows error alert cleanly when error prop is provided', () => {
+    render(() => (
+      <ObservabilityPanel
+        metrics={null}
+        loading={false}
+        error="Coordinator unreachable"
+        range="1h"
+        onRangeChange={vi.fn()}
+        onRefresh={vi.fn()}
+        selectedWorkerId=""
+        onSelectWorker={vi.fn()}
+      />
+    ));
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Coordinator unreachable');
+  });
+});

@@ -1,0 +1,105 @@
+{
+  "name": "rism-pseudo-label-example",
+  "description": "Example decoupled batch pseudo-labeling job targeting heterogeneous WASM SIMD browser tabs with OPFS caching.",
+  "priority": 5,
+  "metadata": {
+    "pipeline": "rism-pseudo-label",
+    "batch": "example-3-folio"
+  },
+  "defaultRequirements": {
+    "wasmSimd": true,
+    "minCores": 4,
+    "minDiskBytes": 536870912
+  },
+  "defaultAssets": [
+    {
+      "id": "omr-model-wasm-int8",
+      "url": "http://coordinator.local:8765/assets/omr/models/uniomr-wasm-int8.onnx",
+      "sizeBytes": 147849216,
+      "cacheKey": "model:omr-wasm-int8-v1"
+    }
+  ],
+  "tasks": [
+    {
+      "key": "folio-0001-recto",
+      "executor": "js-module",
+      "entrypoint": "http://coordinator.local:8765/assets/omr/omr_task_module.js",
+      "maxAttempts": 3,
+      "timeoutMs": 300000,
+      "payload": {
+        "pageId": "folio-0001-recto",
+        "runtimeUrl": "http://coordinator.local:8765/assets/omr/v2_runtime.js",
+        "imageAssetId": "page-image",
+        "modelAssetId": "omr-model-wasm-int8",
+        "preferredBackend": "wasm",
+        "decodeFlags": {
+          "bar_kv_rewind": true,
+          "two_gear": true,
+          "uncertainty_calib": true,
+          "emit_musicxml": false
+        }
+      },
+      "assets": [
+        {
+          "id": "page-image",
+          "url": "http://coordinator.local:8765/assets/omr/pages/rism/folio-0001-recto.jpg",
+          "cacheKey": "page:folio-0001-recto"
+        }
+      ]
+    },
+    {
+      "key": "folio-0001-verso",
+      "executor": "js-module",
+      "entrypoint": "http://coordinator.local:8765/assets/omr/omr_task_module.js",
+      "maxAttempts": 3,
+      "timeoutMs": 300000,
+      "payload": {
+        "pageId": "folio-0001-verso",
+        "runtimeUrl": "http://coordinator.local:8765/assets/omr/v2_runtime.js",
+        "imageAssetId": "page-image",
+        "modelAssetId": "omr-model-wasm-int8",
+        "preferredBackend": "wasm",
+        "decodeFlags": {
+          "bar_kv_rewind": true,
+          "two_gear": true,
+          "uncertainty_calib": true,
+          "emit_musicxml": false
+        }
+      },
+      "assets": [
+        {
+          "id": "page-image",
+          "url": "http://coordinator.local:8765/assets/omr/pages/rism/folio-0001-verso.jpg",
+          "cacheKey": "page:folio-0001-verso"
+        }
+      ]
+    },
+    {
+      "key": "folio-0002-recto",
+      "executor": "js-module",
+      "entrypoint": "http://coordinator.local:8765/assets/omr/omr_task_module.js",
+      "maxAttempts": 3,
+      "timeoutMs": 300000,
+      "payload": {
+        "pageId": "folio-0002-recto",
+        "runtimeUrl": "http://coordinator.local:8765/assets/omr/v2_runtime.js",
+        "imageAssetId": "page-image",
+        "modelAssetId": "omr-model-wasm-int8",
+        "preferredBackend": "wasm",
+        "decodeFlags": {
+          "bar_kv_rewind": true,
+          "two_gear": true,
+          "uncertainty_calib": true,
+          "emit_musicxml": false
+        }
+      },
+      "assets": [
+        {
+          "id": "page-image",
+          "url": "http://coordinator.local:8765/assets/omr/pages/rism/folio-0002-recto.jpg",
+          "cacheKey": "page:folio-0002-recto"
+        }
+      ]
+    }
+  ]
+}

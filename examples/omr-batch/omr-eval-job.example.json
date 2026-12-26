@@ -1,0 +1,113 @@
+{
+  "name": "omr-northstar-eval-example",
+  "description": "Example decoupled OMR benchmark evaluation job using WebGPU INT4 workers and OPFS model caching.",
+  "priority": 10,
+  "metadata": {
+    "pipeline": "omr-eval",
+    "suite": "example-3-page"
+  },
+  "defaultRequirements": {
+    "webgpu": true,
+    "shaderF16": true,
+    "minGpuGflops": 500,
+    "minDiskBytes": 268435456,
+    "tags": ["gpu-eval"]
+  },
+  "defaultAssets": [
+    {
+      "id": "omr-model-webgpu-int4",
+      "url": "http://coordinator.local:8765/assets/omr/models/uniomr-webgpu-int4.onnx",
+      "sizeBytes": 90177536,
+      "cacheKey": "model:omr-webgpu-int4-v1"
+    }
+  ],
+  "tasks": [
+    {
+      "key": "eval-page-0001",
+      "executor": "js-module",
+      "entrypoint": "http://coordinator.local:8765/assets/omr/omr_task_module.js",
+      "maxAttempts": 3,
+      "timeoutMs": 180000,
+      "payload": {
+        "pageId": "eval-page-0001",
+        "runtimeUrl": "http://coordinator.local:8765/assets/omr/v2_runtime.js",
+        "ocrUrl": "http://coordinator.local:8765/assets/omr/ocr_bundle.js",
+        "wasmUrl": "http://coordinator.local:8765/assets/omr/serializer.wasm",
+        "imageAssetId": "page-image",
+        "modelAssetId": "omr-model-webgpu-int4",
+        "preferredBackend": "webgpu",
+        "decodeFlags": {
+          "bar_kv_rewind": true,
+          "two_gear": true,
+          "uncertainty_calib": true,
+          "emit_musicxml": false
+        }
+      },
+      "assets": [
+        {
+          "id": "page-image",
+          "url": "http://coordinator.local:8765/assets/omr/pages/eval/page-0001.png",
+          "cacheKey": "page:eval-page-0001"
+        }
+      ]
+    },
+    {
+      "key": "eval-page-0002",
+      "executor": "js-module",
+      "entrypoint": "http://coordinator.local:8765/assets/omr/omr_task_module.js",
+      "maxAttempts": 3,
+      "timeoutMs": 180000,
+      "payload": {
+        "pageId": "eval-page-0002",
+        "runtimeUrl": "http://coordinator.local:8765/assets/omr/v2_runtime.js",
+        "ocrUrl": "http://coordinator.local:8765/assets/omr/ocr_bundle.js",
+        "wasmUrl": "http://coordinator.local:8765/assets/omr/serializer.wasm",
+        "imageAssetId": "page-image",
+        "modelAssetId": "omr-model-webgpu-int4",
+        "preferredBackend": "webgpu",
+        "decodeFlags": {
+          "bar_kv_rewind": true,
+          "two_gear": true,
+          "uncertainty_calib": true,
+          "emit_musicxml": false
+        }
+      },
+      "assets": [
+        {
+          "id": "page-image",
+          "url": "http://coordinator.local:8765/assets/omr/pages/eval/page-0002.png",
+          "cacheKey": "page:eval-page-0002"
+        }
+      ]
+    },
+    {
+      "key": "eval-page-0003",
+      "executor": "js-module",
+      "entrypoint": "http://coordinator.local:8765/assets/omr/omr_task_module.js",
+      "maxAttempts": 3,
+      "timeoutMs": 180000,
+      "payload": {
+        "pageId": "eval-page-0003",
+        "runtimeUrl": "http://coordinator.local:8765/assets/omr/v2_runtime.js",
+        "ocrUrl": "http://coordinator.local:8765/assets/omr/ocr_bundle.js",
+        "wasmUrl": "http://coordinator.local:8765/assets/omr/serializer.wasm",
+        "imageAssetId": "page-image",
+        "modelAssetId": "omr-model-webgpu-int4",
+        "preferredBackend": "webgpu",
+        "decodeFlags": {
+          "bar_kv_rewind": true,
+          "two_gear": true,
+          "uncertainty_calib": true,
+          "emit_musicxml": false
+        }
+      },
+      "assets": [
+        {
+          "id": "page-image",
+          "url": "http://coordinator.local:8765/assets/omr/pages/eval/page-0003.png",
+          "cacheKey": "page:eval-page-0003"
+        }
+      ]
+    }
+  ]
+}

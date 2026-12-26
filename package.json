@@ -1,0 +1,30 @@
+{
+  "name": "tabgrid",
+  "version": "0.1.0",
+  "private": true,
+  "description": "General-purpose browser-tab distributed compute grid using WebGPU, WebAssembly, and OPFS.",
+  "type": "module",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "test": "vitest run packages/protocol packages/coordinator packages/engine examples && npm --workspace=@tabgrid/ui run test",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "dev:coordinator": "npm run dev --workspace=@tabgrid/coordinator",
+    "dev:ui": "npm run dev --workspace=@tabgrid/ui"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@vitest/coverage-v8": "^3.2.4",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

@@ -1,0 +1,30 @@
+services:
+  tabgrid:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tabgrid:latest
+    container_name: tabgrid
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      TABGRID_HOST: "0.0.0.0"
+      TABGRID_PORT: "8765"
+      TABGRID_DB: "/data/tabgrid.db"
+      TABGRID_ASSETS: "/data/assets"
+      TABGRID_UI: "/app/packages/ui/dist"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8765/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
