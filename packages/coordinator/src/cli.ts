@@ -27,6 +27,7 @@ export interface ParsedCliArgs {
 const BOOLEAN_FLAGS = new Set([
   'json',
   'help',
+  'wait',
   'require-webgpu',
   'require-f16',
   'require-wasm-simd',
@@ -814,6 +815,7 @@ Commands:
                      [--require-webgpu] [--require-f16] [--require-wasm-simd] [--require-npu]
                      [--min-cores N] [--min-ram N] [--min-buffer-bytes N] [--min-disk-bytes N]
                      [--min-cpu-gflops N] [--min-gpu-gflops N] [--tag <t>]
+                     [--wait] [--timeout 300] [--poll 1000]
   jobs               List all jobs
   status <jobId>     Inspect job status and tasks
   wait <jobId>       Wait until job completes, fails, or is cancelled
@@ -877,6 +879,50 @@ async function fetchJson<T>(
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForJobTerminal(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  jobId: string,
+  timeoutSec: number,
+  pollMs: number,
+  jsonMode: boolean,
+  io: CliIo
+): Promise<number> {
+  const deadline = Date.now() + timeoutSec * 1000;
+
+  while (true) {
+    const data = await fetchJson<{ job: JobRecord; tasks: TaskRecord[] }>(
+      fetchFn,
+      `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`
+    );
+
+    if (isTerminalJobStatus(data.job.status)) {
+      if (jsonMode) {
+        io.stdout(JSON.stringify(data));
+      } else {
+        io.stdout(
+          `Job ${data.job.id} finished with status "${data.job.status}" (done=${data.job.completedTasks}/${data.job.totalTasks}, failed=${data.job.failedTasks}).`
+        );
+      }
+      return data.job.status === 'completed' ? 0 : 1;
+    }
+
+    if (Date.now() >= deadline) {
+      if (jsonMode) {
+        io.stdout(JSON.stringify({ ...data, timedOut: true }));
+      } else {
+        io.stderr(
+          `Timed out after ${timeoutSec}s waiting for job ${jobId} (status: ${data.job.status}).`
+        );
+      }
+      return 1;
+    }
+
+    const remaining = Math.max(0, deadline - Date.now());
+    await sleep(Math.min(pollMs, remaining));
+  }
 }
 
 /**
@@ -1269,6 +1315,13 @@ export async function runCli(
       }
 
       case 'enqueue': {
+        const shouldWait = getBoolFlag(parsed.flags, 'wait');
+        const timeoutSec = getNumberFlag(parsed.flags, 'timeout') ?? 300;
+        const pollMs = getNumberFlag(parsed.flags, 'poll') ?? 1000;
+        if (shouldWait && (!Number.isFinite(pollMs) || pollMs < 10)) {
+          throw new Error('--poll must be a finite number >= 10');
+        }
+
         const target = parsed.positionals[0];
         let spec: JobSpec;
         if (target) {
@@ -1300,6 +1353,23 @@ export async function runCli(
             body: JSON.stringify(spec)
           }
         );
+
+        if (shouldWait) {
+          if (!jsonMode) {
+            io.stdout(
+              `Enqueued job ${created.job.id} (${created.job.name}) with ${created.tasks.length} task(s).`
+            );
+          }
+          return await waitForJobTerminal(
+            fetchFn,
+            baseUrl,
+            created.job.id,
+            timeoutSec,
+            pollMs,
+            jsonMode,
+            io
+          );
+        }
 
         if (jsonMode) {
           io.stdout(JSON.stringify(created));
@@ -1383,39 +1453,15 @@ export async function runCli(
         if (!Number.isFinite(pollMs) || pollMs < 10) {
           throw new Error('--poll must be a finite number >= 10');
         }
-        const deadline = Date.now() + timeoutSec * 1000;
-
-        while (true) {
-          const data = await fetchJson<{ job: JobRecord; tasks: TaskRecord[] }>(
-            fetchFn,
-            `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`
-          );
-
-          if (isTerminalJobStatus(data.job.status)) {
-            if (jsonMode) {
-              io.stdout(JSON.stringify(data));
-            } else {
-              io.stdout(
-                `Job ${data.job.id} finished with status "${data.job.status}" (done=${data.job.completedTasks}/${data.job.totalTasks}, failed=${data.job.failedTasks}).`
-              );
-            }
-            return data.job.status === 'completed' ? 0 : 1;
-          }
-
-          if (Date.now() >= deadline) {
-            if (jsonMode) {
-              io.stdout(JSON.stringify({ ...data, timedOut: true }));
-            } else {
-              io.stderr(
-                `Timed out after ${timeoutSec}s waiting for job ${jobId} (status: ${data.job.status}).`
-              );
-            }
-            return 1;
-          }
-
-          const remaining = Math.max(0, deadline - Date.now());
-          await sleep(Math.min(pollMs, remaining));
-        }
+        return await waitForJobTerminal(
+          fetchFn,
+          baseUrl,
+          jobId,
+          timeoutSec,
+          pollMs,
+          jsonMode,
+          io
+        );
       }
 
       case 'results': {

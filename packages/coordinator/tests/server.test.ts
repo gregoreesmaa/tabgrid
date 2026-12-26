@@ -722,6 +722,74 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
     expect(waitCancelled.code).toBe(1);
   });
 
+  it('blocks on tabgrid enqueue <job.json> --wait --json until completion', async () => {
+    const jobFile = path.join(tmpDir, 'wait-job.json');
+    await writeFile(
+      jobFile,
+      JSON.stringify({
+        name: 'enqueue-wait-job',
+        tasks: [{ executor: 'builtin-demo', payload: { n: 9 } }]
+      }),
+      'utf8'
+    );
+
+    const parsed = parseCliArgs(['enqueue', jobFile, '--url', baseUrl, '--wait', '--json']);
+    expect(parsed.flags.wait).toBe(true);
+    expect(parsed.flags.json).toBe(true);
+
+    const out: string[] = [];
+    const err: string[] = [];
+    let resolved = false;
+    const waitPromise = runCli(
+      ['enqueue', jobFile, '--url', baseUrl, '--wait', '--poll', '25', '--timeout', '5', '--json'],
+      {
+        stdout: (line) => out.push(line),
+        stderr: (line) => err.push(line),
+        readStdin: async () => ''
+      }
+    ).then((code) => {
+      resolved = true;
+      return code;
+    });
+
+    // Wait until the job is created and confirm enqueue --wait has not resolved early.
+    const deadline = Date.now() + 2_000;
+    let jobId: string | undefined;
+    while (!jobId && Date.now() < deadline) {
+      const jobs = store.listJobs();
+      jobId = jobs[0]?.id;
+      if (!jobId) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+    expect(jobId).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(resolved).toBe(false);
+
+    // Complete the task on a registered worker.
+    const w = store.registerWorker({ name: 'Wait Worker', capabilities: SAMPLE_CAPS });
+    const lease = store.claimTask(w.id);
+    expect(lease).toBeTruthy();
+    store.completeTask({
+      workerId: w.id,
+      leaseToken: lease!.leaseToken,
+      result: { done: 9 }
+    });
+
+    const exitCode = await waitPromise;
+    expect(exitCode).toBe(0);
+    expect(err).toEqual([]);
+    expect(out).toHaveLength(1);
+    const finalJson = JSON.parse(out[0]!) as {
+      job: { id: string; status: string; completedTasks: number };
+      tasks: Array<{ result: unknown }>;
+    };
+    expect(finalJson.job.id).toBe(jobId);
+    expect(finalJson.job.status).toBe('completed');
+    expect(finalJson.job.completedTasks).toBe(1);
+    expect(finalJson.tasks[0]?.result).toEqual({ done: 9 });
+  });
+
   it('serves zero-clone join endpoints (/join.mjs, /join.sh, /join.ps1) and executes standalone outside the repo', async () => {
     const shRes = await fetch(`${baseUrl}/join.sh`);
     expect(shRes.status).toBe(200);

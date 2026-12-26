@@ -51,4 +51,8 @@ export {
   type PrimeSieveResult,
 } from './builtin_demo.js';
 
-export { ExecutorRegistry, createDefaultRegistry } from './registry.js';
+export {
+  ExecutorRegistry,
+  createDefaultRegistry,
+  type DefaultRegistryOptions,
+} from './registry.js';

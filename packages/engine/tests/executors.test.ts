@@ -845,6 +845,47 @@ describe('JsModuleExecutor', () => {
     const task = makeTask('js-module', {}, { entrypoint: './empty.js' });
     await expect(badLoader.execute(makeContext(task).ctx)).rejects.toThrow(/run.*default/);
   });
+
+  it('resolves relative entrypoints against baseUrl and falls back to globalThis.location.href', async () => {
+    const loader = vi.fn(async (url: string) => ({
+      run: async () => ({ url }),
+    }));
+
+    const withBase = new JsModuleExecutor({
+      baseUrl: 'http://127.0.0.1:8765',
+      loader,
+    });
+    const relTask = makeTask('js-module', {}, { entrypoint: '/assets/exp_foo.mjs' });
+    const absTask = makeTask('js-module', {}, { entrypoint: 'https://cdn.example/mod.mjs' });
+
+    expect(await withBase.execute(makeContext(relTask).ctx)).toEqual({
+      url: 'http://127.0.0.1:8765/assets/exp_foo.mjs',
+    });
+    expect(await withBase.execute(makeContext(absTask).ctx)).toEqual({
+      url: 'https://cdn.example/mod.mjs',
+    });
+
+    const originalLocation = (globalThis as { location?: unknown }).location;
+    Object.defineProperty(globalThis, 'location', {
+      value: { href: 'https://browser.example:8443/worker' },
+      configurable: true,
+    });
+    try {
+      const browserExec = new JsModuleExecutor({ loader });
+      expect(await browserExec.execute(makeContext(relTask).ctx)).toEqual({
+        url: 'https://browser.example:8443/assets/exp_foo.mjs',
+      });
+    } finally {
+      if (originalLocation === undefined) {
+        delete (globalThis as { location?: unknown }).location;
+      } else {
+        Object.defineProperty(globalThis, 'location', {
+          value: originalLocation,
+          configurable: true,
+        });
+      }
+    }
+  });
 });
 
 describe('WebGpuComputeExecutor', () => {

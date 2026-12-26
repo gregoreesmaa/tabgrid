@@ -1,4 +1,5 @@
 import {
+  bytesToBase64,
   clampProgress,
   throwIfAborted,
   type ExecutorContext,
@@ -21,6 +22,8 @@ export type JsModuleLoader = (url: string) => Promise<JsModuleExports>;
 export interface JsModuleExecutorOptions {
   /** Custom module loader hook (useful for testing or sandboxed loading). */
   loader?: JsModuleLoader;
+  /** Base URL used to resolve relative module entrypoints (e.g. coordinator origin in Node). */
+  baseUrl?: string;
   /** Permit javascript data: URLs (disabled by default). */
   allowDataUrls?: boolean;
 }
@@ -122,9 +125,52 @@ export function validateModuleUrl(
   return url;
 }
 
-const defaultModuleLoader: JsModuleLoader = async (url: string) => {
+function isNodeRuntime(): boolean {
+  const g = globalThis as {
+    window?: unknown;
+    document?: unknown;
+    process?: { versions?: { node?: unknown } };
+  };
+  return (
+    g.window === undefined &&
+    g.document === undefined &&
+    typeof g.process?.versions?.node === 'string'
+  );
+}
+
+function resolveModuleUrl(validatedUrl: string, baseUrl?: string): string {
+  if (SCHEME_RE.test(validatedUrl)) {
+    return validatedUrl;
+  }
+  const explicitBase = baseUrl?.trim();
+  const locHref = (globalThis as { location?: { href?: unknown } }).location?.href;
+  const fallbackBase =
+    typeof locHref === 'string' && locHref.trim().length > 0 ? locHref.trim() : undefined;
+  const effectiveBase = explicitBase && explicitBase.length > 0 ? explicitBase : fallbackBase;
+  if (!effectiveBase) {
+    return validatedUrl;
+  }
+  return new URL(validatedUrl, effectiveBase).href;
+}
+
+async function loadDefaultModule(
+  url: string,
+  signal?: AbortSignal,
+): Promise<JsModuleExports> {
+  if (isNodeRuntime() && /^https?:\/\//i.test(url)) {
+    const res = await fetch(url, signal ? { signal } : undefined);
+    if (!res.ok) {
+      throw new Error(
+        `Failed to fetch js-module "${url}" (HTTP ${res.status} ${res.statusText})`,
+      );
+    }
+    const source = await res.text();
+    const encoded = bytesToBase64(new TextEncoder().encode(source));
+    const dataUrl = `data:text/javascript;base64,${encoded}`;
+    return (await import(/* @vite-ignore */ dataUrl)) as JsModuleExports;
+  }
   return (await import(/* @vite-ignore */ url)) as JsModuleExports;
-};
+}
 
 /**
  * Dynamically imports an ES module entrypoint and executes `mod.run(payload, ctx)`
@@ -132,11 +178,13 @@ const defaultModuleLoader: JsModuleLoader = async (url: string) => {
  */
 export class JsModuleExecutor implements TaskExecutor {
   readonly kind = 'js-module' as const;
-  private readonly loader: JsModuleLoader;
+  private readonly customLoader?: JsModuleLoader;
+  private readonly baseUrl?: string;
   private readonly allowDataUrls: boolean;
 
   constructor(options: JsModuleExecutorOptions = {}) {
-    this.loader = options.loader ?? defaultModuleLoader;
+    this.customLoader = options.loader;
+    this.baseUrl = options.baseUrl;
     this.allowDataUrls = options.allowDataUrls ?? false;
   }
 
@@ -151,13 +199,20 @@ export class JsModuleExecutor implements TaskExecutor {
     const validatedUrl = validateModuleUrl(entrypoint, {
       allowDataUrls: this.allowDataUrls,
     });
+    const resolvedCandidate = resolveModuleUrl(validatedUrl, this.baseUrl);
+    const resolvedUrl =
+      resolvedCandidate !== validatedUrl
+        ? validateModuleUrl(resolvedCandidate, { allowDataUrls: this.allowDataUrls })
+        : validatedUrl;
 
-    ctx.reportProgress(clampProgress(0.1), `Loading module ${validatedUrl}`);
-    const mod = await this.loader(validatedUrl);
+    ctx.reportProgress(clampProgress(0.1), `Loading module ${resolvedUrl}`);
+    const mod = this.customLoader
+      ? await this.customLoader(resolvedUrl)
+      : await loadDefaultModule(resolvedUrl, ctx.signal);
     throwIfAborted(ctx.signal);
 
     if (!mod || typeof mod !== 'object') {
-      throw new Error(`Loaded module "${validatedUrl}" did not return an object`);
+      throw new Error(`Loaded module "${resolvedUrl}" did not return an object`);
     }
 
     const entryFn =
@@ -169,7 +224,7 @@ export class JsModuleExecutor implements TaskExecutor {
 
     if (!entryFn) {
       throw new Error(
-        `Module "${validatedUrl}" must export a "run" or "default" function`,
+        `Module "${resolvedUrl}" must export a "run" or "default" function`,
       );
     }
 

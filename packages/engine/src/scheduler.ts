@@ -317,7 +317,8 @@ export class VolunteerNode {
 
   constructor(opts: VolunteerNodeOptions) {
     this.client = opts.client;
-    this.registry = opts.registry ?? createDefaultRegistry();
+    this.registry =
+      opts.registry ?? createDefaultRegistry({ baseUrl: this.client.getBaseUrl() });
     this.cache = opts.cache ?? new OpfsAssetCache();
     this.wakeLock = opts.wakeLock ?? new WakeLockManager();
     this.telemetry = opts.telemetry ?? new TelemetryTracker({ now: opts.now });

@@ -2,7 +2,7 @@
 import '@testing-library/jest-dom/vitest';
 import indexHtml from '../index.html?raw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { VolunteerNode } from '@tabgrid/engine';
+import { VolunteerNode, WakeLockManager } from '@tabgrid/engine';
 import type { ClusterSnapshot, DeviceCapabilities, GridEvent, WorkerRecord } from '@tabgrid/protocol';
 import { createGridStore } from '../src/state/gridStore';
 import {
@@ -12,8 +12,11 @@ import {
   buildCacheBustedUrl,
   consumeAutoResubscribeFlag,
   markReloadPending,
+  parseBundleAssetsFromHtml,
+  performSoftReload,
   shouldHandleReloadEvent,
-  stripCacheBustParam
+  stripCacheBustParam,
+  type TabgridRuntimeWindow
 } from '../src/utils/reload_control';
 
 const originalFetch = globalThis.fetch;
@@ -189,8 +192,13 @@ afterEach(() => {
   window.localStorage.clear();
   document.body.innerHTML = '';
   window.history.replaceState(null, '', '/');
-  delete (window as { __TABGRID_BOOT_OK__?: unknown }).__TABGRID_BOOT_OK__;
-  delete (window as { __TABGRID_BOOT_FAIL__?: unknown }).__TABGRID_BOOT_FAIL__;
+  const win = window as TabgridRuntimeWindow;
+  delete win.__TABGRID_BOOT_OK__;
+  delete win.__TABGRID_BOOT_FAIL__;
+  delete win.__TABGRID_APP_DISPOSE__;
+  delete win.__TABGRID_PERSISTENT_WAKELOCK__;
+  delete win.__TABGRID_SOFT_RELOAD_ACTIVE__;
+  document.head.innerHTML = '';
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -1405,5 +1413,365 @@ describe('index.html inline boot-failure self-healing watchdog', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     await flushAsync();
     expect(healthCalls2).toHaveLength(0);
+  });
+});
+
+describe('zero-navigation soft reload', () => {
+  it('parseBundleAssetsFromHtml extracts Vite module JS and CSS and rejects unsafe/cross-origin URLs', () => {
+    const html = `
+      <!doctype html>
+      <html>
+        <head>
+          <link rel="icon" href="/favicon.svg">
+          <link crossorigin href="/_ui/index-NEW.css" rel="stylesheet">
+          <link rel="stylesheet" href="/_ui/index-NEW.css">
+          <link rel="stylesheet" href="https://evil.example/bad.css">
+          <link rel="stylesheet" href="//evil.example/proto.css">
+          <link rel="stylesheet" href="javascript:alert(1)">
+          <link rel="stylesheet" href="http://127.0.0.1:8765/_ui/extra.css?v=2">
+          <script type="text/javascript" src="/legacy.js"></script>
+          <script type="module" src="https://evil.example/xss.js"></script>
+          <script type="module" src="javascript:alert(1)"></script>
+          <script type="module" src="//evil.example/proto.js"></script>
+          <script type="module" src="/\\evil.example/slash.js"></script>
+          <script crossorigin src="/_ui/index-NEW.js" type="module"></script>
+        </head>
+        <body><div id="root"></div></body>
+      </html>
+    `;
+
+    const parsed = parseBundleAssetsFromHtml(html, 'http://127.0.0.1:8765');
+    expect(parsed).toEqual({
+      scriptSrc: '/_ui/index-NEW.js',
+      cssHrefs: ['/_ui/index-NEW.css', '/_ui/extra.css?v=2']
+    });
+
+    expect(
+      parseBundleAssetsFromHtml(
+        '<script type="module" src="data:text/javascript,alert(1)"></script>',
+        'http://127.0.0.1:8765'
+      )
+    ).toEqual({ scriptSrc: null, cssHrefs: [] });
+
+    expect(
+      parseBundleAssetsFromHtml(
+        '<script type="module" src="https://attacker.test/_ui/index.js"></script>',
+        'http://127.0.0.1:8765'
+      )
+    ).toEqual({ scriptSrc: null, cssHrefs: [] });
+  });
+
+  it('performSoftReload fetches fresh HTML, swaps CSS, disposes old app, and imports cache-busted module', async () => {
+    const order: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      order.push('fetch');
+      expect(String(input)).toMatch(/^\/\?_v=\d+$/);
+      expect(init?.cache).toBe('no-store');
+      expect(init?.signal).toBeDefined();
+      return new Response(
+        '<html><head><script type="module" crossorigin src="/_ui/index-NEW.js"></script><link rel="stylesheet" crossorigin href="/_ui/index-NEW.css"></head></html>',
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+
+    const swapStylesheets = vi.fn(async (hrefs: string[]) => {
+      order.push(`css:${hrefs.join(',')}`);
+    });
+    const disposeCurrentApp = vi.fn(() => {
+      order.push('dispose');
+    });
+    const importModule = vi.fn(async (url: string) => {
+      order.push(`import:${url}`);
+    });
+
+    const ok = await performSoftReload({
+      currentHref: 'http://127.0.0.1:8765/?tab=device',
+      disposeCurrentApp,
+      fetchImpl,
+      swapStylesheets,
+      importModule
+    });
+
+    expect(ok).toBe(true);
+    expect(order[0]).toBe('fetch');
+    expect(order[1]).toBe('css:/_ui/index-NEW.css');
+    expect(order[2]).toBe('dispose');
+    expect(order[3]).toMatch(/^import:\/_ui\/index-NEW\.js\?_v=\d+$/);
+    expect(disposeCurrentApp).toHaveBeenCalledTimes(1);
+    expect(importModule).toHaveBeenCalledTimes(1);
+  });
+
+  it('performSoftReload default stylesheet swap appends data-tabgrid-css="1" and removes old CSS after load', async () => {
+    const oldLink = document.createElement('link');
+    oldLink.rel = 'stylesheet';
+    oldLink.href = '/_ui/index-OLD.css';
+    document.head.appendChild(oldLink);
+
+    const fetchImpl = vi.fn(async () =>
+      new Response(
+        '<html><head><script type="module" src="/_ui/index-NEW.js"></script><link rel="stylesheet" href="/_ui/index-NEW.css"></head></html>',
+        { status: 200 }
+      )
+    ) as unknown as typeof fetch;
+    const disposeCurrentApp = vi.fn();
+    const importModule = vi.fn(async () => {});
+
+    const reloadPromise = performSoftReload({
+      currentHref: 'http://127.0.0.1:8765/',
+      disposeCurrentApp,
+      fetchImpl,
+      importModule
+    });
+
+    await flushAsync();
+    const hotLink = document.head.querySelector<HTMLLinkElement>('link[data-tabgrid-css="1"]');
+    expect(hotLink).not.toBeNull();
+    expect(hotLink?.getAttribute('href')).toBe('/_ui/index-NEW.css');
+    // Old stylesheet remains until the new stylesheet finishes loading.
+    expect(document.head.contains(oldLink)).toBe(true);
+
+    hotLink!.dispatchEvent(new Event('load'));
+    expect(await reloadPromise).toBe(true);
+    expect(document.head.contains(oldLink)).toBe(false);
+    expect(document.head.contains(hotLink)).toBe(true);
+  });
+
+  it('performSoftReload returns false when fetch fails, script tag is missing, or import throws', async () => {
+    const disposeSpy = vi.fn();
+
+    // Fetch error.
+    expect(
+      await performSoftReload({
+        currentHref: 'http://127.0.0.1:8765/',
+        disposeCurrentApp: disposeSpy,
+        fetchImpl: vi.fn(async () => {
+          throw new TypeError('offline');
+        }) as unknown as typeof fetch,
+        importModule: vi.fn()
+      })
+    ).toBe(false);
+    expect(disposeSpy).not.toHaveBeenCalled();
+
+    // Non-OK HTTP status.
+    expect(
+      await performSoftReload({
+        currentHref: 'http://127.0.0.1:8765/',
+        disposeCurrentApp: disposeSpy,
+        fetchImpl: vi.fn(async () => new Response('err', { status: 503 })) as unknown as typeof fetch,
+        importModule: vi.fn()
+      })
+    ).toBe(false);
+    expect(disposeSpy).not.toHaveBeenCalled();
+
+    // Missing or cross-origin module script tag.
+    expect(
+      await performSoftReload({
+        currentHref: 'http://127.0.0.1:8765/',
+        disposeCurrentApp: disposeSpy,
+        fetchImpl: vi.fn(async () =>
+          new Response(
+            '<html><head><script type="module" src="https://evil.example/a.js"></script></head></html>',
+            { status: 200 }
+          )
+        ) as unknown as typeof fetch,
+        importModule: vi.fn()
+      })
+    ).toBe(false);
+    expect(disposeSpy).not.toHaveBeenCalled();
+
+    // Dynamic import throws.
+    expect(
+      await performSoftReload({
+        currentHref: 'http://127.0.0.1:8765/',
+        disposeCurrentApp: disposeSpy,
+        fetchImpl: vi.fn(async () =>
+          new Response(
+            '<html><head><script type="module" src="/_ui/index-NEW.js"></script></head></html>',
+            { status: 200 }
+          )
+        ) as unknown as typeof fetch,
+        swapStylesheets: vi.fn(async () => {}),
+        importModule: vi.fn(async () => {
+          throw new Error('chunk load failed');
+        })
+      })
+    ).toBe(false);
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('gridStore soft reloads in place without navigateTo, preserves persistent WakeLockManager, and falls back to hard reload on failure', async () => {
+    const sse = installMockEventSource();
+    const navigateTo = vi.fn();
+
+    const persistentWl = new WakeLockManager();
+    const wlEnableSpy = vi.spyOn(persistentWl, 'enable').mockResolvedValue(true);
+    const wlDisableSpy = vi.spyOn(persistentWl, 'disable').mockResolvedValue(undefined);
+    const wlIsActiveSpy = vi.spyOn(persistentWl, 'isActive').mockReturnValue(true);
+    const wlGetStateSpy = vi.spyOn(persistentWl, 'getState').mockReturnValue({
+      active: true,
+      needsGesture: false,
+      layers: { native: true, video: true, audio: false, webLock: true }
+    });
+    const win = window as TabgridRuntimeWindow;
+    win.__TABGRID_PERSISTENT_WAKELOCK__ = persistentWl;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    vi.spyOn(VolunteerNode.prototype, 'subscribe').mockResolvedValue(makeWorker('w-soft'));
+    const drainSpy = vi.spyOn(VolunteerNode.prototype, 'drainAndStop').mockImplementation(async function (this: VolunteerNode) {
+      // Simulate VolunteerNode calling wakeLock.disable() during drainAndStop().
+      await (this as unknown as { wakeLock: WakeLockManager }).wakeLock.disable();
+    });
+    vi.spyOn(VolunteerNode.prototype, 'getState').mockReturnValue('running');
+
+    let resolveSoftReloadDone!: () => void;
+    const softReloadDone = new Promise<void>((resolve) => {
+      resolveSoftReloadDone = resolve;
+    });
+    const softReload = vi.fn(async () => {
+      // Simulate main.tsx unmount calling store.dispose() while __TABGRID_SOFT_RELOAD_ACTIVE__ is set.
+      expect(win.__TABGRID_SOFT_RELOAD_ACTIVE__).toBe(true);
+      await store1.dispose();
+      resolveSoftReloadDone();
+      return true;
+    });
+
+    const store1 = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo,
+      softReload
+    });
+
+    await store1.init();
+    await flushAsync();
+    await store1.subscribe();
+    expect(store1.wakeLockActive()).toBe(true);
+
+    sse.emit({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { reason: 'hot-deploy' }
+    });
+    await softReloadDone;
+    await flushAsync();
+
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBe('1');
+    expect(drainSpy).toHaveBeenCalledTimes(1);
+    expect(softReload).toHaveBeenCalledTimes(1);
+    expect(navigateTo).not.toHaveBeenCalled();
+    expect(wlDisableSpy).not.toHaveBeenCalled();
+    expect(win.__TABGRID_PERSISTENT_WAKELOCK__).toBe(persistentWl);
+    expect(win.__TABGRID_SOFT_RELOAD_ACTIVE__).toBeUndefined();
+
+    // Newly mounted store reuses the exact same persistent WakeLockManager and sees active=true immediately.
+    const store2 = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo,
+      softReload: async () => false
+    });
+    expect(store2.wakeLockActive()).toBe(true);
+    await store2.init();
+    await flushAsync();
+    expect(store2.workerId()).toBe('w-soft');
+
+    // Soft reload failure immediately falls back to hard navigateTo with _v.
+    sse.emit({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { reason: 'broken-soft-reload' }
+    });
+    await flushAsync();
+    expect(navigateTo).toHaveBeenCalledTimes(1);
+    expect(new URL(String(navigateTo.mock.calls[0]?.[0])).searchParams.get('_v')).toMatch(/^\d+$/);
+
+    // Explicit Stop on a normal store disables the persistent WakeLockManager.
+    const store3 = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo: vi.fn()
+    });
+    await store3.stop();
+    expect(wlDisableSpy).toHaveBeenCalledTimes(1);
+    await store3.dispose();
+    expect(wlDisableSpy).toHaveBeenCalledTimes(2);
+
+    wlEnableSpy.mockRestore();
+    wlIsActiveSpy.mockRestore();
+    wlGetStateSpy.mockRestore();
+  });
+
+  it('gridStore triggers softReload automatically when __TABGRID_APP_DISPOSE__ exists and navigateTo is not overridden', async () => {
+    const sse = installMockEventSource();
+    const disposeAppSpy = vi.fn();
+    const win = window as TabgridRuntimeWindow;
+    win.__TABGRID_APP_DISPOSE__ = disposeAppSpy;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      if (url.startsWith('/?_v=')) {
+        // Missing script tag triggers false return cleanly in jsdom without hitting real network.
+        return new Response('<html><head></head></html>', { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const origLocation = window.location;
+    const replaceSpy = vi.fn();
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...origLocation,
+        href: origLocation.href,
+        origin: origLocation.origin,
+        pathname: origLocation.pathname,
+        search: origLocation.search,
+        hash: origLocation.hash,
+        replace: replaceSpy
+      }
+    });
+
+    let store: ReturnType<typeof createGridStore> | undefined;
+    try {
+      store = createGridStore({
+        initialCoordinatorUrl: 'http://127.0.0.1:8765',
+        initialCapabilities: SAMPLE_CAPS
+      });
+
+      await store.init();
+      await flushAsync();
+
+      sse.emit({
+        type: 'worker.reload',
+        timestamp: Date.now(),
+        data: { reason: 'default-soft-reload' }
+      });
+      await flushAsync(20);
+
+      // Tried fetching /?_v=..., saw missing scriptSrc, returned false, fell back to location.replace.
+      expect(
+        (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.some(([u]) =>
+          String(u).startsWith('/?_v=')
+        )
+      ).toBe(true);
+      expect(disposeAppSpy).not.toHaveBeenCalled();
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(String(replaceSpy.mock.calls[0]?.[0])).toMatch(/[?&]_v=\d+/);
+    } finally {
+      await store?.dispose();
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: origLocation
+      });
+    }
   });
 });

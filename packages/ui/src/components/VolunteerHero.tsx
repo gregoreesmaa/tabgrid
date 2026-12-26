@@ -1163,6 +1163,37 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                           </strong>
                         </span>
                       </Show>
+                      <Show
+                        when={
+                          typeof tel().batteryLevel === 'number' &&
+                          Number.isFinite(tel().batteryLevel) &&
+                          tel().batteryLevel! >= 0 &&
+                          tel().batteryLevel! <= 1
+                        }
+                      >
+                        <span
+                          class="inline-flex items-center gap-1.5"
+                          data-testid="hero-battery"
+                          data-battery-low={
+                            tel().batteryLevel! < 0.25 && tel().batteryCharging !== true
+                              ? 'true'
+                              : undefined
+                          }
+                        >
+                          <span class="text-dim">Battery</span>
+                          <strong
+                            class={`font-semibold ${
+                              tel().batteryLevel! < 0.25 && tel().batteryCharging !== true
+                                ? 'text-amber-300 light:text-amber-700'
+                                : 'text-ink'
+                            }`}
+                          >
+                            {tel().batteryCharging === true
+                              ? `\u26a1 ${Math.round(tel().batteryLevel! * 100)}%`
+                              : `${Math.round(tel().batteryLevel! * 100)}%`}
+                          </strong>
+                        </span>
+                      </Show>
                     </>
                   );
                 }}

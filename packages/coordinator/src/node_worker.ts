@@ -1,5 +1,8 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
 import os from 'node:os';
+import path from 'node:path';
 import type {
   DeviceCapabilities,
   RunnerPerformanceTelemetry,
@@ -93,6 +96,179 @@ export interface ProbeNodeCapabilitiesOptions {
   loadOnnxRuntime?: () => Promise<OnnxRuntimeNodeModule | null>;
 }
 
+export interface HostBatteryReading {
+  batteryLevel: number;
+  batteryCharging?: boolean;
+}
+
+export interface ReadHostBatteryOptions {
+  platform?: string;
+  powerSupplyDir?: string;
+  runPmset?: () => Promise<string>;
+  forceRefresh?: boolean;
+  now?: number;
+  cacheTtlMs?: number;
+}
+
+const HOST_BATTERY_CACHE_TTL_MS = 30_000;
+let hostBatteryCache: { expiresAt: number; value: HostBatteryReading | undefined } | null = null;
+let hostBatteryInFlight: Promise<HostBatteryReading | undefined> | null = null;
+
+/**
+ * Parses Linux sysfs `/sys/class/power_supply/BAT*` capacity and status files.
+ */
+export function parseLinuxBattery(
+  capacityRaw: string,
+  statusRaw?: string
+): HostBatteryReading | undefined {
+  const trimmed = capacityRaw.trim();
+  if (!/^\d{1,3}$/.test(trimmed)) {
+    return undefined;
+  }
+  const pct = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+    return undefined;
+  }
+  const reading: HostBatteryReading = {
+    batteryLevel: Math.round(pct) / 100
+  };
+  const status = statusRaw?.trim().toLowerCase();
+  if (status === 'charging' || status === 'full') {
+    reading.batteryCharging = true;
+  } else if (status === 'discharging') {
+    reading.batteryCharging = false;
+  }
+  return reading;
+}
+
+/**
+ * Parses macOS `pmset -g batt` output.
+ */
+export function parseDarwinBattery(output: string): HostBatteryReading | undefined {
+  const match = /(\d{1,3})%/.exec(output);
+  if (!match) {
+    return undefined;
+  }
+  const pct = Number.parseInt(match[1]!, 10);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+    return undefined;
+  }
+  const reading: HostBatteryReading = {
+    batteryLevel: Math.round(pct) / 100
+  };
+  if (/\bdischarging\b/i.test(output)) {
+    reading.batteryCharging = false;
+  } else if (
+    /\b(charging|charged|finishing charge)\b/i.test(output) ||
+    /\bAC Power\b/i.test(output)
+  ) {
+    reading.batteryCharging = true;
+  } else if (/\bBattery Power\b/i.test(output)) {
+    reading.batteryCharging = false;
+  }
+  return reading;
+}
+
+function execPmsetBattery(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'pmset',
+      ['-g', 'batt'],
+      { timeout: 1_000, windowsHide: true },
+      (err, stdout) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve(stdout);
+      }
+    );
+  });
+}
+
+async function readLinuxBattery(powerSupplyDir: string): Promise<HostBatteryReading | undefined> {
+  try {
+    const entries = await readdir(powerSupplyDir);
+    const batEntry = entries.find((entry) => /^BAT/i.test(entry));
+    if (!batEntry) {
+      return undefined;
+    }
+    const batDir = path.join(powerSupplyDir, batEntry);
+    const capacityRaw = await readFile(path.join(batDir, 'capacity'), 'utf8');
+    let statusRaw: string | undefined;
+    try {
+      statusRaw = await readFile(path.join(batDir, 'status'), 'utf8');
+    } catch {
+      statusRaw = undefined;
+    }
+    return parseLinuxBattery(capacityRaw, statusRaw);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Reads host OS battery level and charging status without blocking the event loop.
+ * Results (including `undefined` for battery-less desktops/servers) are cached for 30s.
+ */
+export async function readHostBattery(
+  opts: ReadHostBatteryOptions = {}
+): Promise<HostBatteryReading | undefined> {
+  const usesCustomSource =
+    opts.platform !== undefined ||
+    opts.powerSupplyDir !== undefined ||
+    opts.runPmset !== undefined;
+  const now = opts.now ?? Date.now();
+  const ttlMs = opts.cacheTtlMs ?? HOST_BATTERY_CACHE_TTL_MS;
+
+  if (!usesCustomSource && !opts.forceRefresh && hostBatteryCache && now < hostBatteryCache.expiresAt) {
+    return hostBatteryCache.value ? { ...hostBatteryCache.value } : undefined;
+  }
+
+  if (!usesCustomSource && !opts.forceRefresh && hostBatteryInFlight) {
+    const value = await hostBatteryInFlight;
+    return value ? { ...value } : undefined;
+  }
+
+  const probe = async (): Promise<HostBatteryReading | undefined> => {
+    const platform = opts.platform ?? os.platform();
+    if (platform === 'linux') {
+      return readLinuxBattery(opts.powerSupplyDir ?? '/sys/class/power_supply');
+    }
+    if (platform === 'darwin') {
+      try {
+        const runPmset = opts.runPmset ?? execPmsetBattery;
+        const output = await runPmset();
+        return parseDarwinBattery(output);
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  };
+
+  if (usesCustomSource) {
+    return probe();
+  }
+
+  const promise = probe().then((value) => {
+    hostBatteryCache = { expiresAt: (opts.now ?? Date.now()) + ttlMs, value };
+    hostBatteryInFlight = null;
+    return value;
+  });
+  hostBatteryInFlight = promise;
+  const value = await promise;
+  return value ? { ...value } : undefined;
+}
+
+/**
+ * Clears the cached host battery reading (for deterministic tests).
+ */
+export function resetHostBatteryCache(): void {
+  hostBatteryCache = null;
+  hostBatteryInFlight = null;
+}
+
 export interface TerminalWorkerOptions {
   url: string;
   name?: string;
@@ -116,6 +292,8 @@ export interface TerminalWorkerOptions {
   loadWebGpu?: () => Promise<NodeWebGpuModule | null>;
   /** Optional loader override for native ONNX Runtime (`onnxruntime-node`). */
   loadOnnxRuntime?: () => Promise<OnnxRuntimeNodeModule | null>;
+  /** Optional battery sampler override for tests. */
+  readBattery?: () => Promise<HostBatteryReading | undefined>;
 }
 
 export interface CliDiagnosticReport {
@@ -300,6 +478,9 @@ function formatTelemetryLine(t: RunnerPerformanceTelemetry): string {
   }
   if (t.cpuLoadPct !== undefined) {
     parts.push(`cpu=${t.cpuLoadPct.toFixed(0)}%`);
+  }
+  if (typeof t.batteryLevel === 'number' && Number.isFinite(t.batteryLevel)) {
+    parts.push(`bat=${Math.round(t.batteryLevel * 100)}%${t.batteryCharging ? '+' : ''}`);
   }
   return `[${formatTimeStamp(t.sampledAt)}] [STAT] Telemetry: ${parts.join(' ')}`;
 }
@@ -899,7 +1080,28 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
   }
 
   const client = new GridClient(normalizedUrl);
-  const registry = createDefaultRegistry();
+  const batteryReader = opts.readBattery ?? readHostBattery;
+  const origHeartbeat = client.heartbeat.bind(client);
+  client.heartbeat = async (workerId, body = {}) => {
+    if (body.telemetry) {
+      const battery = await batteryReader().catch(() => undefined);
+      if (battery) {
+        const enrichedTelemetry: RunnerPerformanceTelemetry = {
+          ...body.telemetry,
+          ...(body.telemetry.batteryLevel === undefined
+            ? { batteryLevel: battery.batteryLevel }
+            : {}),
+          ...(body.telemetry.batteryCharging === undefined &&
+          battery.batteryCharging !== undefined
+            ? { batteryCharging: battery.batteryCharging }
+            : {})
+        };
+        return origHeartbeat(workerId, { ...body, telemetry: enrichedTelemetry });
+      }
+    }
+    return origHeartbeat(workerId, body);
+  };
+  const registry = createDefaultRegistry({ baseUrl: normalizedUrl });
   let registeredNativeOrt: OnnxRuntimeNodeModule | null = null;
   let registeredNativeGpu: GpuLike | null = null;
 

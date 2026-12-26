@@ -29,12 +29,18 @@ export class ExecutorRegistry {
   }
 }
 
+export interface DefaultRegistryOptions {
+  baseUrl?: string;
+}
+
 /**
  * Creates a registry pre-populated with all built-in TabGrid executors.
  */
-export function createDefaultRegistry(): ExecutorRegistry {
+export function createDefaultRegistry(
+  options: DefaultRegistryOptions = {},
+): ExecutorRegistry {
   return new ExecutorRegistry()
-    .register(new JsModuleExecutor())
+    .register(new JsModuleExecutor({ baseUrl: options.baseUrl }))
     .register(new WasmKernelExecutor())
     .register(new WebGpuComputeExecutor())
     .register(new BuiltinDemoExecutor());

@@ -1,3 +1,4 @@
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,9 +18,13 @@ import {
 import {
   detectOnnxExecutionProviders,
   OnnxRuntimeNodeExecutor,
+  parseDarwinBattery,
+  parseLinuxBattery,
   probeNodeCapabilities,
   probeNodeCapabilitiesAsync,
+  readHostBattery,
   reportCliDiagnostic,
+  resetHostBatteryCache,
   runTerminalWorker,
   type OnnxRuntimeNodeModule
 } from '../src/node_worker.js';
@@ -1337,5 +1342,184 @@ describe('Unified diagnostics backend, CLI errors, and terminal worker reporting
     await expect(
       execMask.execute(baseCtx(new AbortController().signal, async () => new ArrayBuffer(4)))
     ).rejects.toThrow(/original run failure/);
+  });
+
+  it('executes relative /assets/*.mjs and absolute http:// js-module tasks over HTTP in Node', async () => {
+    const assetsDir = await mkdtemp(path.join(os.tmpdir(), 'tabgrid-node-jsmod-'));
+    const store = new GridStore(':memory:');
+    const server = createCoordinatorServer({
+      store,
+      assetsDir,
+      reaperIntervalMs: 0
+    });
+    const url = await server.start(0, '127.0.0.1');
+    const controller = new AbortController();
+
+    try {
+      await writeFile(
+        path.join(assetsDir, 'test_mod.mjs'),
+        `// UTF-8 comment check: café\nexport function run(payload) { return { sum: payload.a + payload.b, label: 'café' }; }\n`,
+        'utf8'
+      );
+
+      const admin = new GridClient(url);
+      const created = await admin.createJob({
+        name: 'node-js-module-http',
+        tasks: [
+          {
+            key: 'rel-mod',
+            executor: 'js-module',
+            entrypoint: '/assets/test_mod.mjs',
+            payload: { a: 17, b: 25 },
+            requirements: { tags: ['node-cli'] }
+          },
+          {
+            key: 'abs-mod',
+            executor: 'js-module',
+            entrypoint: `${url}/assets/test_mod.mjs`,
+            payload: { a: 10, b: 5 },
+            requirements: { tags: ['node-cli'] }
+          }
+        ]
+      });
+
+      const workerPromise = runTerminalWorker({
+        url,
+        workerId: 'term-jsmod-1',
+        name: 'tower-cpu',
+        runBenchmark: false,
+        json: true,
+        signal: controller.signal,
+        pollMinBackoffMs: 20,
+        pollMaxBackoffMs: 50,
+        stdout: () => {}
+      });
+
+      const finished = await waitForJobTerminal(url, created.job.id);
+      expect(finished.job.status).toBe('completed');
+      const relTask = finished.tasks.find((t) => t.key === 'rel-mod');
+      const absTask = finished.tasks.find((t) => t.key === 'abs-mod');
+      expect(relTask?.result).toEqual({ sum: 42, label: 'café' });
+      expect(absTask?.result).toEqual({ sum: 15, label: 'café' });
+
+      controller.abort();
+      await workerPromise;
+    } finally {
+      controller.abort();
+      await server.stop();
+      store.close();
+      await rm(assetsDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('host battery telemetry', () => {
+  it('parses Linux sysfs and macOS pmset battery outputs accurately', () => {
+    expect(parseLinuxBattery('84\n', 'Charging\n')).toEqual({
+      batteryLevel: 0.84,
+      batteryCharging: true
+    });
+    expect(parseLinuxBattery('100', 'Full')).toEqual({
+      batteryLevel: 1,
+      batteryCharging: true
+    });
+    expect(parseLinuxBattery('19', 'Discharging')).toEqual({
+      batteryLevel: 0.19,
+      batteryCharging: false
+    });
+    expect(parseLinuxBattery('55', 'Unknown')).toEqual({ batteryLevel: 0.55 });
+    expect(parseLinuxBattery('101', 'Charging')).toBeUndefined();
+    expect(parseLinuxBattery('nope', 'Charging')).toBeUndefined();
+
+    expect(
+      parseDarwinBattery(
+        "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t84%; charging; 0:42 remaining present: true"
+      )
+    ).toEqual({ batteryLevel: 0.84, batteryCharging: true });
+    expect(
+      parseDarwinBattery(
+        "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t62%; discharging; 3:10 remaining present: true"
+      )
+    ).toEqual({ batteryLevel: 0.62, batteryCharging: false });
+    expect(
+      parseDarwinBattery("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining")
+    ).toEqual({ batteryLevel: 1, batteryCharging: true });
+    expect(parseDarwinBattery("Now drawing from 'AC Power'")).toBeUndefined();
+  });
+
+  it('reads Linux BAT* directories, handles missing batteries and pmset failures, and sends battery in terminal worker heartbeats', async () => {
+    resetHostBatteryCache();
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tabgrid-bat-'));
+    try {
+      // Desktop/server with no BAT* directory returns undefined.
+      await mkdir(path.join(tmpDir, 'AC'));
+      expect(await readHostBattery({ platform: 'linux', powerSupplyDir: tmpDir })).toBeUndefined();
+
+      // Steam Deck / laptop BAT1 entry returns parsed reading.
+      const batDir = path.join(tmpDir, 'BAT1');
+      await mkdir(batDir);
+      await writeFile(path.join(batDir, 'capacity'), '73\n', 'utf8');
+      await writeFile(path.join(batDir, 'status'), 'Discharging\n', 'utf8');
+      expect(await readHostBattery({ platform: 'linux', powerSupplyDir: tmpDir })).toEqual({
+        batteryLevel: 0.73,
+        batteryCharging: false
+      });
+
+      // macOS pmset success and error handling.
+      expect(
+        await readHostBattery({
+          platform: 'darwin',
+          runPmset: async () =>
+            "Now drawing from 'AC Power'\n -InternalBattery-0 (id=9)\t90%; charging; 0:15 remaining"
+        })
+      ).toEqual({ batteryLevel: 0.9, batteryCharging: true });
+      expect(
+        await readHostBattery({
+          platform: 'darwin',
+          runPmset: async () => {
+            throw new Error('pmset timed out');
+          }
+        })
+      ).toBeUndefined();
+
+      // Unsupported desktop platform returns undefined.
+      expect(await readHostBattery({ platform: 'win32' })).toBeUndefined();
+
+      // Verify terminal worker forwards readBattery() fields inside heartbeat telemetry.
+      const harness = await createHarness();
+      const controller = new AbortController();
+      const workerPromise = runTerminalWorker({
+        url: harness.url,
+        workerId: 'term-bat-1',
+        name: 'steam-deck-cli',
+        runBenchmark: false,
+        json: true,
+        heartbeatIntervalMs: 40,
+        pollMinBackoffMs: 25,
+        pollMaxBackoffMs: 50,
+        signal: controller.signal,
+        readBattery: async () => ({ batteryLevel: 0.62, batteryCharging: false }),
+        stdout: () => {}
+      });
+
+      const deadline = Date.now() + 5_000;
+      let workerTelemetry = harness.store.getWorker('term-bat-1')?.telemetry;
+      while (workerTelemetry?.batteryLevel === undefined) {
+        if (Date.now() >= deadline) {
+          throw new Error('Timed out waiting for battery telemetry heartbeat');
+        }
+        await sleep(25);
+        workerTelemetry = harness.store.getWorker('term-bat-1')?.telemetry;
+      }
+
+      expect(workerTelemetry.batteryLevel).toBe(0.62);
+      expect(workerTelemetry.batteryCharging).toBe(false);
+
+      controller.abort();
+      await workerPromise;
+    } finally {
+      resetHostBatteryCache();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

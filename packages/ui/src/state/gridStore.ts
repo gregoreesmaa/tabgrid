@@ -6,7 +6,8 @@ import {
   probeCapabilities,
   type ActivityEntry as EngineActivityEntry,
   type TelemetrySample,
-  type VolunteerNodeSnapshot
+  type VolunteerNodeSnapshot,
+  type WakeLockState
 } from '@tabgrid/engine';
 import type {
   ClusterSnapshot,
@@ -43,8 +44,10 @@ import {
   buildCacheBustedUrl,
   consumeAutoResubscribeFlag,
   markReloadPending,
+  performSoftReload,
   shouldHandleReloadEvent,
-  stripCacheBustParam
+  stripCacheBustParam,
+  type TabgridRuntimeWindow
 } from '../utils/reload_control';
 
 export type MetricsRange = '1h' | '24h' | '7d' | 'all';
@@ -244,6 +247,7 @@ export interface GridStoreOptions {
   initialTheme?: ThemeMode;
   autoInit?: boolean;
   navigateTo?: (url: string) => void;
+  softReload?: () => Promise<boolean>;
   reloadDrainTimeoutMs?: number;
 }
 
@@ -251,16 +255,48 @@ const DEFAULT_RELOAD_DRAIN_TIMEOUT_MS = 3_000;
 const STUCK_HEALTH_POLL_INTERVAL_MS = 10_000;
 const SUBSCRIBE_STUCK_TIMEOUT_MS = 20_000;
 
-interface TabgridBootWindow extends Window {
-  __TABGRID_BOOT_OK__?: (buildVersion?: string) => void;
-  __TABGRID_BOOT_FAIL__?: (phase: string, message: string, stack?: string) => void;
+function getRuntimeWindow(): TabgridRuntimeWindow | null {
+  return typeof window !== 'undefined' ? (window as TabgridRuntimeWindow) : null;
+}
+
+function getOrCreatePersistentWakeLockManager(): WakeLockManager {
+  const win = getRuntimeWindow();
+  if (win) {
+    const existing = win.__TABGRID_PERSISTENT_WAKELOCK__;
+    if (existing instanceof WakeLockManager) {
+      return existing;
+    }
+    const created = new WakeLockManager();
+    win.__TABGRID_PERSISTENT_WAKELOCK__ = created;
+    return created;
+  }
+  return new WakeLockManager();
+}
+
+function isSoftReloadActive(): boolean {
+  return Boolean(getRuntimeWindow()?.__TABGRID_SOFT_RELOAD_ACTIVE__);
+}
+
+function setSoftReloadActive(active: boolean): void {
+  const win = getRuntimeWindow();
+  if (!win) {
+    return;
+  }
+  if (active) {
+    win.__TABGRID_SOFT_RELOAD_ACTIVE__ = true;
+  } else {
+    delete win.__TABGRID_SOFT_RELOAD_ACTIVE__;
+  }
+}
+
+function getAppDispose(): (() => void) | undefined {
+  const fn = getRuntimeWindow()?.__TABGRID_APP_DISPOSE__;
+  return typeof fn === 'function' ? fn : undefined;
 }
 
 function callBootOk(buildVersion?: string): void {
   try {
-    if (typeof window !== 'undefined') {
-      (window as TabgridBootWindow).__TABGRID_BOOT_OK__?.(buildVersion);
-    }
+    getRuntimeWindow()?.__TABGRID_BOOT_OK__?.(buildVersion);
   } catch {
     // Ignore watchdog hook errors.
   }
@@ -268,9 +304,7 @@ function callBootOk(buildVersion?: string): void {
 
 function callBootFail(phase: string, message: string, stack?: string): void {
   try {
-    if (typeof window !== 'undefined') {
-      (window as TabgridBootWindow).__TABGRID_BOOT_FAIL__?.(phase, message, stack);
-    }
+    getRuntimeWindow()?.__TABGRID_BOOT_FAIL__?.(phase, message, stack);
   } catch {
     // Ignore watchdog hook errors.
   }
@@ -302,9 +336,16 @@ export function createGridStore(options: GridStoreOptions = {}) {
     safeStorageGet(STORAGE_KEY_NAME) ?? ''
   );
   const [concurrency, setConcurrencySignal] = createSignal(initialConcurrency);
+  const wakeLockManager = getOrCreatePersistentWakeLockManager();
+  const initialWakeLockState: WakeLockState =
+    typeof wakeLockManager.getState === 'function'
+      ? wakeLockManager.getState()
+      : { active: wakeLockManager.isActive(), needsGesture: false };
   const [wakeLockEnabled, setWakeLockEnabledSignal] = createSignal(true);
-  const [wakeLockActive, setWakeLockActive] = createSignal(false);
-  const [wakeLockNeedsGesture, setWakeLockNeedsGesture] = createSignal(false);
+  const [wakeLockActive, setWakeLockActive] = createSignal(initialWakeLockState.active);
+  const [wakeLockNeedsGesture, setWakeLockNeedsGesture] = createSignal(
+    initialWakeLockState.needsGesture
+  );
   const [tagsInput, setTagsInputSignal] = createSignal(
     safeStorageGet(STORAGE_KEY_TAGS) ?? ''
   );
@@ -343,7 +384,46 @@ export function createGridStore(options: GridStoreOptions = {}) {
   const [toasts, setToasts] = createSignal<ToastItem[]>([]);
   const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  const wakeLockManager = new WakeLockManager();
+  let preservingWakeLockForSoftReload = false;
+  const wakeLockUnsubs: Array<() => void> = [];
+
+  function shouldPreserveWakeLock(): boolean {
+    return preservingWakeLockForSoftReload || isSoftReloadActive();
+  }
+
+  const nodeWakeLock = {
+    enable: () => wakeLockManager.enable(),
+    disable: () => {
+      if (shouldPreserveWakeLock()) {
+        return Promise.resolve();
+      }
+      return wakeLockManager.disable();
+    },
+    isActive: () => wakeLockManager.isActive(),
+    getNeedsGesture: () =>
+      typeof wakeLockManager.getNeedsGesture === 'function'
+        ? wakeLockManager.getNeedsGesture()
+        : false,
+    getState: (): WakeLockState =>
+      typeof wakeLockManager.getState === 'function'
+        ? wakeLockManager.getState()
+        : { active: wakeLockManager.isActive(), needsGesture: false },
+    onStateChange: (listener: (state: WakeLockState) => void) => {
+      if (typeof wakeLockManager.onStateChange !== 'function') {
+        return () => {};
+      }
+      const unsub = wakeLockManager.onStateChange(listener);
+      wakeLockUnsubs.push(unsub);
+      return () => {
+        const idx = wakeLockUnsubs.indexOf(unsub);
+        if (idx >= 0) {
+          wakeLockUnsubs.splice(idx, 1);
+        }
+        unsub();
+      };
+    }
+  } as unknown as WakeLockManager;
+
   let client = new GridClient(initialUrl);
   let node: ExtendedVolunteerNode | null = null;
   let drainingNode: ExtendedVolunteerNode | null = null;
@@ -737,6 +817,15 @@ export function createGridStore(options: GridStoreOptions = {}) {
         (status !== 'idle' && status !== 'error') ||
         (Boolean(node) && nodeState !== 'idle' && nodeState !== 'error'));
 
+    const shouldTrySoftReload =
+      typeof options.softReload === 'function' ||
+      (!options.navigateTo && typeof getAppDispose() === 'function');
+    const preserveWakeLockForReload = shouldTrySoftReload && wasSubscribed;
+    if (preserveWakeLockForReload) {
+      preservingWakeLockForSoftReload = true;
+      setSoftReloadActive(true);
+    }
+
     markReloadPending({
       wasSubscribed,
       buildVersion: knownBuildVersion
@@ -765,6 +854,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
 
     if (disposed) {
+      if (preserveWakeLockForReload) {
+        setSoftReloadActive(false);
+      }
       return;
     }
 
@@ -772,6 +864,32 @@ export function createGridStore(options: GridStoreOptions = {}) {
       typeof window !== 'undefined' && window.location?.href
         ? window.location.href
         : `${coordinatorUrl()}/`;
+
+    if (shouldTrySoftReload) {
+      const softReloadFn =
+        options.softReload ??
+        (() =>
+          performSoftReload({
+            currentHref,
+            disposeCurrentApp: () => {
+              getAppDispose()?.();
+            }
+          }));
+      let softReloadOk = false;
+      try {
+        softReloadOk = await softReloadFn();
+      } catch {
+        softReloadOk = false;
+      } finally {
+        if (preserveWakeLockForReload) {
+          setSoftReloadActive(false);
+        }
+      }
+      if (softReloadOk) {
+        return;
+      }
+    }
+
     navigateTo(buildCacheBustedUrl(currentHref));
   }
 
@@ -1042,14 +1160,23 @@ export function createGridStore(options: GridStoreOptions = {}) {
         }
       }
     }
-    setActiveTasks(
-      snapshot.activeTasks.map((task) => ({
-        task,
-        progress: task.progress ?? 0,
-        message: task.progressMessage,
-        startedAt: task.startedAt ?? Date.now()
-      }))
-    );
+    setActiveTasks((prev) => {
+      const prevById = new Map(prev.map((entry) => [entry.task.id, entry]));
+      return [...snapshot.activeTasks]
+        .sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id))
+        .map((task) => {
+          const existing = prevById.get(task.id);
+          const nextProgress = Math.max(task.progress ?? 0, existing?.progress ?? 0);
+          const nextMessage = task.progressMessage || existing?.message;
+          const nextGoal = task.goal ?? existing?.task.goal;
+          return {
+            task: nextGoal !== task.goal ? { ...task, goal: nextGoal } : task,
+            progress: nextProgress,
+            message: nextMessage,
+            startedAt: existing?.startedAt ?? task.startedAt ?? Date.now()
+          };
+        });
+    });
     if (snapshot.lastError) {
       setErrorMessage(snapshot.lastError);
       if (snapshot.lastError !== lastReportedNodeError) {
@@ -1076,7 +1203,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
       tags: parseTagsInput(tagsInput()),
       maxConcurrency: concurrency(),
       useWakeLock: wakeLockEnabled(),
-      wakeLock: wakeLockManager,
+      wakeLock: nodeWakeLock,
       runBenchmarkOnProbe: true,
       externalEvents: true,
       onWakeLockChange: (state: { active: boolean; needsGesture: boolean }) => {
@@ -1120,7 +1247,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     return node;
   }
 
-  async function teardownNode(force = false) {
+  async function teardownNode(force = false, preserveWakeLock = false) {
     wakeLockSeq += 1;
     const activeTarget = node;
     const drainTarget = drainingNode;
@@ -1148,8 +1275,10 @@ export function createGridStore(options: GridStoreOptions = {}) {
     if (node === null && drainingNode === null) {
       setNodeStatus('idle');
       setActiveTasks([]);
-      setWakeLockActive(false);
-      setWakeLockNeedsGesture(false);
+      if (!preserveWakeLock) {
+        setWakeLockActive(false);
+        setWakeLockNeedsGesture(false);
+      }
       setReconnectAttempts(0);
       setLastGoal(null);
     }
@@ -1243,10 +1372,17 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
   }
 
-  async function dispose() {
+  async function dispose(disposeOpts?: { preserveWakeLock?: boolean }) {
+    const preserveWakeLock =
+      disposeOpts?.preserveWakeLock ?? isSoftReloadActive();
+    if (preserveWakeLock) {
+      preservingWakeLockForSoftReload = true;
+    }
     disposed = true;
     autoResubscribeCancelled = true;
-    setWakeLockNeedsGesture(false);
+    if (!preserveWakeLock) {
+      setWakeLockNeedsGesture(false);
+    }
     stopHealthPollTimer();
     stopSubscribeStuckTimer();
     clearAllToastTimers();
@@ -1258,8 +1394,17 @@ export function createGridStore(options: GridStoreOptions = {}) {
       unsubscribeSse();
       unsubscribeSse = null;
     }
-    await teardownNode(true);
-    await wakeLockManager.disable().catch(() => {});
+    for (const unsub of wakeLockUnsubs.splice(0)) {
+      try {
+        unsub();
+      } catch {
+        // Ignore unsubscribe errors.
+      }
+    }
+    await teardownNode(true, preserveWakeLock);
+    if (!preserveWakeLock) {
+      await wakeLockManager.disable().catch(() => {});
+    }
   }
 
   async function subscribe() {
@@ -1389,6 +1534,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     if (disposed) {
       return;
     }
+    await wakeLockManager.disable().catch(() => {});
     pushActivity('warn', 'worker', 'Volunteer node stopped immediately');
     pushToast('warn', 'Volunteer node stopped immediately.', { title: 'Stopped' });
   }

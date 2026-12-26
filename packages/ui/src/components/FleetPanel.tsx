@@ -42,6 +42,26 @@ function workerDotColor(status: WorkerRecord['status']): string {
   }
 }
 
+interface BatteryBadgeInfo {
+  label: string;
+  ariaLabel: string;
+  low: boolean;
+}
+
+function getBatteryBadge(worker: WorkerRecord): BatteryBadgeInfo | null {
+  const level = worker.telemetry?.batteryLevel;
+  if (typeof level !== 'number' || !Number.isFinite(level) || level < 0 || level > 1) {
+    return null;
+  }
+  const pct = Math.round(level * 100);
+  const charging = worker.telemetry?.batteryCharging === true;
+  return {
+    label: charging ? `\u26a1 ${pct}%` : `${pct}%`,
+    ariaLabel: charging ? `Battery ${pct}%, charging` : `Battery ${pct}%`,
+    low: level < 0.25 && !charging
+  };
+}
+
 function formatWorkerTelemetryBits(worker: WorkerRecord): string[] {
   const parts: string[] = [];
   const tel = worker.telemetry;
@@ -329,6 +349,7 @@ export function FleetPanel(props: FleetPanelProps) {
                   const isSelected = () => effectiveSelectedId() === worker.id;
                   const telBits = () => formatWorkerTelemetryBits(worker);
                   const goalLabel = () => formatWorkerGoalLabel(worker);
+                  const batteryBadge = () => getBatteryBadge(worker);
 
                   return (
                     <tr
@@ -405,6 +426,23 @@ export function FleetPanel(props: FleetPanelProps) {
                               <span class="text-[11px] font-medium tabular-nums text-muted">
                                 {formatGflops(caps().gpuGflops)}
                               </span>
+                            </Show>
+
+                            <Show when={batteryBadge()}>
+                              {(bat) => (
+                                <span
+                                  class={`inline-flex shrink-0 items-center rounded-full border px-1.5 py-px text-[10px] font-medium tabular-nums whitespace-nowrap ${
+                                    bat().low
+                                      ? 'border-amber-500/30 bg-amber-500/[0.10] text-amber-300 light:text-amber-700'
+                                      : 'border-border bg-subtle/70 text-muted'
+                                  }`}
+                                  aria-label={bat().ariaLabel}
+                                  data-testid="battery-pill"
+                                  data-battery-low={bat().low ? 'true' : undefined}
+                                >
+                                  {bat().label}
+                                </span>
+                              )}
                             </Show>
                           </div>
 

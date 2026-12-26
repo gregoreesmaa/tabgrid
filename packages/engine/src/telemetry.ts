@@ -28,6 +28,22 @@ export interface RunnerTelemetryOptions {
   batteryCharging?: boolean;
 }
 
+export interface BrowserBatterySnapshot {
+  batteryLevel?: number;
+  batteryCharging?: boolean;
+}
+
+interface BatteryManagerLike {
+  level?: number;
+  charging?: boolean;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+}
+
+interface NavigatorWithBattery {
+  getBattery?: () => Promise<BatteryManagerLike>;
+}
+
 export interface GoalProgressTrackerOptions {
   /** Injectable clock for deterministic testing. */
   now?: () => number;
@@ -75,6 +91,81 @@ function clampUnit(value: number): number {
 function roundTo(value: number, decimals: number): number {
   const factor = 10 ** decimals;
   return Math.round(value * factor) / factor;
+}
+
+let browserBatteryPromise: Promise<BrowserBatterySnapshot | null> | null = null;
+let browserBatteryManager: BatteryManagerLike | null = null;
+let browserBatteryListener: (() => void) | null = null;
+let cachedBrowserBattery: BrowserBatterySnapshot | null = null;
+let browserBatteryInitialized = false;
+
+function readBatteryManager(manager: BatteryManagerLike): BrowserBatterySnapshot | null {
+  const out: BrowserBatterySnapshot = {};
+  if (typeof manager.level === 'number' && Number.isFinite(manager.level)) {
+    out.batteryLevel = roundTo(clampUnit(manager.level), 2);
+  }
+  if (typeof manager.charging === 'boolean') {
+    out.batteryCharging = manager.charging;
+  }
+  return out.batteryLevel !== undefined || out.batteryCharging !== undefined ? out : null;
+}
+
+/**
+ * Lazily samples the browser Battery Status API (`navigator.getBattery()`) once,
+ * subscribes to `levelchange` and `chargingchange` updates, and caches the result.
+ * Safely returns `null` in environments without `getBattery` (Safari, iOS, Node).
+ */
+export function sampleBrowserBattery(): Promise<BrowserBatterySnapshot | null> {
+  if (browserBatteryPromise) {
+    return browserBatteryPromise;
+  }
+  const nav = (globalThis as { navigator?: NavigatorWithBattery }).navigator;
+  if (typeof nav?.getBattery !== 'function') {
+    return Promise.resolve(null);
+  }
+
+  browserBatteryInitialized = true;
+  browserBatteryPromise = Promise.resolve()
+    .then(() => nav.getBattery!())
+    .then((manager) => {
+      if (!manager || typeof manager !== 'object') {
+        return null;
+      }
+      browserBatteryManager = manager;
+      cachedBrowserBattery = readBatteryManager(manager);
+      const onChange = () => {
+        cachedBrowserBattery = readBatteryManager(manager);
+      };
+      browserBatteryListener = onChange;
+      manager.addEventListener?.('levelchange', onChange);
+      manager.addEventListener?.('chargingchange', onChange);
+      return cachedBrowserBattery ? { ...cachedBrowserBattery } : null;
+    })
+    .catch(() => null);
+
+  return browserBatteryPromise;
+}
+
+/**
+ * Returns the latest cached browser battery reading synchronously, or `null` if unavailable.
+ */
+export function getCachedBrowserBattery(): BrowserBatterySnapshot | null {
+  return cachedBrowserBattery ? { ...cachedBrowserBattery } : null;
+}
+
+/**
+ * Clears the cached browser battery sampler and detaches event listeners (for tests).
+ */
+export function resetBrowserBatteryCache(): void {
+  if (browserBatteryManager && browserBatteryListener) {
+    browserBatteryManager.removeEventListener?.('levelchange', browserBatteryListener);
+    browserBatteryManager.removeEventListener?.('chargingchange', browserBatteryListener);
+  }
+  browserBatteryPromise = null;
+  browserBatteryManager = null;
+  browserBatteryListener = null;
+  cachedBrowserBattery = null;
+  browserBatteryInitialized = false;
 }
 
 function readHeapMemoryMb(): { heapUsedMb?: number; heapTotalMb?: number } {
@@ -282,10 +373,24 @@ export class TelemetryTracker {
       telemetry.networkRttMs = this.latestRttMs;
     }
     if (typeof opts.batteryLevel === 'number' && Number.isFinite(opts.batteryLevel)) {
-      telemetry.batteryLevel = clampUnit(opts.batteryLevel);
+      telemetry.batteryLevel = roundTo(clampUnit(opts.batteryLevel), 2);
     }
     if (typeof opts.batteryCharging === 'boolean') {
       telemetry.batteryCharging = opts.batteryCharging;
+    }
+
+    if (telemetry.batteryLevel === undefined && telemetry.batteryCharging === undefined) {
+      if (!browserBatteryInitialized) {
+        void sampleBrowserBattery();
+      }
+      if (cachedBrowserBattery) {
+        if (cachedBrowserBattery.batteryLevel !== undefined) {
+          telemetry.batteryLevel = cachedBrowserBattery.batteryLevel;
+        }
+        if (cachedBrowserBattery.batteryCharging !== undefined) {
+          telemetry.batteryCharging = cachedBrowserBattery.batteryCharging;
+        }
+      }
     }
 
     return telemetry;

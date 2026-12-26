@@ -688,7 +688,43 @@ describe('validateRunnerTelemetry', () => {
     expect(validateRunnerTelemetry({ ...validTelemetry, networkRttMs: Number.NaN }).ok).toBe(false);
     expect(validateRunnerTelemetry({ ...validTelemetry, batteryLevel: -0.01 }).ok).toBe(false);
     expect(validateRunnerTelemetry({ ...validTelemetry, batteryLevel: 1.01 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, batteryLevel: Number.NaN }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, batteryLevel: Number.POSITIVE_INFINITY }).ok).toBe(false);
     expect(validateRunnerTelemetry({ ...validTelemetry, batteryCharging: 'true' }).ok).toBe(false);
+  });
+
+  it('validates batteryLevel boundary values and discharging state cleanly', () => {
+    const empty = validateRunnerTelemetry({
+      sampledAt: 100,
+      activeLanes: 0,
+      maxLanes: 2,
+      tasksPerMin: 0,
+      avgTaskMs: 0,
+      connectionState: 'connected',
+      batteryLevel: 0,
+      batteryCharging: false
+    });
+    expect(empty.ok).toBe(true);
+    if (empty.ok) {
+      expect(empty.value.batteryLevel).toBe(0);
+      expect(empty.value.batteryCharging).toBe(false);
+    }
+
+    const mid = validateRunnerTelemetry({
+      sampledAt: 100,
+      activeLanes: 1,
+      maxLanes: 2,
+      tasksPerMin: 4,
+      avgTaskMs: 250,
+      connectionState: 'connected',
+      batteryLevel: 0.84,
+      batteryCharging: true
+    });
+    expect(mid.ok).toBe(true);
+    if (mid.ok) {
+      expect(mid.value.batteryLevel).toBe(0.84);
+      expect(mid.value.batteryCharging).toBe(true);
+    }
   });
 });
 

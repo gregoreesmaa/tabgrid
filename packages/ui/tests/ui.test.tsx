@@ -742,6 +742,149 @@ describe('FleetPanel', () => {
     expect(selectedRow).not.toHaveAttribute('data-selected');
     expect(screen.queryByTestId('radar-detail-pill')).not.toBeInTheDocument();
   });
+
+  it('renders crisp battery pills for charging, discharging, and low battery workers and omits when absent', () => {
+    const now = Date.now();
+    const workers: WorkerRecord[] = [
+      {
+        ...REMOTE_WORKERS[0]!,
+        id: 'w-charging',
+        name: 'Laptop Charging',
+        telemetry: {
+          sampledAt: now,
+          activeLanes: 1,
+          maxLanes: 4,
+          tasksPerMin: 2,
+          avgTaskMs: 120,
+          connectionState: 'connected',
+          batteryLevel: 0.84,
+          batteryCharging: true
+        }
+      },
+      {
+        ...REMOTE_WORKERS[1]!,
+        id: 'w-low',
+        name: 'Deck Low Battery',
+        telemetry: {
+          sampledAt: now,
+          activeLanes: 0,
+          maxLanes: 2,
+          tasksPerMin: 0,
+          avgTaskMs: 0,
+          connectionState: 'connected',
+          batteryLevel: 0.18,
+          batteryCharging: false
+        }
+      },
+      {
+        ...REMOTE_WORKERS[1]!,
+        id: 'w-discharging',
+        name: 'iPad On Battery',
+        telemetry: {
+          sampledAt: now,
+          activeLanes: 0,
+          maxLanes: 2,
+          tasksPerMin: 0,
+          avgTaskMs: 0,
+          connectionState: 'connected',
+          batteryLevel: 0.62,
+          batteryCharging: false
+        }
+      },
+      {
+        ...REMOTE_WORKERS[1]!,
+        id: 'w-nobat',
+        name: 'Desktop Tower',
+        telemetry: {
+          sampledAt: now,
+          activeLanes: 0,
+          maxLanes: 8,
+          tasksPerMin: 0,
+          avgTaskMs: 0,
+          connectionState: 'connected'
+        }
+      }
+    ];
+
+    const { container } = render(() => (
+      <FleetPanel workers={workers} localWorkerId={null} connected={true} />
+    ));
+
+    const chargingRow = container.querySelector('tr[data-worker-id="w-charging"]') as HTMLElement;
+    const chargingPill = within(chargingRow).getByTestId('battery-pill');
+    expect(chargingPill).toHaveTextContent('⚡ 84%');
+    expect(chargingPill).toHaveAttribute('aria-label', 'Battery 84%, charging');
+    expect(chargingPill).not.toHaveAttribute('data-battery-low');
+
+    const lowRow = container.querySelector('tr[data-worker-id="w-low"]') as HTMLElement;
+    const lowPill = within(lowRow).getByTestId('battery-pill');
+    expect(lowPill).toHaveTextContent('18%');
+    expect(lowPill).toHaveAttribute('data-battery-low', 'true');
+    expect(lowPill.className).toContain('amber');
+
+    const dischargingRow = container.querySelector('tr[data-worker-id="w-discharging"]') as HTMLElement;
+    const dischargingPill = within(dischargingRow).getByTestId('battery-pill');
+    expect(dischargingPill).toHaveTextContent('62%');
+    expect(dischargingPill).not.toHaveAttribute('data-battery-low');
+
+    const noBatRow = container.querySelector('tr[data-worker-id="w-nobat"]') as HTMLElement;
+    expect(within(noBatRow).queryByTestId('battery-pill')).not.toBeInTheDocument();
+  });
+});
+
+describe('VolunteerHero battery readout', () => {
+  it('displays live reactive battery readout in telemetry strip and amber tint when low discharging', () => {
+    const [tel, setTel] = createSignal({
+      sampledAt: Date.now(),
+      activeLanes: 1,
+      maxLanes: 4,
+      tasksPerMin: 3,
+      avgTaskMs: 100,
+      networkRttMs: 12,
+      connectionState: 'connected' as const,
+      batteryLevel: 0.84,
+      batteryCharging: true
+    });
+
+    render(() => (
+      <VolunteerHero
+        status="online"
+        workerId="worker-bat-1"
+        deviceName="MacBook"
+        concurrency={4}
+        wakeLockEnabled={true}
+        wakeLockSupported={true}
+        wakeLockActive={true}
+        tagsInput=""
+        coordinatorUrl="http://127.0.0.1:8765"
+        activeTasks={[]}
+        completedCount={1}
+        failedCount={0}
+        avgDurationMs={100}
+        errorMessage={null}
+        lastTelemetry={tel()}
+        defaultSettingsOpen={true}
+        onDeviceNameChange={vi.fn()}
+        onConcurrencyChange={vi.fn()}
+        onWakeLockToggle={vi.fn()}
+        onTagsInputChange={vi.fn()}
+        onCoordinatorUrlApply={vi.fn()}
+        onSubscribe={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDrain={vi.fn()}
+        onStop={vi.fn()}
+      />
+    ));
+
+    const bat = screen.getByTestId('hero-battery');
+    expect(bat).toHaveTextContent('⚡ 84%');
+    expect(bat).not.toHaveAttribute('data-battery-low');
+
+    setTel({ ...tel(), batteryLevel: 0.15, batteryCharging: false });
+    expect(screen.getByTestId('hero-battery')).toHaveTextContent('15%');
+    expect(screen.getByTestId('hero-battery')).toHaveAttribute('data-battery-low', 'true');
+  });
 });
 
 describe('FleetRadar', () => {

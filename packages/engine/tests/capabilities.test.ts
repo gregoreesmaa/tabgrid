@@ -9,7 +9,13 @@ import {
 } from '../src/capabilities.js';
 import { OpfsAssetCache } from '../src/opfs_cache.js';
 import { WakeLockManager, ScreenWakeLock } from '../src/wake_lock.js';
-import { GoalProgressTracker, TelemetryTracker } from '../src/telemetry.js';
+import {
+  GoalProgressTracker,
+  TelemetryTracker,
+  getCachedBrowserBattery,
+  resetBrowserBatteryCache,
+  sampleBrowserBattery
+} from '../src/telemetry.js';
 
 const originalNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
 const originalDocumentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
@@ -2142,6 +2148,81 @@ describe('TelemetryTracker', () => {
     expect(afterReset.networkRttMs).toBeUndefined();
     expect(afterReset.cpuLoadPct).toBe(0);
     expect(afterReset.connectionState).toBe('disconnected');
+  });
+
+  it('samples browser battery once, tracks levelchange/chargingchange, rounds to 2 decimals, and no-ops safely when unavailable', async () => {
+    resetBrowserBatteryCache();
+    try {
+      // Missing getBattery (Safari/iOS/Node): returns null and omits fields.
+      setMockNavigator({});
+      expect(await sampleBrowserBattery()).toBeNull();
+      expect(getCachedBrowserBattery()).toBeNull();
+      const tracker = new TelemetryTracker({ now: () => 5_000 });
+      const noBat = tracker.buildRunnerTelemetry({
+        maxLanes: 2,
+        connectionState: 'connected'
+      });
+      expect(noBat.batteryLevel).toBeUndefined();
+      expect(noBat.batteryCharging).toBeUndefined();
+
+      // Mock BatteryManager with event target and fractional level.
+      const target = createMockEventTarget();
+      const manager = {
+        level: 0.844,
+        charging: false,
+        addEventListener: target.addEventListener.bind(target),
+        removeEventListener: target.removeEventListener.bind(target)
+      };
+      const getBattery = vi.fn().mockResolvedValue(manager);
+      setMockNavigator({ getBattery });
+
+      const first = await sampleBrowserBattery();
+      const second = await sampleBrowserBattery();
+      expect(getBattery).toHaveBeenCalledTimes(1);
+      expect(first).toEqual({ batteryLevel: 0.84, batteryCharging: false });
+      expect(second).toEqual({ batteryLevel: 0.84, batteryCharging: false });
+
+      const built1 = tracker.buildRunnerTelemetry({
+        maxLanes: 2,
+        connectionState: 'connected'
+      });
+      expect(built1.batteryLevel).toBe(0.84);
+      expect(built1.batteryCharging).toBe(false);
+
+      // Live updates via levelchange & chargingchange events.
+      manager.level = 0.916;
+      manager.charging = true;
+      target.dispatch('levelchange');
+      target.dispatch('chargingchange');
+
+      const built2 = tracker.buildRunnerTelemetry({
+        maxLanes: 2,
+        connectionState: 'connected'
+      });
+      expect(built2.batteryLevel).toBe(0.92);
+      expect(built2.batteryCharging).toBe(true);
+
+      // Explicit caller overrides take precedence and round to 2 decimals.
+      const builtOverride = tracker.buildRunnerTelemetry({
+        maxLanes: 2,
+        connectionState: 'connected',
+        batteryLevel: 0.236,
+        batteryCharging: false
+      });
+      expect(builtOverride.batteryLevel).toBe(0.24);
+      expect(builtOverride.batteryCharging).toBe(false);
+
+      resetBrowserBatteryCache();
+      expect(target.listenerCount('levelchange')).toBe(0);
+      expect(target.listenerCount('chargingchange')).toBe(0);
+      expect(getCachedBrowserBattery()).toBeNull();
+
+      // Rejecting getBattery degrades cleanly to null without throwing.
+      setMockNavigator({ getBattery: vi.fn().mockRejectedValue(new Error('denied')) });
+      expect(await sampleBrowserBattery()).toBeNull();
+    } finally {
+      resetBrowserBatteryCache();
+    }
   });
 });
 
