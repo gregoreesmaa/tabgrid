@@ -20,10 +20,14 @@ export {
 } from './server.js';
 export { SseBroker, type SseBrokerOptions } from './sse.js';
 export {
+  benchmarkNodeMultiCoreCpuGflops,
+  estimateNativeGpuGflops,
+  isCudaBenchmarkSafe,
   OnnxRuntimeNodeExecutor,
   probeNodeCapabilities,
   probeNodeCapabilitiesAsync,
   runTerminalWorker,
+  type BenchmarkNodeCpuOptions,
   type ProbeNodeCapabilitiesOptions,
   type ProbedNativeBackends,
   type TerminalWorkerOptions

@@ -5,6 +5,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import {
   TABGRID_RESTART_EXIT_CODE,
   type CommandOutputFileHash,
@@ -20,6 +21,7 @@ import {
   benchmarkCpuGflops,
   benchmarkGpuGflops,
   BuiltinDemoExecutor,
+  computeRobustMedian,
   createDefaultRegistry,
   GridClient,
   OpfsAssetCache,
@@ -104,6 +106,8 @@ export interface NvidiaGpuInfo {
   name: string;
   vramMb: number;
   driverVersion: string;
+  vramUsedMb?: number;
+  gpuUtilPct?: number;
 }
 
 export interface AppleSiliconGpuInfo {
@@ -116,6 +120,16 @@ export interface PythonMlStackInfo {
   hasMlx: boolean;
 }
 
+export interface BenchmarkNodeCpuOptions {
+  threads?: number;
+  benchmarkMs?: number;
+  warmupMs?: number;
+  roundMs?: number;
+  rounds?: number;
+  matrixSize?: number;
+  timeoutMs?: number;
+}
+
 export interface ProbeNodeCapabilitiesOptions {
   tags?: string[];
   runBenchmark?: boolean;
@@ -126,11 +140,26 @@ export interface ProbeNodeCapabilitiesOptions {
   probeNvidiaGpu?: () => Promise<NvidiaGpuInfo | null>;
   probeAppleSiliconGpu?: () => Promise<AppleSiliconGpuInfo | null>;
   probePythonMlStack?: () => Promise<PythonMlStackInfo | null>;
+  benchmarkCpuMultiCore?: (opts?: BenchmarkNodeCpuOptions) => Promise<number>;
+  benchmarkNativeGpu?: (backend: 'cuda' | 'mps' | 'mlx') => Promise<number>;
+  gpuBenchmarkCachePath?: string | null;
+}
+
+function parseOptionalMetric(raw: string | undefined): number | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const value = Number.parseFloat(raw.trim());
+  if (!Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  return Math.round(value);
 }
 
 /**
- * Parses `nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits`
- * stdout into structured GPU info (first GPU line). Returns null on empty or malformed output.
+ * Parses `nvidia-smi` CSV output (either 3-column `name,memory.total,driver_version`
+ * or 5-column `name,memory.total,memory.used,utilization.gpu,driver_version`)
+ * into structured GPU info (first GPU line). Returns null on empty or malformed output.
  */
 export function parseNvidiaSmiOutput(output: string): NvidiaGpuInfo | null {
   const firstLine = output
@@ -146,10 +175,22 @@ export function parseNvidiaSmiOutput(output: string): NvidiaGpuInfo | null {
   }
   const name = parts[0]!;
   const vramMb = Number.parseFloat(parts[1]!);
-  const driverVersion = parts[2]!;
   if (!name || !Number.isFinite(vramMb) || vramMb <= 0) {
     return null;
   }
+  if (parts.length >= 5) {
+    const vramUsedMb = parseOptionalMetric(parts[2]);
+    const gpuUtilPct = parseOptionalMetric(parts[3]);
+    const driverVersion = parts[4]!;
+    return {
+      name,
+      vramMb: Math.round(vramMb),
+      driverVersion,
+      ...(vramUsedMb !== undefined ? { vramUsedMb } : {}),
+      ...(gpuUtilPct !== undefined ? { gpuUtilPct } : {})
+    };
+  }
+  const driverVersion = parts[2]!;
   return {
     name,
     vramMb: Math.round(vramMb),
@@ -158,7 +199,8 @@ export function parseNvidiaSmiOutput(output: string): NvidiaGpuInfo | null {
 }
 
 /**
- * Probes a local NVIDIA GPU via `nvidia-smi`.
+ * Probes a local NVIDIA GPU via `nvidia-smi`, including memory used and
+ * utilization telemetry so active GPU training jobs are never disturbed.
  * Returns null cleanly on machines without NVIDIA drivers or `nvidia-smi`.
  */
 export function probeNvidiaGpu(): Promise<NvidiaGpuInfo | null> {
@@ -166,7 +208,10 @@ export function probeNvidiaGpu(): Promise<NvidiaGpuInfo | null> {
     try {
       execFile(
         'nvidia-smi',
-        ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits'],
+        [
+          '--query-gpu=name,memory.total,memory.used,utilization.gpu,driver_version',
+          '--format=csv,noheader,nounits'
+        ],
         { timeout: 2_000, windowsHide: true },
         (err, stdout) => {
           if (err || typeof stdout !== 'string') {
@@ -856,18 +901,20 @@ export function formatCapabilityBanner(opts: {
       ? ` (gpu: ${gpuConcurrency})`
       : '';
   const disk = `${formatBytesHuman(caps.diskAvailableBytes)} free / ${formatBytesHuman(caps.diskQuotaBytes)} total`;
+  const formatBannerGflops = (gflops: number): string =>
+    gflops >= 1000 ? `${(gflops / 1000).toFixed(2)} TFLOPS` : `${gflops.toFixed(2)} GFLOPS`;
   const cpuPerf =
     caps.cpuGflops && caps.cpuGflops > 0
-      ? `${caps.cpuGflops.toFixed(2)} GFLOPS`
+      ? formatBannerGflops(caps.cpuGflops)
       : 'skipped';
   const gpuPerf =
-    caps.webgpu && caps.gpuGflops && caps.gpuGflops > 0
-      ? ` (${caps.gpuGflops.toFixed(2)} GFLOPS)`
+    caps.gpuGflops && caps.gpuGflops > 0
+      ? ` (${formatBannerGflops(caps.gpuGflops)})`
       : '';
   const gpuDesc = caps.webgpu
     ? `${caps.gpuVendor || 'unknown'}/${caps.gpuRenderer || 'unknown'}${caps.shaderF16 ? ' f16' : ''}${gpuPerf}`
     : caps.gpuRenderer
-      ? `${caps.gpuVendor || 'unknown'}/${caps.gpuRenderer}`
+      ? `${caps.gpuVendor || 'unknown'}/${caps.gpuRenderer}${gpuPerf}`
       : 'none';
   const npuDesc = caps.npu ? caps.npuBackend || 'yes' : 'false';
   const tagsLabel = caps.tags.length > 0 ? caps.tags.join(', ') : '(none)';
@@ -2108,6 +2155,431 @@ export interface ProbedNativeBackends {
   capabilities: DeviceCapabilities;
 }
 
+function round2Gflops(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Returns true only when an NVIDIA CUDA GPU has low utilization (<= 50%),
+ * low VRAM usage (<= 4096 MiB), and >= 2048 MiB free VRAM headroom so running
+ * a small GEMM micro-benchmark will never disturb or OOM active GPU training.
+ */
+export function isCudaBenchmarkSafe(nvidia: NvidiaGpuInfo | null | undefined): boolean {
+  if (!nvidia) {
+    return false;
+  }
+  if (
+    typeof nvidia.gpuUtilPct !== 'number' ||
+    !Number.isFinite(nvidia.gpuUtilPct) ||
+    nvidia.gpuUtilPct < 0 ||
+    nvidia.gpuUtilPct > 50
+  ) {
+    return false;
+  }
+  if (
+    typeof nvidia.vramUsedMb !== 'number' ||
+    !Number.isFinite(nvidia.vramUsedMb) ||
+    nvidia.vramUsedMb < 0 ||
+    nvidia.vramUsedMb > 4096
+  ) {
+    return false;
+  }
+  return nvidia.vramMb - nvidia.vramUsedMb >= 2048;
+}
+
+const NATIVE_GPU_FP32_ESTIMATES: ReadonlyArray<readonly [RegExp, number]> = [
+  [/\brtx\s*5090\b/i, 90_000],
+  [/\brtx\s*5080\b/i, 50_000],
+  [/\brtx\s*5070\s*ti\b/i, 40_000],
+  [/\brtx\s*5070\b/i, 29_000],
+  [/\brtx\s*4090\b/i, 72_000],
+  [/\brtx\s*4080\s*super\b/i, 46_000],
+  [/\brtx\s*4080\b/i, 43_000],
+  [/\brtx\s*4070\s*ti\s*super\b/i, 38_000],
+  [/\brtx\s*4070\s*ti\b/i, 35_000],
+  [/\brtx\s*4070\s*super\b/i, 31_000],
+  [/\brtx\s*4070\b/i, 26_000],
+  [/\brtx\s*4060\s*ti\b/i, 19_000],
+  [/\brtx\s*4060\b/i, 13_000],
+  [/\brtx\s*3090\s*ti\b/i, 35_000],
+  [/\brtx\s*3090\b/i, 31_000],
+  [/\brtx\s*3080\s*ti\b/i, 30_000],
+  [/\brtx\s*3080\b/i, 26_000],
+  [/\brtx\s*3070\s*ti\b/i, 19_000],
+  [/\brtx\s*3070\b/i, 18_000],
+  [/\brtx\s*3060\s*ti\b/i, 14_500],
+  [/\brtx\s*3060\b/i, 11_000],
+  [/\brtx\s*a6000\b/i, 34_000],
+  [/\brtx\s*a5000\b/i, 24_000],
+  [/\brtx\s*a4000\b/i, 17_000],
+  [/\bh100\b/i, 60_000],
+  [/\ba100\b/i, 19_500],
+  [/\bl40s\b/i, 80_000],
+  [/\bl40\b/i, 78_000],
+  [/\bl4\b/i, 26_000],
+  [/\ba10g?\b/i, 27_000],
+  [/\bt4\b/i, 7_500],
+  [/\bapple\s*m4\s*max\b/i, 15_000],
+  [/\bapple\s*m4\s*pro\b/i, 6_500],
+  [/\bapple\s*m4\b/i, 4_200],
+  [/\bapple\s*m3\s*ultra\b/i, 26_000],
+  [/\bapple\s*m3\s*max\b/i, 13_000],
+  [/\bapple\s*m3\s*pro\b/i, 4_100],
+  [/\bapple\s*m3\b/i, 3_400],
+  [/\bapple\s*m2\s*ultra\b/i, 24_000],
+  [/\bapple\s*m2\s*max\b/i, 12_000],
+  [/\bapple\s*m2\s*pro\b/i, 6_000],
+  [/\bapple\s*m2\b/i, 3_400],
+  [/\bapple\s*m1\s*ultra\b/i, 19_000],
+  [/\bapple\s*m1\s*max\b/i, 9_500],
+  [/\bapple\s*m1\s*pro\b/i, 4_800],
+  [/\bapple\s*m1\b/i, 2_400]
+];
+
+/**
+ * Returns a conservative sustained FP32 GEMM GFLOPS estimate for known native GPUs
+ * when live GPU benchmarking is skipped (e.g. busy CUDA training or missing runtime).
+ */
+export function estimateNativeGpuGflops(gpuRenderer: string, gpuVendor = ''): number {
+  const combined = `${gpuVendor} ${gpuRenderer}`.trim();
+  if (!combined) {
+    return 0;
+  }
+  for (const [pattern, gflops] of NATIVE_GPU_FP32_ESTIMATES) {
+    if (pattern.test(combined)) {
+      return gflops;
+    }
+  }
+  return 0;
+}
+
+const GPU_BENCH_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+interface GpuBenchCacheEntry {
+  gflops: number;
+  updatedAt: number;
+}
+
+function readGpuBenchmarkCache(cachePath: string | null, key: string): number {
+  if (!cachePath || !key) {
+    return 0;
+  }
+  try {
+    const raw = fs.readFileSync(cachePath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, GpuBenchCacheEntry>;
+    const entry = parsed?.[key];
+    if (
+      entry &&
+      typeof entry.gflops === 'number' &&
+      Number.isFinite(entry.gflops) &&
+      entry.gflops > 0 &&
+      typeof entry.updatedAt === 'number' &&
+      Date.now() - entry.updatedAt <= GPU_BENCH_CACHE_TTL_MS
+    ) {
+      return round2Gflops(entry.gflops);
+    }
+  } catch {
+    // Missing or unreadable cache is harmless.
+  }
+  return 0;
+}
+
+function writeGpuBenchmarkCache(cachePath: string | null, key: string, gflops: number): void {
+  if (!cachePath || !key || !Number.isFinite(gflops) || gflops <= 0) {
+    return;
+  }
+  try {
+    let existing: Record<string, GpuBenchCacheEntry> = {};
+    try {
+      const raw = fs.readFileSync(cachePath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, GpuBenchCacheEntry>;
+      }
+    } catch {
+      existing = {};
+    }
+    existing[key] = { gflops: round2Gflops(gflops), updatedAt: Date.now() };
+    fs.writeFileSync(cachePath, JSON.stringify(existing), 'utf8');
+  } catch {
+    // Ignore non-writable temp cache paths.
+  }
+}
+
+const PYTHON_GPU_GEMM_SCRIPT = [
+  'import json, sys, time',
+  'backend = sys.argv[1]',
+  'N = 2048',
+  'flops = 2.0 * N * N * N',
+  'trials = []',
+  "if backend == 'mlx':",
+  '  import mlx.core as mx',
+  '  a = mx.ones((N, N), dtype=mx.float32)',
+  '  b = mx.ones((N, N), dtype=mx.float32)',
+  '  mx.eval(a, b)',
+  '  for _ in range(3):',
+  '    c = mx.matmul(a, b)',
+  '    mx.eval(c)',
+  '  for _ in range(7):',
+  '    t0 = time.perf_counter()',
+  '    c = mx.matmul(a, b)',
+  '    mx.eval(c)',
+  '    dt = time.perf_counter() - t0',
+  '    if dt > 0: trials.append(flops / (dt * 1e9))',
+  'else:',
+  '  import torch',
+  "  dev = torch.device('cuda' if backend == 'cuda' else 'mps')",
+  '  a = torch.ones((N, N), device=dev, dtype=torch.float32)',
+  '  b = torch.ones((N, N), device=dev, dtype=torch.float32)',
+  "  sync = torch.cuda.synchronize if backend == 'cuda' else torch.mps.synchronize",
+  '  sync()',
+  '  for _ in range(3):',
+  '    c = torch.matmul(a, b)',
+  '    sync()',
+  '  for _ in range(7):',
+  '    t0 = time.perf_counter()',
+  '    c = torch.matmul(a, b)',
+  '    sync()',
+  '    dt = time.perf_counter() - t0',
+  '    if dt > 0: trials.append(flops / (dt * 1e9))',
+  'trials.sort()',
+  'mid = trials[len(trials) // 2] if trials else 0.0',
+  'print(json.dumps({"gflops": round(mid, 2)}))'
+].join('\n');
+
+async function runPythonGpuGemmBenchmark(
+  backend: 'cuda' | 'mps' | 'mlx'
+): Promise<number> {
+  const candidates: string[] = [];
+  const envPy = process.env.TABGRID_PYTHON?.trim();
+  if (envPy) {
+    candidates.push(envPy);
+  }
+  if (process.platform === 'win32') {
+    candidates.push('python', 'python3');
+  } else {
+    candidates.push('python3', 'python');
+  }
+  for (const bin of candidates) {
+    const out = await execFileStdout(bin, ['-c', PYTHON_GPU_GEMM_SCRIPT, backend], 8_000);
+    if (!out) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(out.trim()) as { gflops?: unknown };
+      if (
+        typeof parsed.gflops === 'number' &&
+        Number.isFinite(parsed.gflops) &&
+        parsed.gflops > 0
+      ) {
+        return round2Gflops(parsed.gflops);
+      }
+    } catch {
+      // Try next Python candidate.
+    }
+  }
+  return 0;
+}
+
+function buildMultiCoreCpuWorkerCode(dim: number): string {
+  return `
+const { parentPort } = require('node:worker_threads');
+const DIM = ${dim};
+const LEN = DIM * DIM;
+const A = new Float32Array(LEN);
+const B = new Float32Array(LEN);
+const C = new Float32Array(LEN);
+for (let i = 0; i < LEN; i++) {
+  A[i] = Math.fround(1.0 + (i & 7) * 0.001);
+  B[i] = Math.fround(0.999 - (i & 7) * 0.001);
+}
+function runGemmBatch(batches) {
+  let acc = 0;
+  for (let batch = 0; batch < batches; batch++) {
+    for (let i = 0; i < DIM; i += 2) {
+      const r0 = i * DIM;
+      const r1 = r0 + DIM;
+      for (let j = 0; j < DIM; j += 4) {
+        let c00 = 0, c01 = 0, c02 = 0, c03 = 0;
+        let c10 = 0, c11 = 0, c12 = 0, c13 = 0;
+        for (let k = 0; k < DIM; k++) {
+          const a0 = A[r0 + k], a1 = A[r1 + k];
+          const bk = k * DIM + j;
+          const b0 = B[bk], b1 = B[bk + 1], b2 = B[bk + 2], b3 = B[bk + 3];
+          c00 += a0 * b0; c01 += a0 * b1; c02 += a0 * b2; c03 += a0 * b3;
+          c10 += a1 * b0; c11 += a1 * b1; c12 += a1 * b2; c13 += a1 * b3;
+        }
+        C[r0 + j] = c00; C[r0 + j + 1] = c01; C[r0 + j + 2] = c02; C[r0 + j + 3] = c03;
+        C[r1 + j] = c10; C[r1 + j + 1] = c11; C[r1 + j + 2] = c12; C[r1 + j + 3] = c13;
+      }
+    }
+    acc += C[0] + C[LEN - 1];
+  }
+  return acc;
+}
+function nowMs() {
+  return Number(process.hrtime.bigint()) / 1e6;
+}
+parentPort.on('message', (msg) => {
+  if (msg.type === 'warmup') {
+    let bestRate = 0;
+    let sum = 0;
+    for (let w = 0; w < msg.warmupRounds; w++) {
+      const t0 = nowMs();
+      let batches = 0;
+      do {
+        sum += runGemmBatch(1);
+        batches++;
+      } while (batches < msg.minBatches || nowMs() - t0 < msg.warmupMs);
+      const dt = nowMs() - t0;
+      if (dt > 0) bestRate = Math.max(bestRate, batches / dt);
+    }
+    parentPort.postMessage({ batchesPerMs: bestRate, sum });
+  } else if (msg.type === 'run') {
+    const sum = runGemmBatch(msg.batches);
+    parentPort.postMessage({ sum });
+  }
+});
+`;
+}
+
+/**
+ * Measures true simultaneous multi-core CPU GFLOPS using `node:worker_threads`
+ * running the exact 2x4 register-blocked Float32 GEMM (`2 * M * N * K` FLOPs)
+ * across available logical CPU cores, with warmup calibration, 7 timed wall-clock
+ * rounds via `process.hrtime.bigint()`, robust median outlier rejection, timeout
+ * protection, and clean single-thread fallback.
+ */
+export async function benchmarkNodeMultiCoreCpuGflops(
+  opts: BenchmarkNodeCpuOptions = {}
+): Promise<number> {
+  const threadCount = Math.min(
+    64,
+    Math.max(1, Math.floor(opts.threads ?? os.cpus().length))
+  );
+  if (threadCount <= 1) {
+    return opts.benchmarkMs !== undefined
+      ? benchmarkCpuGflops(opts.benchmarkMs)
+      : benchmarkCpuGflops();
+  }
+
+  const rawDim =
+    opts.matrixSize !== undefined && Number.isFinite(opts.matrixSize) && opts.matrixSize >= 4
+      ? Math.floor(opts.matrixSize)
+      : 64;
+  const dim = Math.max(4, Math.floor(rawDim / 4) * 4);
+  const rounds = Math.max(5, Math.floor(opts.rounds ?? 7));
+  const warmupMs =
+    opts.warmupMs !== undefined
+      ? Math.max(1, opts.warmupMs)
+      : opts.benchmarkMs !== undefined
+        ? Math.max(2, opts.benchmarkMs * 0.2)
+        : 25;
+  const roundMs =
+    opts.roundMs !== undefined
+      ? Math.max(1, opts.roundMs)
+      : opts.benchmarkMs !== undefined
+        ? Math.max(2, opts.benchmarkMs * 0.12)
+        : 40;
+  const timeoutMs = Math.max(500, Math.floor(opts.timeoutMs ?? 8_000));
+  const workerScript = buildMultiCoreCpuWorkerCode(dim);
+  const flopsPerBatch = 2 * dim * dim * dim;
+
+  const workers: Worker[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const runWorkers = async (): Promise<number> => {
+    for (let i = 0; i < threadCount; i++) {
+      workers.push(new Worker(workerScript, { eval: true }));
+    }
+
+    const sendAll = <T>(payload: unknown): Promise<T[]> =>
+      Promise.all(
+        workers.map(
+          (worker) =>
+            new Promise<T>((resolve, reject) => {
+              const onMessage = (msg: T): void => {
+                cleanup();
+                resolve(msg);
+              };
+              const onError = (err: Error): void => {
+                cleanup();
+                reject(err);
+              };
+              const onExit = (code: number): void => {
+                cleanup();
+                reject(new Error(`Worker exited early with code ${code}`));
+              };
+              const cleanup = (): void => {
+                worker.off('message', onMessage);
+                worker.off('error', onError);
+                worker.off('exit', onExit);
+              };
+              worker.on('message', onMessage);
+              worker.on('error', onError);
+              worker.on('exit', onExit);
+              worker.postMessage(payload);
+            })
+        )
+      );
+
+    // Phase 1: Warmup & JIT tier-up across all worker threads simultaneously.
+    const warmupResults = await sendAll<{ batchesPerMs: number }>({
+      type: 'warmup',
+      warmupRounds: 2,
+      warmupMs,
+      minBatches: opts.benchmarkMs !== undefined ? 2 : 8
+    });
+    let maxRate = 0;
+    for (const r of warmupResults) {
+      if (Number.isFinite(r.batchesPerMs) && r.batchesPerMs > maxRate) {
+        maxRate = r.batchesPerMs;
+      }
+    }
+    const batchesPerRound = Math.max(1, Math.round(maxRate * roundMs));
+    const flopsPerRound = threadCount * batchesPerRound * flopsPerBatch;
+
+    // Phase 2: 7 simultaneous wall-clock rounds timed via hrtime.bigint().
+    const trialGflops: number[] = [];
+    for (let r = 0; r < rounds; r++) {
+      const t0 = process.hrtime.bigint();
+      await sendAll<{ sum: number }>({ type: 'run', batches: batchesPerRound });
+      const dtMs = Number(process.hrtime.bigint() - t0) / 1e6;
+      if (Number.isFinite(dtMs) && dtMs > 0) {
+        trialGflops.push(flopsPerRound / ((dtMs / 1000) * 1e9));
+      }
+    }
+    return round2Gflops(computeRobustMedian(trialGflops));
+  };
+
+  try {
+    const measured = await Promise.race([
+      runWorkers(),
+      new Promise<number>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('CPU multi-core benchmark timed out')), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+    if (Number.isFinite(measured) && measured > 0) {
+      return measured;
+    }
+  } catch {
+    // Fall back to single-thread Float32 GEMM below if worker_threads fails.
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    await Promise.allSettled(workers.map((w) => w.terminate()));
+  }
+
+  return opts.benchmarkMs !== undefined
+    ? benchmarkCpuGflops(opts.benchmarkMs)
+    : benchmarkCpuGflops();
+}
+
 /**
  * Probes native Node OS resources plus optional native `webgpu` (Dawn),
  * `onnxruntime-node`, NVIDIA CUDA, Apple Silicon Metal/MPS, and Python ML stacks.
@@ -2118,12 +2590,21 @@ export async function probeNodeCapabilitiesAsync(
   const runBenchmark = opts.runBenchmark !== false;
   const base = probeNodeCapabilities({
     tags: opts.tags,
-    runBenchmark,
-    benchmarkMs: opts.benchmarkMs
+    runBenchmark: false
   });
 
   const loadWebGpu = opts.loadWebGpu ?? tryLoadNodeWebGpu;
   const loadOnnxRuntime = opts.loadOnnxRuntime ?? tryLoadOnnxRuntimeNode;
+  const hasMockGpuProbes =
+    opts.probeNvidiaGpu !== undefined ||
+    opts.probeAppleSiliconGpu !== undefined ||
+    opts.benchmarkNativeGpu !== undefined;
+  const gpuCachePath =
+    opts.gpuBenchmarkCachePath !== undefined
+      ? opts.gpuBenchmarkCachePath
+      : hasMockGpuProbes
+        ? null
+        : path.join(os.tmpdir(), 'tabgrid-gpu-bench-cache.json');
 
   let gpu: GpuLike | null = null;
   let webgpu = false;
@@ -2238,27 +2719,49 @@ export async function probeNodeCapabilitiesAsync(
   let unifiedMemoryMb: number | undefined;
   let tags = base.tags;
 
-  const [nvidiaResult, appleResult, pythonMlResult] = await Promise.allSettled([
-    (opts.probeNvidiaGpu ?? probeNvidiaGpu)(),
-    (opts.probeAppleSiliconGpu ?? probeAppleSiliconGpu)(),
-    (opts.probePythonMlStack ?? probePythonMlStack)()
+  const cpuBenchPromise = runBenchmark
+    ? (opts.benchmarkCpuMultiCore ?? benchmarkNodeMultiCoreCpuGflops)({
+        benchmarkMs: opts.benchmarkMs
+      }).catch(() =>
+        opts.benchmarkMs !== undefined
+          ? benchmarkCpuGflops(opts.benchmarkMs)
+          : benchmarkCpuGflops()
+      )
+    : Promise.resolve(0);
+
+  const [cpuGflops, nvidiaResult, appleResult, pythonMlResult] = await Promise.all([
+    cpuBenchPromise,
+    (opts.probeNvidiaGpu ?? probeNvidiaGpu)().then(
+      (value) => ({ status: 'fulfilled' as const, value }),
+      (reason) => ({ status: 'rejected' as const, reason })
+    ),
+    (opts.probeAppleSiliconGpu ?? probeAppleSiliconGpu)().then(
+      (value) => ({ status: 'fulfilled' as const, value }),
+      (reason) => ({ status: 'rejected' as const, reason })
+    ),
+    (opts.probePythonMlStack ?? probePythonMlStack)().then(
+      (value) => ({ status: 'fulfilled' as const, value }),
+      (reason) => ({ status: 'rejected' as const, reason })
+    )
   ]);
 
+  let nvidiaInfo: NvidiaGpuInfo | null = null;
   if (nvidiaResult.status === 'fulfilled' && nvidiaResult.value) {
-    const nvidia = nvidiaResult.value;
+    nvidiaInfo = nvidiaResult.value;
     gpuVendor = gpuVendor || 'nvidia';
-    gpuRenderer = gpuRenderer || nvidia.name;
+    gpuRenderer = gpuRenderer || nvidiaInfo.name;
     addNativeGpuBackend('cuda');
-    const vramGb = Math.max(1, Math.round(nvidia.vramMb / 1024));
+    const vramGb = Math.max(1, Math.round(nvidiaInfo.vramMb / 1024));
     tags = normalizeTags([...tags, 'nvidia', 'cuda', `vram-${vramGb}gb`]);
   }
 
+  let appleInfo: AppleSiliconGpuInfo | null = null;
   if (appleResult.status === 'fulfilled' && appleResult.value) {
-    const apple = appleResult.value;
+    appleInfo = appleResult.value;
     gpuVendor = gpuVendor || 'apple';
-    gpuRenderer = gpuRenderer || apple.name;
-    if (apple.unifiedMemoryMb > 0) {
-      unifiedMemoryMb = apple.unifiedMemoryMb;
+    gpuRenderer = gpuRenderer || appleInfo.name;
+    if (appleInfo.unifiedMemoryMb > 0) {
+      unifiedMemoryMb = appleInfo.unifiedMemoryMb;
     }
     addNativeGpuBackend('metal');
     addNativeGpuBackend('mps');
@@ -2281,6 +2784,53 @@ export async function probeNodeCapabilitiesAsync(
     addMlFramework('onnxruntime');
   }
 
+  if (runBenchmark && (nvidiaInfo || appleInfo)) {
+    const cacheBackend = nvidiaInfo
+      ? 'cuda'
+      : mlFrameworks.includes('mlx')
+        ? 'mlx'
+        : 'mps';
+    const cacheKey = `${gpuVendor.toLowerCase()}|${gpuRenderer.toLowerCase()}|${nvidiaInfo?.driverVersion ?? ''}|${cacheBackend}`;
+
+    if (gpuGflops > 0) {
+      writeGpuBenchmarkCache(gpuCachePath, cacheKey, gpuGflops);
+    } else {
+      const benchNativeGpu = opts.benchmarkNativeGpu ?? runPythonGpuGemmBenchmark;
+      let measured = 0;
+
+      if (nvidiaInfo && isCudaBenchmarkSafe(nvidiaInfo) && mlFrameworks.includes('pytorch-cuda')) {
+        try {
+          measured = await benchNativeGpu('cuda');
+        } catch {
+          measured = 0;
+        }
+      } else if (appleInfo) {
+        const appleBackend = mlFrameworks.includes('mlx')
+          ? 'mlx'
+          : mlFrameworks.includes('pytorch-mps')
+            ? 'mps'
+            : null;
+        if (appleBackend && os.freemem() >= 512 * 1024 * 1024) {
+          try {
+            measured = await benchNativeGpu(appleBackend);
+          } catch {
+            measured = 0;
+          }
+        }
+      }
+
+      if (measured > 0) {
+        gpuGflops = round2Gflops(measured);
+        writeGpuBenchmarkCache(gpuCachePath, cacheKey, gpuGflops);
+      } else {
+        gpuGflops = readGpuBenchmarkCache(gpuCachePath, cacheKey);
+        if (gpuGflops <= 0) {
+          gpuGflops = estimateNativeGpuGflops(gpuRenderer, gpuVendor);
+        }
+      }
+    }
+  }
+
   const commandExec = opts.allowTrustedCommands === true;
   if (commandExec) {
     tags = normalizeTags([...tags, 'trusted-cmd']);
@@ -2292,6 +2842,7 @@ export async function probeNodeCapabilitiesAsync(
     ortProviders,
     capabilities: {
       ...base,
+      cpuGflops,
       webgpu,
       shaderF16,
       maxBufferSize,

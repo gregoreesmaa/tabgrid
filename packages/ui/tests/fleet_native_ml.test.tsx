@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-lib
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DeviceCapabilities, WorkerRecord } from '@tabgrid/protocol';
 import { FleetPanel } from '../src/components/FleetPanel';
+import { FleetRadar } from '../src/components/FleetRadar';
 import {
   TerminalJoinCard,
   buildTerminalJoinCommand
@@ -416,5 +417,43 @@ describe('Worker version badge & detectUiWorkerVersion', () => {
     expect(detectUiWorkerVersion()).toBe('ui-BI91gxr6');
 
     document.head.innerHTML = '';
+  });
+});
+
+describe('Fleet FLOPS TFLOPS formatting & CPU/GPU breakdown tooltips', () => {
+  it('renders Total GFLOPS as TFLOPS when >= 1000 with CPU + GPU breakdown tooltip and shows both in FleetRadar', () => {
+    const cudaNode = makeWorker('wrk-telkutaga', 'telkutaga', {
+      webgpu: false,
+      platform: 'windows',
+      cores: 16,
+      gpuVendor: 'nvidia',
+      gpuRenderer: 'NVIDIA GeForce RTX 4080 SUPER',
+      nativeGpuBackends: ['cuda'],
+      cpuGflops: 68.4,
+      gpuGflops: 46_000,
+      tags: ['cuda', 'vram-16gb']
+    });
+
+    const { container } = render(() => (
+      <FleetPanel workers={[cudaNode]} localWorkerId={null} connected={true} />
+    ));
+
+    const totalKpi = within(container).getByTestId('fleet-total-gflops');
+    expect(totalKpi).toHaveTextContent('46.07 TFLOPS');
+    expect(totalKpi).toHaveAttribute('title', 'CPU 68.4 GFLOPS + GPU 46.00 TFLOPS');
+
+    const row = container.querySelector('tr[data-worker-id="wrk-telkutaga"]') as HTMLElement;
+    expect(within(row).getByText('46.00 TFLOPS')).toBeInTheDocument();
+    expect(within(row).getByText('CPU 68.4 GFLOPS')).toBeInTheDocument();
+
+    const radar = render(() => (
+      <FleetRadar workers={[cudaNode]} localWorkerId={null} selectedWorkerId="wrk-telkutaga" />
+    ));
+    const radarNode = radar.container.querySelector(
+      '.tg-radar-node[data-worker-id="wrk-telkutaga"]'
+    ) as HTMLElement;
+    expect(radarNode).toBeInTheDocument();
+    expect(radar.container.textContent).toContain('GPU 46.00 TFLOPS');
+    expect(radar.container.textContent).toContain('CPU 68.4 GFLOPS');
   });
 });

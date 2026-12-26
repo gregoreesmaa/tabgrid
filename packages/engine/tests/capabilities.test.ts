@@ -412,31 +412,43 @@ describe('capabilities', () => {
     expect(computeRobustMedian([1.0, 10.0, 12.0, 100.0])).toBeCloseTo(11.0, 5);
   });
 
-  it('benchmarkCpuGflops rejects synthetic outlier trials and achieves low CV (< 20%) across 3 real runs', () => {
-    // Deterministic synthetic clock: 7 timed rounds with a 10x slow GC spike (0.01 ms)
-    // and a 10x fast spike (0.0001 ms) around nominal 0.001 ms rounds.
-    const roundDurationsMs = [0.001, 0.01, 0.001, 0.0001, 0.001, 0.001, 0.001];
-    let t = 0;
-    let step = 0;
-    const fakeClock = (): number => {
-      const idx = Math.floor(step / 2);
-      const isEnd = step % 2 === 1;
-      step++;
-      if (isEnd) {
-        t += roundDurationsMs[idx] ?? 0.001;
-      }
-      return t;
+  it('benchmarkCpuGflops computes exact 2*M*N*K Float32 GEMM FLOPs, rejects outlier trials, and achieves low CV (< 20%) across 3 real runs', () => {
+    // Deterministic synthetic clock: 7 timed rounds with a 10x slow GC spike (0.1 ms)
+    // and a 10x fast spike (0.001 ms) around nominal 0.01 ms rounds.
+    const roundDurationsMs = [0.01, 0.1, 0.01, 0.001, 0.01, 0.01, 0.01];
+    const makeFakeClock = () => {
+      let t = 0;
+      let step = 0;
+      return (): number => {
+        const idx = Math.floor(step / 2);
+        const isEnd = step % 2 === 1;
+        step++;
+        if (isEnd) {
+          t += roundDurationsMs[idx] ?? 0.01;
+        }
+        return t;
+      };
     };
 
-    const exactGflops = benchmarkCpuGflops({
+    // Default Float32 GEMM kernel: 2 batches * 2 * 32^3 = 131,072 FLOPs in 0.01 ms (1e-5 s) = 13.1072 -> 13.11 GFLOPS
+    const gemmGflops = benchmarkCpuGflops({
+      warmupRounds: 0,
+      rounds: 7,
+      batchesPerRound: 2,
+      matrixSize: 32,
+      nowMs: makeFakeClock()
+    });
+    expect(gemmGflops).toBe(13.11);
+
+    // Legacy innerIters compatibility: 5 * 64 * 32 = 10,240 FLOPs in 0.01 ms (1e-5 s) = 1.024 -> 1.02 GFLOPS
+    const legacyFmaGflops = benchmarkCpuGflops({
       warmupRounds: 0,
       rounds: 7,
       batchesPerRound: 5,
       innerIters: 64,
-      nowMs: fakeClock
+      nowMs: makeFakeClock()
     });
-    // 5 * 64 * 32 = 10,240 FLOPs in 0.001 ms (1e-6 s) = 10.24 GFLOPS
-    expect(exactGflops).toBe(10.24);
+    expect(legacyFmaGflops).toBe(1.02);
 
     // Real repeatability test: 3 consecutive default calls must have CV < 20%.
     const runs = [benchmarkCpuGflops(), benchmarkCpuGflops(), benchmarkCpuGflops()];
@@ -449,8 +461,13 @@ describe('capabilities', () => {
     expect(cv).toBeLessThan(0.2);
   });
 
-  it('benchmarkGpuGflops warms up, auto-scales workgroups on fast GPUs, clamps sub-ms timers, and takes median of 5 trials', async () => {
-    const dispatchedWorkgroups: number[] = [];
+  it('benchmarkGpuGflops runs Safari-safe tiled GEMM WGSL (2*M*N*K FLOPs), auto-scales submits, clamps sub-ms timers, and destroys all buffers', async () => {
+    const dispatchesPerSubmitLog: number[] = [];
+    const dispatchCoords: Array<[number, number, number | undefined]> = [];
+    const bufferDestroys: ReturnType<typeof vi.fn>[] = [];
+    const deviceDestroy = vi.fn();
+    let capturedWgsl = '';
+
     const adapter: GpuAdapterLike = {
       limits: { maxBufferSize: 2_147_483_648 },
       requestDevice: vi.fn().mockResolvedValue({
@@ -459,30 +476,45 @@ describe('capabilities', () => {
           submit: vi.fn(),
           onSubmittedWorkDone: vi.fn().mockResolvedValue(undefined)
         },
-        createShaderModule: vi.fn().mockReturnValue({}),
-        createBuffer: vi.fn().mockReturnValue({ destroy: vi.fn() }),
+        createShaderModule: vi.fn((desc: { code: string }) => {
+          capturedWgsl = desc.code;
+          return {
+            getCompilationInfo: vi.fn().mockResolvedValue({ messages: [] })
+          };
+        }),
+        createBuffer: vi.fn(() => {
+          const spy = vi.fn();
+          bufferDestroys.push(spy);
+          return { destroy: spy };
+        }),
         createComputePipeline: vi.fn().mockReturnValue({
           getBindGroupLayout: vi.fn().mockReturnValue({})
         }),
         createBindGroup: vi.fn().mockReturnValue({}),
         createCommandEncoder: vi.fn().mockReturnValue({
-          beginComputePass: vi.fn().mockReturnValue({
-            setPipeline: vi.fn(),
-            setBindGroup: vi.fn(),
-            dispatchWorkgroups: vi.fn((x: number) => {
-              dispatchedWorkgroups.push(x);
-            }),
-            end: vi.fn()
+          beginComputePass: vi.fn(() => {
+            let countInPass = 0;
+            return {
+              setPipeline: vi.fn(),
+              setBindGroup: vi.fn(),
+              dispatchWorkgroups: vi.fn((x: number, y?: number, z?: number) => {
+                countInPass++;
+                dispatchCoords.push([x, y ?? 1, z]);
+              }),
+              end: vi.fn(() => {
+                dispatchesPerSubmitLog.push(countInPass);
+              })
+            };
           }),
           finish: vi.fn().mockReturnValue({})
         }),
-        destroy: vi.fn()
+        destroy: deviceDestroy
       })
     };
 
-    // 2 warmup dispatches (first is 1 ms < 4 ms -> triggers scale up; second is 8 ms)
-    // followed by 5 timed dispatches: [0 ms (clamped to 0.5 ms), 10 ms, 10 ms, 10 ms, 100 ms (outlier)]
-    const dispatchDurationsMs = [1, 8, 0, 10, 10, 10, 100];
+    // 2 warmup submits (first is 1 ms < 4 ms -> triggers scale up 1 -> 8; second is 8 ms)
+    // followed by 5 timed submits: [0 ms (clamped to 0.5 ms), 10 ms, 10 ms, 10 ms, 100 ms (outlier)]
+    const submitDurationsMs = [1, 8, 0, 10, 10, 10, 100];
     let t = 0;
     let step = 0;
     const fakeClock = (): number => {
@@ -490,28 +522,39 @@ describe('capabilities', () => {
       const isEnd = step % 2 === 1;
       step++;
       if (isEnd) {
-        t += dispatchDurationsMs[idx] ?? 10;
+        t += submitDurationsMs[idx] ?? 10;
       }
       return t;
     };
 
-    const gflops = await benchmarkGpuGflops(adapter, { nowMs: fakeClock });
-    // 2 warmups + 5 timed = 7 total dispatches
-    expect(dispatchedWorkgroups).toHaveLength(7);
-    expect(dispatchedWorkgroups[0]).toBe(64);
-    // Warmup 1 was 1 ms < 4 ms, so workgroups scaled up (64 * 8 = 512)
-    expect(dispatchedWorkgroups[1]).toBe(512);
-    expect(dispatchedWorkgroups.slice(2)).toEqual([512, 512, 512, 512, 512]);
-    // 512 workgroups * 64 threads * 1024 iters * 32 FLOPs = 1,073,741,824 FLOPs
-    // Median timed duration is 10 ms (0.01 s) -> 107.3741824 GFLOPS -> 107.37
-    expect(gflops).toBe(107.37);
+    const gflops = await benchmarkGpuGflops(adapter, { matrixSize: 256, nowMs: fakeClock });
+    // Verify Safari/Metal-safe shared-memory tiled 4x4 register-blocked GEMM WGSL.
+    expect(capturedWgsl).toContain('var<workgroup> tileA');
+    expect(capturedWgsl).toContain('var<workgroup> tileB');
+    expect(capturedWgsl).toContain('workgroupBarrier()');
+    expect(capturedWgsl).toContain('@workgroup_size(8, 8, 1)');
+    expect(capturedWgsl).toContain('fma(');
 
-    // Timer clamping guard: if all 5 timed dispatches report 0 ms, clamp to minTrialMs (0.5 ms)
+    // 2 warmups + 5 timed = 7 submits; scaled from 1 to 8 dispatches per submit.
+    expect(dispatchesPerSubmitLog).toEqual([1, 8, 8, 8, 8, 8, 8]);
+    // 256 / 32 = 8 workgroups in X and Y.
+    expect(dispatchCoords[0]).toEqual([8, 8, 1]);
+    // 8 dispatches * 2 * 256^3 = 268,435,456 FLOPs in median 10 ms (0.01 s) = 26.8435456 -> 26.84 GFLOPS
+    expect(gflops).toBe(26.84);
+    // All 4 GPU buffers (paramBuf, bufA, bufB, bufC) and device must be destroyed cleanly.
+    expect(bufferDestroys).toHaveLength(4);
+    for (const spy of bufferDestroys) {
+      expect(spy).toHaveBeenCalledTimes(1);
+    }
+    expect(deviceDestroy).toHaveBeenCalledTimes(1);
+
+    // Timer clamping guard: if all 5 timed submits report 0 ms, clamp to minTrialMs (0.5 ms)
     let zeroClockCalls = 0;
     const clampedGflops = await benchmarkGpuGflops(adapter, {
       warmupDispatches: 0,
       timedDispatches: 5,
-      initialWorkgroups: 64,
+      matrixSize: 256,
+      initialDispatches: 1,
       minTrialMs: 0.5,
       nowMs: () => {
         zeroClockCalls++;
@@ -519,8 +562,34 @@ describe('capabilities', () => {
       }
     });
     expect(zeroClockCalls).toBe(10);
-    // 64 * 64 * 1024 * 32 = 134,217,728 FLOPs / 0.0005 s = 268.435456 GFLOPS -> 268.44
-    expect(clampedGflops).toBe(268.44);
+    // 1 dispatch * 2 * 256^3 = 33,554,432 FLOPs / 0.0005 s = 67.108864 -> 67.11 GFLOPS
+    expect(clampedGflops).toBe(67.11);
+
+    // Returns 0 cleanly if WGSL compilation emits an error and still destroys device.
+    const badShaderAdapter: GpuAdapterLike = {
+      limits: { maxBufferSize: 16 * 1024 * 1024 },
+      requestDevice: vi.fn().mockResolvedValue({
+        queue: { writeBuffer: vi.fn(), submit: vi.fn(), onSubmittedWorkDone: vi.fn() },
+        createShaderModule: vi.fn().mockReturnValue({
+          getCompilationInfo: vi.fn().mockResolvedValue({
+            messages: [{ type: 'error', message: 'wgsl compile error' }]
+          })
+        }),
+        createBuffer: vi.fn().mockReturnValue({ destroy: vi.fn() }),
+        createComputePipeline: vi.fn(),
+        createBindGroup: vi.fn(),
+        createCommandEncoder: vi.fn(),
+        destroy: vi.fn()
+      })
+    };
+    expect(await benchmarkGpuGflops(badShaderAdapter)).toBe(0);
+    // Returns 0 cleanly if maxBufferSize cannot even hold a 32x32 f32 matrix.
+    const tinyAdapter: GpuAdapterLike = {
+      limits: { maxBufferSize: 1024 },
+      requestDevice: vi.fn()
+    };
+    expect(await benchmarkGpuGflops(tinyAdapter)).toBe(0);
+    expect(tinyAdapter.requestDevice).not.toHaveBeenCalled();
   });
 
   it('calls destroy() on temporary WebNN NPU context during capability probe', async () => {

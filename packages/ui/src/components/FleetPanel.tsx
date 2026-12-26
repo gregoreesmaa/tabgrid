@@ -593,7 +593,15 @@ export function FleetPanel(props: FleetPanelProps) {
           </span>
           <span class="text-sm font-semibold tabular-nums text-ink">{summary().gpuNodes}</span>
         </div>
-        <div class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
+        <div
+          class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent"
+          title={
+            summary().totalGflops > 0
+              ? `CPU ${summary().totalCpuGflops > 0 ? formatGflops(summary().totalCpuGflops) : '0 GFLOPS'} + GPU ${summary().totalGpuGflops > 0 ? formatGflops(summary().totalGpuGflops) : '0 GFLOPS'}`
+              : 'No benchmark FLOPS reported yet'
+          }
+          data-testid="fleet-total-gflops"
+        >
           <span class="text-[11px] font-medium text-muted">Total GFLOPS</span>
           <span class="text-sm font-semibold tabular-nums text-ink">
             {summary().totalGflops > 0 ? formatGflops(summary().totalGflops) : '0 GFLOPS'}
@@ -807,8 +815,11 @@ export function FleetPanel(props: FleetPanelProps) {
                                   </span>
                                 </Show>
 
-                                <Show when={caps().gpuGflops}>
-                                  <span class="text-[11px] font-medium tabular-nums text-muted">
+                                <Show when={caps().gpuGflops && caps().gpuGflops! > 0}>
+                                  <span
+                                    class="text-[11px] font-medium tabular-nums text-muted"
+                                    title={`GPU ${formatGflops(caps().gpuGflops)}${caps().cpuGflops && caps().cpuGflops! > 0 ? ` · CPU ${formatGflops(caps().cpuGflops)}` : ''}`}
+                                  >
                                     {formatGflops(caps().gpuGflops)}
                                   </span>
                                 </Show>

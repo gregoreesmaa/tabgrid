@@ -50,13 +50,15 @@ export interface BenchmarkCpuOptions {
   durationMs?: number;
   /** Number of warmup passes before timed trials (default: 2). */
   warmupRounds?: number;
-  /** Target duration per warmup pass in ms (default: 25, ~50 ms total). */
+  /** Target duration per warmup pass in ms (default: 30, ~60 ms total). */
   warmupMs?: number;
-  /** Number of independent timed rounds (default: 7). */
+  /** Number of independent timed rounds (default: 7, must be >= 5 for robust median). */
   rounds?: number;
   /** Target duration per timed round in ms (default: 45). */
   roundMs?: number;
-  /** Inner unrolled loop iterations per batch (default: 4096). */
+  /** Square matrix dimension M=N=K (multiple of 4) for Float32 GEMM (default: 64). */
+  matrixSize?: number;
+  /** Legacy inner unrolled FMA loop iterations per batch (overrides Float32 GEMM when set). */
   innerIters?: number;
   /** Fixed batches per timed round (skips warmup calibration when provided). */
   batchesPerRound?: number;
@@ -65,17 +67,23 @@ export interface BenchmarkCpuOptions {
 }
 
 export interface BenchmarkGpuOptions {
-  /** Number of warmup dispatches before timed trials (default: 2). */
+  /** Number of warmup submits before timed trials (default: 2). */
   warmupDispatches?: number;
-  /** Number of timed dispatches (default: 5). */
+  /** Number of timed submits (default: 5). */
   timedDispatches?: number;
-  /** Initial workgroups per dispatch (default: 64). */
+  /** Square GEMM dimension M=N=K (multiple of 32, default: 512, clamped to buffer limits). */
+  matrixSize?: number;
+  /** Initial GEMM dispatches per submit (default: 1). */
+  initialDispatches?: number;
+  /** Maximum GEMM dispatches per submit when auto-scaling fast GPUs (default: 128). */
+  maxDispatchesPerSubmit?: number;
+  /** Deprecated alias kept for option compatibility (unused by GEMM kernel). */
   initialWorkgroups?: number;
-  /** Maximum workgroups when auto-scaling fast GPUs (default: 4096). */
+  /** Deprecated alias kept for option compatibility (unused by GEMM kernel). */
   maxWorkgroups?: number;
-  /** Minimum warmup dispatch duration in ms before scaling up workgroups (default: 4). */
+  /** Minimum warmup submit duration in ms before scaling up dispatches (default: 4). */
   minWarmupMs?: number;
-  /** Minimum valid dispatch duration in ms to guard against timer clamping (default: 0.5). */
+  /** Minimum valid submit duration in ms to guard against timer clamping (default: 0.5). */
   minTrialMs?: number;
   /** Injectable high-resolution clock in ms (defaults to hrtime.bigint / performance.now). */
   nowMs?: () => number;
@@ -232,8 +240,66 @@ function formatBytes(bytes: number): string {
 }
 
 /**
+ * Executes a fixed number of batches of an unrolled 2x4 register-blocked
+ * Float32 GEMM (`C = A * B` of size `dim x dim`), executing exact
+ * `2 * dim^3` FLOPs per matrix multiply with zero clock reads inside the kernel.
+ */
+function runCpuGemmBatch(
+  batches: number,
+  dim: number,
+  a: Float32Array,
+  b: Float32Array,
+  c: Float32Array
+): number {
+  let acc = 0;
+  for (let batch = 0; batch < batches; batch++) {
+    for (let i = 0; i < dim; i += 2) {
+      const r0 = i * dim;
+      const r1 = r0 + dim;
+      for (let j = 0; j < dim; j += 4) {
+        let c00 = 0;
+        let c01 = 0;
+        let c02 = 0;
+        let c03 = 0;
+        let c10 = 0;
+        let c11 = 0;
+        let c12 = 0;
+        let c13 = 0;
+        for (let k = 0; k < dim; k++) {
+          const a0 = a[r0 + k]!;
+          const a1 = a[r1 + k]!;
+          const bk = k * dim + j;
+          const b0 = b[bk]!;
+          const b1 = b[bk + 1]!;
+          const b2 = b[bk + 2]!;
+          const b3 = b[bk + 3]!;
+          c00 += a0 * b0;
+          c01 += a0 * b1;
+          c02 += a0 * b2;
+          c03 += a0 * b3;
+          c10 += a1 * b0;
+          c11 += a1 * b1;
+          c12 += a1 * b2;
+          c13 += a1 * b3;
+        }
+        c[r0 + j] = c00;
+        c[r0 + j + 1] = c01;
+        c[r0 + j + 2] = c02;
+        c[r0 + j + 3] = c03;
+        c[r1 + j] = c10;
+        c[r1 + j + 1] = c11;
+        c[r1 + j + 2] = c12;
+        c[r1 + j + 3] = c13;
+      }
+    }
+    acc += c[0]! + c[dim * dim - 1]!;
+  }
+  return acc;
+}
+
+/**
  * Executes a fixed number of batches of an 8-way unrolled Float64 FMA loop
- * with zero clock reads inside the hot kernel.
+ * when legacy `innerIters` is explicitly requested.
  * Each inner step executes 8 accumulators * 2 FMAs * 2 FLOPs = 32 FLOPs.
  */
 function runCpuFmaBatch(batches: number, innerIters: number): number {
@@ -273,12 +339,13 @@ function runCpuFmaBatch(batches: number, innerIters: number): number {
 }
 
 /**
- * Multi-trial Float64 FMA micro-benchmark computing repeatable CPU throughput
+ * Multi-trial Float32 GEMM micro-benchmark computing repeatable CPU throughput
  * in GFLOPS:
- *  - Warmup phase (default: 2 passes, ~50 ms total) to trigger JIT tier-up
+ *  - Warmup phase (default: 2 passes, ~60 ms total) to trigger JIT tier-up
  *    (TurboFan / JSC FTL), ramp CPU boost clocks, and calibrate batch size.
  *  - Timed phase (default: 7 independent fixed-batch rounds, ~45 ms each).
- *  - Interquartile median (`computeRobustMedian`) discarding outlier trials.
+ *  - Exact `2 * M * N * K` FLOP accounting and robust median (`computeRobustMedian`)
+ *    discarding transient load/GC outlier trials.
  */
 export function benchmarkCpuGflops(
   optionsOrDurationMs: number | BenchmarkCpuOptions = {}
@@ -304,10 +371,34 @@ export function benchmarkCpuGflops(
     return 0;
   }
 
-  const innerIters =
-    opts.innerIters !== undefined && Number.isFinite(opts.innerIters) && opts.innerIters > 0
-      ? Math.floor(opts.innerIters)
-      : 4096;
+  const useLegacyFma =
+    opts.innerIters !== undefined && Number.isFinite(opts.innerIters) && opts.innerIters > 0;
+  const innerIters = useLegacyFma ? Math.floor(opts.innerIters!) : 0;
+
+  const rawDim =
+    opts.matrixSize !== undefined && Number.isFinite(opts.matrixSize) && opts.matrixSize >= 4
+      ? Math.floor(opts.matrixSize)
+      : 64;
+  const dim = Math.max(4, Math.floor(rawDim / 4) * 4);
+
+  let matA: Float32Array | null = null;
+  let matB: Float32Array | null = null;
+  let matC: Float32Array | null = null;
+  if (!useLegacyFma) {
+    const len = dim * dim;
+    matA = new Float32Array(len);
+    matB = new Float32Array(len);
+    matC = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      matA[i] = Math.fround(1.0 + (i & 7) * 0.001);
+      matB[i] = Math.fround(0.999 - (i & 7) * 0.001);
+    }
+  }
+
+  const runBatch = (batches: number): number =>
+    useLegacyFma
+      ? runCpuFmaBatch(batches, innerIters)
+      : runCpuGemmBatch(batches, dim, matA!, matB!, matC!);
 
   // When a caller passes an explicit durationMs budget (e.g. fast tests passing 10 ms),
   // scale warmup and per-round targets proportionally while preserving multi-trial median.
@@ -316,7 +407,7 @@ export function benchmarkCpuGflops(
       ? Math.max(0.5, opts.warmupMs)
       : opts.durationMs !== undefined
         ? Math.max(1, opts.durationMs * 0.15)
-        : 25;
+        : 30;
   const roundMs =
     opts.roundMs !== undefined
       ? Math.max(0.5, opts.roundMs)
@@ -324,22 +415,23 @@ export function benchmarkCpuGflops(
         ? Math.max(1, opts.durationMs * 0.1)
         : 45;
 
-  // 8 accumulators * 2 FMAs each * 2 FLOPs per FMA = 32 FLOPs per inner step
-  const flopsPerBatch = innerIters * 32;
+  const flopsPerBatch = useLegacyFma ? innerIters * 32 : 2 * dim * dim * dim;
   let sink = 0;
 
   // Phase 1: Warmup passes (JIT tier-up + CPU clock ramp + batch-rate calibration).
+  // Keep peak steady-state rate so an initial cold-JIT warmup pass never under-sizes rounds.
   let calibratedBatchesPerMs = 0;
+  const minWarmupBatches = useLegacyFma || opts.durationMs !== undefined ? 1 : 8;
   for (let w = 0; w < warmupRounds; w++) {
     const wStart = clock();
     let wBatches = 0;
     do {
-      sink += runCpuFmaBatch(1, innerIters);
+      sink += runBatch(1);
       wBatches++;
-    } while (clock() - wStart < warmupMs);
+    } while (wBatches < minWarmupBatches || clock() - wStart < warmupMs);
     const wElapsed = clock() - wStart;
     if (wElapsed > 0) {
-      calibratedBatchesPerMs = wBatches / wElapsed;
+      calibratedBatchesPerMs = Math.max(calibratedBatchesPerMs, wBatches / wElapsed);
     }
   }
 
@@ -350,11 +442,11 @@ export function benchmarkCpuGflops(
 
   const flopsPerRound = batchesPerRound * flopsPerBatch;
 
-  // Phase 2: 7 independent fixed-batch timed rounds.
+  // Phase 2: Independent fixed-batch timed rounds (default: 7).
   const trialGflops: number[] = [];
   for (let r = 0; r < rounds; r++) {
     const t0 = clock();
-    sink += runCpuFmaBatch(batchesPerRound, innerIters);
+    sink += runBatch(batchesPerRound);
     const dt = clock() - t0;
     if (Number.isFinite(dt) && dt > 0) {
       trialGflops.push(flopsPerRound / ((dt / 1000) * 1e9));
@@ -368,56 +460,98 @@ export function benchmarkCpuGflops(
   return round2(computeRobustMedian(trialGflops));
 }
 
-const GPU_BENCH_WGSL = /* wgsl */ `
-struct Params {
-  iters: u32,
+const GPU_GEMM_BENCH_WGSL = /* wgsl */ `
+struct GemmParams {
+  dim: u32,
   _pad0: u32,
   _pad1: u32,
   _pad2: u32,
 };
 
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read_write> outBuf: array<f32>;
+@group(0) @binding(0) var<uniform> params: GemmParams;
+@group(0) @binding(1) var<storage, read> matA: array<f32>;
+@group(0) @binding(2) var<storage, read> matB: array<f32>;
+@group(0) @binding(3) var<storage, read_write> matC: array<f32>;
 
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx = gid.x;
-  var a0 = 1.0001 + f32(idx & 7u) * 0.0001;
-  var a1 = 1.0002;
-  var a2 = 1.0003;
-  var a3 = 1.0004;
-  let m = 0.9999997;
-  let c = 0.0000003;
-  for (var i = 0u; i < params.iters; i = i + 1u) {
-    a0 = fma(a0, m, c);
-    a1 = fma(a1, m, c);
-    a2 = fma(a2, m, c);
-    a3 = fma(a3, m, c);
-    a0 = fma(a0, m, c);
-    a1 = fma(a1, m, c);
-    a2 = fma(a2, m, c);
-    a3 = fma(a3, m, c);
-    a0 = fma(a0, m, c);
-    a1 = fma(a1, m, c);
-    a2 = fma(a2, m, c);
-    a3 = fma(a3, m, c);
-    a0 = fma(a0, m, c);
-    a1 = fma(a1, m, c);
-    a2 = fma(a2, m, c);
-    a3 = fma(a3, m, c);
+const TILE_DIM: u32 = 32u;
+const TILE_K: u32 = 16u;
+
+var<workgroup> tileA: array<f32, 512>;
+var<workgroup> tileB: array<f32, 512>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let dim = params.dim;
+  let lx = lid.x;
+  let ly = lid.y;
+  let tid = ly * 8u + lx;
+  let baseRow = wid.y * TILE_DIM + ly * 4u;
+  let baseCol = wid.x * TILE_DIM + lx * 4u;
+
+  var c00: f32 = 0.0; var c01: f32 = 0.0; var c02: f32 = 0.0; var c03: f32 = 0.0;
+  var c10: f32 = 0.0; var c11: f32 = 0.0; var c12: f32 = 0.0; var c13: f32 = 0.0;
+  var c20: f32 = 0.0; var c21: f32 = 0.0; var c22: f32 = 0.0; var c23: f32 = 0.0;
+  var c30: f32 = 0.0; var c31: f32 = 0.0; var c32: f32 = 0.0; var c33: f32 = 0.0;
+
+  for (var kt: u32 = 0u; kt < dim; kt = kt + TILE_K) {
+    for (var step: u32 = 0u; step < 8u; step = step + 1u) {
+      let idx = tid + step * 64u;
+      let aRow = idx / TILE_K;
+      let aCol = idx % TILE_K;
+      tileA[idx] = matA[(wid.y * TILE_DIM + aRow) * dim + (kt + aCol)];
+
+      let bRow = idx / TILE_DIM;
+      let bCol = idx % TILE_DIM;
+      tileB[idx] = matB[(kt + bRow) * dim + (wid.x * TILE_DIM + bCol)];
+    }
+
+    workgroupBarrier();
+
+    for (var k: u32 = 0u; k < TILE_K; k = k + 1u) {
+      let aOff = (ly * 4u) * TILE_K + k;
+      let a0 = tileA[aOff];
+      let a1 = tileA[aOff + TILE_K];
+      let a2 = tileA[aOff + 2u * TILE_K];
+      let a3 = tileA[aOff + 3u * TILE_K];
+
+      let bOff = k * TILE_DIM + (lx * 4u);
+      let b0 = tileB[bOff];
+      let b1 = tileB[bOff + 1u];
+      let b2 = tileB[bOff + 2u];
+      let b3 = tileB[bOff + 3u];
+
+      c00 = fma(a0, b0, c00); c01 = fma(a0, b1, c01); c02 = fma(a0, b2, c02); c03 = fma(a0, b3, c03);
+      c10 = fma(a1, b0, c10); c11 = fma(a1, b1, c11); c12 = fma(a1, b2, c12); c13 = fma(a1, b3, c13);
+      c20 = fma(a2, b0, c20); c21 = fma(a2, b1, c21); c22 = fma(a2, b2, c22); c23 = fma(a2, b3, c23);
+      c30 = fma(a3, b0, c30); c31 = fma(a3, b1, c31); c32 = fma(a3, b2, c32); c33 = fma(a3, b3, c33);
+    }
+
+    workgroupBarrier();
   }
-  outBuf[idx] = a0 + a1 + a2 + a3;
+
+  let r0 = baseRow * dim + baseCol;
+  let r1 = r0 + dim;
+  let r2 = r1 + dim;
+  let r3 = r2 + dim;
+  matC[r0] = c00; matC[r0 + 1u] = c01; matC[r0 + 2u] = c02; matC[r0 + 3u] = c03;
+  matC[r1] = c10; matC[r1 + 1u] = c11; matC[r1 + 2u] = c12; matC[r1 + 3u] = c13;
+  matC[r2] = c20; matC[r2 + 1u] = c21; matC[r2 + 2u] = c22; matC[r2 + 3u] = c23;
+  matC[r3] = c30; matC[r3 + 1u] = c31; matC[r3 + 2u] = c32; matC[r3 + 3u] = c33;
 }
 `;
 
 /**
- * Runs a WGSL compute shader performing unrolled `fma()` iterations per
- * invocation, awaits `queue.onSubmittedWorkDone()`, and returns measured GFLOPS:
- *  - 2 warmup dispatches to stabilize Metal/Dawn/D3D12 shader pipelines & GPU clocks,
- *    auto-scaling workgroup count if the first warmup completes in < 4 ms.
- *  - 5 timed dispatches with `onSubmittedWorkDone()` strictly inside the timer,
- *    guarding against sub-0.5 ms timer clamping and taking the robust median
- *    (discarding fastest & slowest outliers).
+ * Runs a shared-memory tiled, 4x4 register-blocked FP32 GEMM WGSL compute shader
+ * (`2 * M * N * K` FLOPs per dispatch), awaits `queue.onSubmittedWorkDone()`, and
+ * returns measured GFLOPS:
+ *  - 2 warmup submits to compile the pipeline, stabilize GPU boost clocks, and
+ *    auto-scale dispatches per submit if a single pass completes in < 4 ms.
+ *  - 5 timed submits with `onSubmittedWorkDone()` strictly inside the timer,
+ *    guarding against sub-0.5 ms timer clamping and taking the robust median.
+ * Cleans up all GPU buffers and device handles in `finally` with zero leaks.
  * Returns 0 if WebGPU device creation or execution is unavailable or fails.
  */
 export async function benchmarkGpuGflops(
@@ -447,15 +581,21 @@ export async function benchmarkGpuGflops(
     return 0;
   }
 
-  const workgroupSize = 64;
-  const initialWorkgroups =
-    opts.initialWorkgroups !== undefined && Number.isFinite(opts.initialWorkgroups) && opts.initialWorkgroups > 0
-      ? Math.floor(opts.initialWorkgroups)
-      : 64;
-  const requestedMaxWorkgroups =
-    opts.maxWorkgroups !== undefined && Number.isFinite(opts.maxWorkgroups) && opts.maxWorkgroups >= initialWorkgroups
-      ? Math.floor(opts.maxWorkgroups)
-      : 4096;
+  const tileSize = 32;
+  const requestedDim =
+    opts.matrixSize !== undefined && Number.isFinite(opts.matrixSize) && opts.matrixSize >= tileSize
+      ? Math.floor(opts.matrixSize / tileSize) * tileSize
+      : 512;
+  const initialDispatches =
+    opts.initialDispatches !== undefined && Number.isFinite(opts.initialDispatches) && opts.initialDispatches > 0
+      ? Math.floor(opts.initialDispatches)
+      : 1;
+  const maxDispatchesPerSubmit =
+    opts.maxDispatchesPerSubmit !== undefined &&
+    Number.isFinite(opts.maxDispatchesPerSubmit) &&
+    opts.maxDispatchesPerSubmit >= initialDispatches
+      ? Math.floor(opts.maxDispatchesPerSubmit)
+      : 128;
   const minWarmupMs =
     opts.minWarmupMs !== undefined && Number.isFinite(opts.minWarmupMs) && opts.minWarmupMs >= 0
       ? opts.minWarmupMs
@@ -465,19 +605,40 @@ export async function benchmarkGpuGflops(
       ? opts.minTrialMs
       : 0.5;
 
-  const limitBytes = adapter.limits?.maxBufferSize;
-  const maxWorkgroupsByLimit =
-    typeof limitBytes === 'number' && Number.isFinite(limitBytes) && limitBytes > 0
-      ? Math.floor(limitBytes / (workgroupSize * 4))
-      : requestedMaxWorkgroups;
-  const effectiveMaxWorkgroups = Math.max(
-    initialWorkgroups,
-    Math.min(requestedMaxWorkgroups, maxWorkgroupsByLimit)
-  );
+  const limitCandidates = [
+    adapter.limits?.maxBufferSize,
+    adapter.limits?.maxStorageBufferBindingSize
+  ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+  const maxAllowedBufferBytes =
+    limitCandidates.length > 0 ? Math.min(...limitCandidates) : Number.POSITIVE_INFINITY;
+  if (maxAllowedBufferBytes < tileSize * tileSize * 4) {
+    return 0;
+  }
+
+  let dim = requestedDim;
+  while (dim > tileSize && dim * dim * 4 > maxAllowedBufferBytes) {
+    dim -= tileSize;
+  }
+  dim = Math.max(tileSize, Math.floor(dim / tileSize) * tileSize);
+  const workgroupsXY = Math.max(1, dim / tileSize);
+  const maxWorkgroupsPerDim = adapter.limits?.maxComputeWorkgroupsPerDimension;
+  if (
+    typeof maxWorkgroupsPerDim === 'number' &&
+    Number.isFinite(maxWorkgroupsPerDim) &&
+    maxWorkgroupsPerDim > 0 &&
+    workgroupsXY > maxWorkgroupsPerDim
+  ) {
+    dim = Math.max(tileSize, Math.floor(maxWorkgroupsPerDim) * tileSize);
+  }
+  const finalWorkgroupsXY = Math.max(1, dim / tileSize);
+  const matrixElemCount = dim * dim;
+  const matrixByteSize = matrixElemCount * 4;
 
   let device: GpuDeviceLike | null = null;
   let paramBuf: GpuBufferLike | null = null;
-  let outBuf: GpuBufferLike | null = null;
+  let bufA: GpuBufferLike | null = null;
+  let bufB: GpuBufferLike | null = null;
+  let bufC: GpuBufferLike | null = null;
 
   try {
     device = await adapter.requestDevice();
@@ -485,7 +646,6 @@ export async function benchmarkGpuGflops(
       return 0;
     }
 
-    const itersPerDispatch = 1024;
     const usageFlags = (globalThis as { GPUBufferUsage?: Record<string, number> }).GPUBufferUsage;
     const UNIFORM = usageFlags?.UNIFORM ?? 0x40;
     const STORAGE = usageFlags?.STORAGE ?? 0x80;
@@ -504,7 +664,14 @@ export async function benchmarkGpuGflops(
     }
 
     try {
-      const shaderModule = device.createShaderModule({ code: GPU_BENCH_WGSL });
+      const shaderModule = device.createShaderModule({ code: GPU_GEMM_BENCH_WGSL });
+      if (typeof shaderModule.getCompilationInfo === 'function') {
+        const info = await shaderModule.getCompilationInfo();
+        if (info.messages.some((m) => m.type === 'error')) {
+          return 0;
+        }
+      }
+
       const pipeline = device.createComputePipeline({
         layout: 'auto',
         compute: { module: shaderModule, entryPoint: 'main' }
@@ -514,57 +681,75 @@ export async function benchmarkGpuGflops(
         size: 16,
         usage: UNIFORM | COPY_DST
       });
-      // Allocate output buffer for effectiveMaxWorkgroups so dynamic workgroup
-      // scaling never writes out of bounds or requires rebinding.
-      outBuf = device.createBuffer({
-        size: effectiveMaxWorkgroups * workgroupSize * 4,
+      bufA = device.createBuffer({
+        size: matrixByteSize,
+        usage: STORAGE | COPY_DST
+      });
+      bufB = device.createBuffer({
+        size: matrixByteSize,
+        usage: STORAGE | COPY_DST
+      });
+      bufC = device.createBuffer({
+        size: matrixByteSize,
         usage: STORAGE
       });
 
-      device.queue.writeBuffer(paramBuf, 0, new Uint32Array([itersPerDispatch, 0, 0, 0]));
+      const hostA = new Float32Array(matrixElemCount);
+      const hostB = new Float32Array(matrixElemCount);
+      for (let i = 0; i < matrixElemCount; i++) {
+        hostA[i] = Math.fround(1.0 + (i & 7) * 0.001);
+        hostB[i] = Math.fround(0.999 - (i & 7) * 0.001);
+      }
+
+      device.queue.writeBuffer(paramBuf, 0, new Uint32Array([dim, 0, 0, 0]));
+      device.queue.writeBuffer(bufA, 0, hostA);
+      device.queue.writeBuffer(bufB, 0, hostB);
 
       const bindGroup = device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: paramBuf } },
-          { binding: 1, resource: { buffer: outBuf } }
+          { binding: 1, resource: { buffer: bufA } },
+          { binding: 2, resource: { buffer: bufB } },
+          { binding: 3, resource: { buffer: bufC } }
         ]
       });
 
-      const runDispatch = async (wg: number): Promise<number> => {
+      const runSubmit = async (dispatches: number): Promise<number> => {
         const t0 = clock();
         const encoder = device!.createCommandEncoder();
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, bindGroup);
-        pass.dispatchWorkgroups(wg);
+        for (let d = 0; d < dispatches; d++) {
+          pass.dispatchWorkgroups(finalWorkgroupsXY, finalWorkgroupsXY, 1);
+        }
         pass.end();
         device!.queue.submit([encoder.finish()]);
         await device!.queue.onSubmittedWorkDone!();
         return clock() - t0;
       };
 
-      let workgroups = initialWorkgroups;
+      let dispatchesPerSubmit = initialDispatches;
 
-      // Phase 1: Warmup dispatches with adaptive workgroup scaling for fast GPUs.
+      // Phase 1: Warmup submits with adaptive dispatch scaling for fast GPUs.
       for (let w = 0; w < warmupDispatches; w++) {
-        const dt = await runDispatch(workgroups);
-        if (dt < minWarmupMs && workgroups < effectiveMaxWorkgroups) {
+        const dt = await runSubmit(dispatchesPerSubmit);
+        if (dt < minWarmupMs && dispatchesPerSubmit < maxDispatchesPerSubmit) {
           const targetMs = Math.max(minWarmupMs * 2, 8);
           const scale =
             dt <= 0.1 ? 8 : Math.max(2, Math.ceil(targetMs / Math.max(dt, 0.25)));
-          workgroups = Math.min(effectiveMaxWorkgroups, workgroups * scale);
+          dispatchesPerSubmit = Math.min(maxDispatchesPerSubmit, dispatchesPerSubmit * scale);
         }
       }
 
-      // Phase 2: 5 independent timed dispatches, guarding against timer clamping.
-      // 16 fma() calls per loop iteration * 2 FLOPs per fma = 32 FLOPs per iter.
-      const flopsPerDispatch = workgroups * workgroupSize * itersPerDispatch * 32;
+      // Phase 2: Timed submits. Exact GEMM FLOPs = 2 * M * N * K per dispatch.
+      const flopsPerSubmit = dispatchesPerSubmit * 2 * dim * dim * dim;
       for (let i = 0; i < timedDispatches; i++) {
-        const dt = await runDispatch(workgroups);
+        const dt = await runSubmit(dispatchesPerSubmit);
         if (Number.isFinite(dt) && dt >= 0) {
           const safeDt = Math.max(dt, minTrialMs);
-          trialGflops.push(flopsPerDispatch / ((safeDt / 1000) * 1e9));
+          trialGflops.push(flopsPerSubmit / ((safeDt / 1000) * 1e9));
         }
       }
     } finally {
@@ -587,7 +772,9 @@ export async function benchmarkGpuGflops(
   } finally {
     try {
       paramBuf?.destroy?.();
-      outBuf?.destroy?.();
+      bufA?.destroy?.();
+      bufB?.destroy?.();
+      bufC?.destroy?.();
       device?.destroy?.();
     } catch {
       // Ignore cleanup failures.

@@ -175,7 +175,8 @@ function formatHardwareSummary(worker: WorkerRecord): string {
   parts.push(`${caps.cores} ${caps.cores === 1 ? 'core' : 'cores'}`);
   if (caps.gpuGflops && caps.gpuGflops > 0) {
     parts.push(`GPU ${formatGflops(caps.gpuGflops)}`);
-  } else if (caps.cpuGflops && caps.cpuGflops > 0) {
+  }
+  if (caps.cpuGflops && caps.cpuGflops > 0) {
     parts.push(`CPU ${formatGflops(caps.cpuGflops)}`);
   }
   return parts.join(' \u00b7 ');

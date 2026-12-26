@@ -1827,7 +1827,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
       pushActivity(
         'info',
         'probe',
-        `Probed ${probed.cores} cores, GPU: ${probed.webgpu ? 'WebGPU' : 'none'}, CPU: ${(probed.cpuGflops ?? 0).toFixed(1)} GFLOPS`
+        `Probed ${probed.cores} cores, GPU: ${probed.webgpu ? 'WebGPU' : 'none'}, CPU: ${(probed.cpuGflops ?? 0).toFixed(1)} GFLOPS${probed.gpuGflops && probed.gpuGflops > 0 ? `, GPU: ${probed.gpuGflops >= 1000 ? `${(probed.gpuGflops / 1000).toFixed(2)} TFLOPS` : `${probed.gpuGflops.toFixed(1)} GFLOPS`}` : ''}`
       );
     } catch (error) {
       if (disposed) {

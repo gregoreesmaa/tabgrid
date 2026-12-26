@@ -17,8 +17,11 @@ import {
   type MetricsPayload
 } from '../src/cli.js';
 import {
+  benchmarkNodeMultiCoreCpuGflops,
   detectOnnxExecutionProviders,
+  estimateNativeGpuGflops,
   formatCapabilityBanner,
+  isCudaBenchmarkSafe,
   OnnxRuntimeNodeExecutor,
   parseDarwinBattery,
   parseLinuxBattery,
@@ -1644,5 +1647,216 @@ describe('NVIDIA CUDA GPU capability detection and display', () => {
       caps: probed.capabilities
     });
     expect(banner).toContain('GPU / NPU   : none | npu=false');
+  });
+});
+
+describe('Multi-core CPU and safe native GPU FLOPS benchmarking', () => {
+  it('parses 5-column nvidia-smi telemetry and enforces CUDA safety gate strictly', () => {
+    expect(
+      parseNvidiaSmiOutput('NVIDIA GeForce RTX 4080 SUPER, 16376, 12622, 37, 610.88\n')
+    ).toEqual({
+      name: 'NVIDIA GeForce RTX 4080 SUPER',
+      vramMb: 16376,
+      vramUsedMb: 12622,
+      gpuUtilPct: 37,
+      driverVersion: '610.88'
+    });
+
+    // Missing/N/A utilization or memory is tolerated cleanly without bogus numbers.
+    expect(
+      parseNvidiaSmiOutput('NVIDIA GeForce RTX 4080 SUPER, 16376, [N/A], [Not Supported], 610.88')
+    ).toEqual({
+      name: 'NVIDIA GeForce RTX 4080 SUPER',
+      vramMb: 16376,
+      driverVersion: '610.88'
+    });
+
+    // Safe only when utilization <= 50%, vramUsed <= 4096 MiB, and >= 2048 MiB free.
+    expect(
+      isCudaBenchmarkSafe({
+        name: 'NVIDIA GeForce RTX 4080 SUPER',
+        vramMb: 16376,
+        vramUsedMb: 450,
+        gpuUtilPct: 4,
+        driverVersion: '610.88'
+      })
+    ).toBe(true);
+
+    // Unsafe when active training holds > 4096 MiB VRAM (e.g. iter46 at 12,622 MiB).
+    expect(
+      isCudaBenchmarkSafe({
+        name: 'NVIDIA GeForce RTX 4080 SUPER',
+        vramMb: 16376,
+        vramUsedMb: 12622,
+        gpuUtilPct: 37,
+        driverVersion: '610.88'
+      })
+    ).toBe(false);
+
+    // Unsafe when GPU utilization > 50%.
+    expect(
+      isCudaBenchmarkSafe({
+        name: 'NVIDIA GeForce RTX 4080 SUPER',
+        vramMb: 16376,
+        vramUsedMb: 1200,
+        gpuUtilPct: 85,
+        driverVersion: '610.88'
+      })
+    ).toBe(false);
+
+    // Unsafe when free VRAM < 2048 MiB even on a smaller 4 GB GPU.
+    expect(
+      isCudaBenchmarkSafe({
+        name: 'NVIDIA GeForce GTX 1650',
+        vramMb: 4096,
+        vramUsedMb: 2500,
+        gpuUtilPct: 5,
+        driverVersion: '550.00'
+      })
+    ).toBe(false);
+
+    // Unsafe when utilization/memory telemetry is omitted.
+    expect(
+      isCudaBenchmarkSafe({
+        name: 'NVIDIA GeForce RTX 4080 SUPER',
+        vramMb: 16376,
+        driverVersion: '610.88'
+      })
+    ).toBe(false);
+  });
+
+  it('estimates conservative sustained FP32 GFLOPS for known NVIDIA and Apple Silicon GPUs', () => {
+    expect(estimateNativeGpuGflops('NVIDIA GeForce RTX 4080 SUPER', 'nvidia')).toBe(46_000);
+    expect(estimateNativeGpuGflops('NVIDIA GeForce RTX 4080', 'nvidia')).toBe(43_000);
+    expect(estimateNativeGpuGflops('Apple M3 Max', 'apple')).toBe(13_000);
+    expect(estimateNativeGpuGflops('Apple M3', 'apple')).toBe(3_400);
+    expect(estimateNativeGpuGflops('Unknown Integrated GPU', '')).toBe(0);
+  });
+
+  it('measures repeatable multi-core CPU GFLOPS across worker_threads (CV < 20%)', async () => {
+    const samples = [
+      await benchmarkNodeMultiCoreCpuGflops({ benchmarkMs: 60 }),
+      await benchmarkNodeMultiCoreCpuGflops({ benchmarkMs: 60 }),
+      await benchmarkNodeMultiCoreCpuGflops({ benchmarkMs: 60 })
+    ];
+    for (const s of samples) {
+      expect(s).toBeGreaterThan(0);
+    }
+    const mean = samples.reduce((acc, v) => acc + v, 0) / samples.length;
+    const variance = samples.reduce((acc, v) => acc + (v - mean) ** 2, 0) / samples.length;
+    const cv = Math.sqrt(variance) / mean;
+    expect(cv).toBeLessThan(0.2);
+
+    // Falls back gracefully to single-thread Float32 GEMM when threads=1.
+    const single = await benchmarkNodeMultiCoreCpuGflops({ threads: 1, benchmarkMs: 40 });
+    expect(single).toBeGreaterThan(0);
+  });
+
+  it('skips live CUDA GEMM when GPU is busy, caches idle measurements, and formats TFLOPS in banner', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tabgrid-gpu-cache-'));
+    const cacheFile = path.join(tmpDir, 'gpu-cache.json');
+    try {
+      let nativeBenchCalls = 0;
+
+      // 1) Busy CUDA GPU (12.6 GiB used): must NOT run live CUDA GEMM; falls back to estimate (46,000).
+      const busyProbed = await probeNodeCapabilitiesAsync({
+        runBenchmark: true,
+        loadWebGpu: async () => null,
+        loadOnnxRuntime: async () => null,
+        probeNvidiaGpu: async () => ({
+          name: 'NVIDIA GeForce RTX 4080 SUPER',
+          vramMb: 16376,
+          vramUsedMb: 12622,
+          gpuUtilPct: 37,
+          driverVersion: '610.88'
+        }),
+        probeAppleSiliconGpu: async () => null,
+        probePythonMlStack: async () => ({ frameworks: ['pytorch', 'pytorch-cuda'], hasMlx: false }),
+        benchmarkCpuMultiCore: async () => 68.5,
+        benchmarkNativeGpu: async () => {
+          nativeBenchCalls++;
+          return 48_123.45;
+        },
+        gpuBenchmarkCachePath: cacheFile
+      });
+      expect(nativeBenchCalls).toBe(0);
+      expect(busyProbed.capabilities.cpuGflops).toBe(68.5);
+      expect(busyProbed.capabilities.gpuGflops).toBe(46_000);
+
+      // 2) Idle CUDA GPU (400 MiB used, 2% util): runs live GPU GEMM and writes cache.
+      const idleProbed = await probeNodeCapabilitiesAsync({
+        runBenchmark: true,
+        loadWebGpu: async () => null,
+        loadOnnxRuntime: async () => null,
+        probeNvidiaGpu: async () => ({
+          name: 'NVIDIA GeForce RTX 4080 SUPER',
+          vramMb: 16376,
+          vramUsedMb: 400,
+          gpuUtilPct: 2,
+          driverVersion: '610.88'
+        }),
+        probeAppleSiliconGpu: async () => null,
+        probePythonMlStack: async () => ({ frameworks: ['pytorch', 'pytorch-cuda'], hasMlx: false }),
+        benchmarkCpuMultiCore: async () => 71.2,
+        benchmarkNativeGpu: async () => {
+          nativeBenchCalls++;
+          return 48_123.45;
+        },
+        gpuBenchmarkCachePath: cacheFile
+      });
+      expect(nativeBenchCalls).toBe(1);
+      expect(idleProbed.capabilities.gpuGflops).toBe(48_123.45);
+
+      // 3) Subsequent busy run on the same GPU reads cached real peak (48,123.45) without touching GPU.
+      const cachedBusyProbed = await probeNodeCapabilitiesAsync({
+        runBenchmark: true,
+        loadWebGpu: async () => null,
+        loadOnnxRuntime: async () => null,
+        probeNvidiaGpu: async () => ({
+          name: 'NVIDIA GeForce RTX 4080 SUPER',
+          vramMb: 16376,
+          vramUsedMb: 13000,
+          gpuUtilPct: 80,
+          driverVersion: '610.88'
+        }),
+        probeAppleSiliconGpu: async () => null,
+        probePythonMlStack: async () => ({ frameworks: ['pytorch', 'pytorch-cuda'], hasMlx: false }),
+        benchmarkCpuMultiCore: async () => 69.1,
+        benchmarkNativeGpu: async () => {
+          nativeBenchCalls++;
+          return 99_999;
+        },
+        gpuBenchmarkCachePath: cacheFile
+      });
+      expect(nativeBenchCalls).toBe(1);
+      expect(cachedBusyProbed.capabilities.gpuGflops).toBe(48_123.45);
+
+      const banner = formatCapabilityBanner({
+        url: 'http://127.0.0.1:8765',
+        workerId: 'wrk-4080s',
+        workerName: 'telkutaga',
+        concurrency: 6,
+        gpuConcurrency: 1,
+        caps: cachedBusyProbed.capabilities
+      });
+      expect(banner).toContain('69.10 GFLOPS');
+      expect(banner).toContain('nvidia/NVIDIA GeForce RTX 4080 SUPER (48.12 TFLOPS)');
+
+      // 4) Apple Silicon M3 without Python ML/WebGPU falls back cleanly to conservative estimate (3,400).
+      const appleFallback = await probeNodeCapabilitiesAsync({
+        runBenchmark: true,
+        loadWebGpu: async () => null,
+        loadOnnxRuntime: async () => null,
+        probeNvidiaGpu: async () => null,
+        probeAppleSiliconGpu: async () => ({ name: 'Apple M3', unifiedMemoryMb: 16384 }),
+        probePythonMlStack: async () => ({ frameworks: [], hasMlx: false }),
+        benchmarkCpuMultiCore: async () => 42.3,
+        gpuBenchmarkCachePath: cacheFile
+      });
+      expect(appleFallback.capabilities.cpuGflops).toBe(42.3);
+      expect(appleFallback.capabilities.gpuGflops).toBe(3_400);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
