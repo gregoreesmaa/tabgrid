@@ -3,12 +3,31 @@ import {
   matchesRequirements,
   scoreWorkerFit,
   validateCapabilities,
+  validateCheckpointSubmission,
   validateJobSpec,
   validateProgressUpdate,
+  validateRunnerTelemetry,
   validateTaskFailure,
+  validateTaskGoalTelemetry,
   validateTaskSubmission,
+  validateWorkerReloadRequest,
+  VALID_DIAGNOSTIC_CATEGORIES,
+  type BootFailuresSummary,
+  type ClusterSnapshot,
   type DeviceCapabilities,
-  type JobSpec
+  type DiagnosticCategory,
+  type GridEvent,
+  type JobResultEntry,
+  type JobResultsResponse,
+  type JobSpec,
+  type MetricsSnapshot,
+  type TaskCheckpoint,
+  type TaskRecord,
+  type WorkerRecord,
+  type WorkerReloadRequest,
+  type WorkerReloadResponse,
+  type WorkerStatus,
+  type WorkerTelemetryRecord
 } from '../src/index.js';
 
 const gpuWorker: DeviceCapabilities = {
@@ -109,6 +128,20 @@ describe('matchesRequirements', () => {
       reasons: []
     });
   });
+
+  it('accepts an optional precomputed workerTagsSet for zero-alloc scans', () => {
+    const precomputed = new Set(['fast-gpu', 'desktop']);
+    expect(
+      matchesRequirements(
+        { ...gpuWorker, tags: [] },
+        { tags: ['DESKTOP', 'fast-gpu'] },
+        precomputed
+      )
+    ).toEqual({ ok: true, reasons: [] });
+    expect(
+      matchesRequirements(gpuWorker, { tags: ['desktop'] }, new Set(['other'])).ok
+    ).toBe(false);
+  });
 });
 
 describe('scoreWorkerFit', () => {
@@ -154,6 +187,65 @@ describe('scoreWorkerFit', () => {
     expect(midScore).toBeGreaterThan(baseScore);
     expect(taggedScore).toBeGreaterThan(midScore);
   });
+
+  it('treats minGpuGflops as GPU work and applies bounded GPU/CPU/NPU/disk bonuses', () => {
+    const fastGpu: DeviceCapabilities = {
+      ...gpuWorker,
+      gpuGflops: 5000,
+      cpuGflops: 300,
+      diskAvailableBytes: 20 * 1024 * 1024 * 1024,
+      npu: true
+    };
+    const slowGpu: DeviceCapabilities = {
+      ...gpuWorker,
+      gpuGflops: 200,
+      cpuGflops: 40,
+      diskAvailableBytes: 512 * 1024 * 1024,
+      npu: false
+    };
+    const cpuWithGpuGflops: DeviceCapabilities = {
+      ...cpuWorker,
+      cores: 16,
+      memoryGb: 32,
+      webgpu: false,
+      shaderF16: false,
+      gpuGflops: 200
+    };
+
+    // GPU worker must score higher than non-GPU worker when minGpuGflops is set.
+    expect(scoreWorkerFit(slowGpu, { minGpuGflops: 100 })).toBeGreaterThan(
+      scoreWorkerFit(cpuWithGpuGflops, { minGpuGflops: 100 })
+    );
+    expect(scoreWorkerFit(fastGpu, { minGpuGflops: 100 })).toBeGreaterThan(
+      scoreWorkerFit(slowGpu, { minGpuGflops: 100 })
+    );
+    expect(scoreWorkerFit(fastGpu, { minCpuGflops: 10 })).toBeGreaterThan(
+      scoreWorkerFit(slowGpu, { minCpuGflops: 10 })
+    );
+    expect(scoreWorkerFit(fastGpu, {})).toBeGreaterThan(scoreWorkerFit(slowGpu, {}));
+    expect(scoreWorkerFit(fastGpu, { npu: true })).toBeGreaterThan(
+      scoreWorkerFit(slowGpu, { npu: false })
+    );
+    expect(scoreWorkerFit(slowGpu, { npu: true })).toBe(-1);
+    expect(scoreWorkerFit(fastGpu, { minDiskBytes: 1024 })).toBeGreaterThan(
+      scoreWorkerFit(slowGpu, { minDiskBytes: 1024 })
+    );
+  });
+
+  it('counts only unique non-empty normalized tags and supports workerTagsSet', () => {
+    const single = scoreWorkerFit(cpuWorker, { tags: ['cpu-only'] });
+    const duplicated = scoreWorkerFit(cpuWorker, {
+      tags: ['cpu-only', ' CPU-ONLY ', 'cpu-only', '   ', '']
+    });
+    expect(duplicated).toBe(single);
+
+    const withSet = scoreWorkerFit(
+      { ...cpuWorker, tags: [] },
+      { tags: ['cpu-only'] },
+      new Set(['cpu-only'])
+    );
+    expect(withSet).toBe(single);
+  });
 });
 
 describe('validateCapabilities', () => {
@@ -181,6 +273,22 @@ describe('validateCapabilities', () => {
     expect(validateCapabilities({ ...cpuWorker, gpuRenderer: undefined }).ok).toBe(false);
     expect(validateCapabilities({ ...cpuWorker, tags: [123] }).ok).toBe(false);
     expect(validateCapabilities({ ...cpuWorker, tags: 'cpu' }).ok).toBe(false);
+    expect(validateCapabilities(new Date()).ok).toBe(false);
+    expect(validateCapabilities({ ...cpuWorker, tags: Array(65).fill('t') }).ok).toBe(false);
+  });
+
+  it('deduplicates tags case-insensitively and accepts null-prototype objects', () => {
+    const res = validateCapabilities({
+      ...cpuWorker,
+      tags: [' GPU ', 'gpu', 'Lab', 'lab', '']
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.tags).toEqual(['GPU', 'Lab']);
+    }
+
+    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, cpuWorker);
+    expect(validateCapabilities(nullProto).ok).toBe(true);
   });
 });
 
@@ -251,11 +359,55 @@ describe('validateJobSpec', () => {
     expect(badTask({ executor: 'js-module', payload: [] }).ok).toBe(false);
     expect(badTask({ executor: 'js-module', payload: {}, maxAttempts: 0 }).ok).toBe(false);
     expect(badTask({ executor: 'js-module', payload: {}, maxAttempts: 1.5 }).ok).toBe(false);
+    expect(
+      badTask({
+        executor: 'js-module',
+        payload: {},
+        maxAttempts: Number.MAX_SAFE_INTEGER + 1
+      }).ok
+    ).toBe(false);
     expect(badTask({ executor: 'js-module', payload: {}, timeoutMs: 0 }).ok).toBe(false);
     expect(badTask({ executor: 'js-module', payload: {}, priority: NaN }).ok).toBe(false);
     expect(badTask({ executor: 'js-module', payload: {}, entrypoint: '' }).ok).toBe(false);
     expect(badTask({ executor: 'js-module', payload: {}, key: ' ' }).ok).toBe(false);
     expect(badTask({ executor: 'js-module', payload: {}, id: ' ' }).ok).toBe(false);
+    expect(badTask({ executor: 'js-module', payload: new Map() }).ok).toBe(false);
+  });
+
+  it('rejects duplicate explicit task ids, oversized task lists, and oversized tag arrays', () => {
+    expect(
+      validateJobSpec({
+        name: 'dup-ids',
+        tasks: [
+          { id: 't-1', executor: 'builtin-demo', payload: {} },
+          { id: ' t-1 ', executor: 'builtin-demo', payload: {} }
+        ]
+      }).ok
+    ).toBe(false);
+
+    const manyTasks = Array.from({ length: 10_001 }, () => ({
+      executor: 'builtin-demo' as const,
+      payload: {}
+    }));
+    expect(validateJobSpec({ name: 'too-many', tasks: manyTasks }).ok).toBe(false);
+
+    expect(
+      validateJobSpec({
+        name: 'too-many-tags',
+        defaultRequirements: { tags: Array.from({ length: 65 }, (_, i) => `t${i}`) },
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(false);
+
+    const dedup = validateJobSpec({
+      name: 'dedup-tags',
+      defaultRequirements: { tags: ['Alpha', ' alpha ', 'BETA'] },
+      tasks: [{ executor: 'builtin-demo', payload: {} }]
+    });
+    expect(dedup.ok).toBe(true);
+    if (dedup.ok) {
+      expect(dedup.value.defaultRequirements?.tags).toEqual(['Alpha', 'BETA']);
+    }
   });
 });
 
@@ -281,6 +433,9 @@ describe('validateTaskSubmission, validateTaskFailure, validateProgressUpdate', 
     ).toBe(true);
 
     expect(validateTaskSubmission({ workerId: 'w1', leaseToken: 'tok-1' }).ok).toBe(false);
+    expect(
+      validateTaskSubmission({ workerId: 'w1', leaseToken: 'tok-1', result: undefined }).ok
+    ).toBe(false);
     expect(validateTaskSubmission({ workerId: '', leaseToken: 'tok-1', result: 1 }).ok).toBe(
       false
     );
@@ -300,6 +455,18 @@ describe('validateTaskSubmission, validateTaskFailure, validateProgressUpdate', 
         metrics: { ok: Infinity }
       }).ok
     ).toBe(false);
+
+    for (const forbiddenKey of ['__proto__', 'constructor', 'prototype']) {
+      const poisoned = JSON.parse(`{"${forbiddenKey}": 1}`) as Record<string, unknown>;
+      expect(
+        validateTaskSubmission({
+          workerId: 'w1',
+          leaseToken: 'tok-1',
+          result: 1,
+          metrics: poisoned
+        }).ok
+      ).toBe(false);
+    }
   });
 
   it('validates task failure submissions', () => {
@@ -348,6 +515,531 @@ describe('validateTaskSubmission, validateTaskFailure, validateProgressUpdate', 
         leaseToken: 'tok-1',
         progress: 0.5,
         message: 99
+      }).ok
+    ).toBe(false);
+  });
+});
+
+describe('validateCheckpointSubmission', () => {
+  it('accepts valid checkpoint submissions and trims ids', () => {
+    const res = validateCheckpointSubmission({
+      workerId: '  w1  ',
+      leaseToken: '  tok-1  ',
+      seq: 3,
+      progress: 0.75,
+      state: { cursor: 1200, hits: 942 },
+      unitsDone: 750,
+      unitsTotal: 1000,
+      stage: 'sampling',
+      message: '750/1000 done'
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value).toEqual({
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        seq: 3,
+        progress: 0.75,
+        state: { cursor: 1200, hits: 942 },
+        unitsDone: 750,
+        unitsTotal: 1000,
+        stage: 'sampling',
+        message: '750/1000 done'
+      });
+    }
+  });
+
+  it('accepts minimal checkpoint with null/falsy state and boundary progress', () => {
+    expect(
+      validateCheckpointSubmission({
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        seq: 1,
+        progress: 0,
+        state: null
+      }).ok
+    ).toBe(true);
+    expect(
+      validateCheckpointSubmission({
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        seq: 2,
+        progress: 1,
+        state: 0,
+        unitsDone: 0,
+        unitsTotal: 0
+      }).ok
+    ).toBe(true);
+  });
+
+  it('rejects malformed checkpoint submissions', () => {
+    const base = {
+      workerId: 'w1',
+      leaseToken: 'tok-1',
+      seq: 1,
+      progress: 0.5,
+      state: { ok: true }
+    };
+    expect(validateCheckpointSubmission(null).ok).toBe(false);
+    expect(validateCheckpointSubmission([]).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, workerId: '   ' }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, leaseToken: '' }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, seq: 0 }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, seq: -1 }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, seq: 1.5 }).ok).toBe(false);
+    expect(
+      validateCheckpointSubmission({ ...base, seq: Number.MAX_SAFE_INTEGER }).ok
+    ).toBe(false);
+    expect(
+      validateCheckpointSubmission({ ...base, seq: Number.MAX_SAFE_INTEGER + 1 }).ok
+    ).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, seq: Number.NaN }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, progress: -0.1 }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, progress: 1.1 }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, progress: Number.POSITIVE_INFINITY }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, state: undefined }).ok).toBe(false);
+    const { state: _removed, ...withoutState } = base;
+    void _removed;
+    expect(validateCheckpointSubmission(withoutState).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, unitsDone: -1 }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, unitsDone: Number.NaN }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, unitsTotal: -5 }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, stage: 123 }).ok).toBe(false);
+    expect(validateCheckpointSubmission({ ...base, message: false }).ok).toBe(false);
+  });
+});
+
+describe('validateRunnerTelemetry', () => {
+  const validTelemetry = {
+    sampledAt: 1_700_000_000_000,
+    cpuLoadPct: 42.5,
+    heapUsedMb: 128.4,
+    heapTotalMb: 512,
+    activeLanes: 2,
+    maxLanes: 4,
+    tasksPerMin: 12.5,
+    avgTaskMs: 850,
+    p95TaskMs: 1400,
+    networkRttMs: 24,
+    connectionState: 'connected' as const,
+    batteryLevel: 0.85,
+    batteryCharging: true
+  };
+
+  it('accepts full and minimal runner telemetry payloads', () => {
+    const full = validateRunnerTelemetry(validTelemetry);
+    expect(full.ok).toBe(true);
+    if (full.ok) {
+      expect(full.value).toEqual(validTelemetry);
+    }
+
+    const minimal = validateRunnerTelemetry({
+      sampledAt: 0,
+      activeLanes: 0,
+      maxLanes: 0,
+      tasksPerMin: 0,
+      avgTaskMs: 0,
+      connectionState: 'reconnecting'
+    });
+    expect(minimal.ok).toBe(true);
+
+    expect(
+      validateRunnerTelemetry({
+        sampledAt: 100,
+        activeLanes: 0,
+        maxLanes: 2,
+        tasksPerMin: 0,
+        avgTaskMs: 0,
+        connectionState: 'disconnected',
+        cpuLoadPct: 0,
+        batteryLevel: 1
+      }).ok
+    ).toBe(true);
+  });
+
+  it('rejects invalid runner telemetry payloads', () => {
+    expect(validateRunnerTelemetry(null).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, sampledAt: -1 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, sampledAt: Number.NaN }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, activeLanes: -1 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, activeLanes: 1.5 }).ok).toBe(false);
+    expect(
+      validateRunnerTelemetry({
+        ...validTelemetry,
+        activeLanes: Number.MAX_SAFE_INTEGER + 1
+      }).ok
+    ).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, maxLanes: -1 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, maxLanes: 2.2 }).ok).toBe(false);
+    expect(
+      validateRunnerTelemetry({
+        ...validTelemetry,
+        maxLanes: Number.MAX_SAFE_INTEGER + 1
+      }).ok
+    ).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, tasksPerMin: -0.1 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, avgTaskMs: -1 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, connectionState: 'idle' }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, cpuLoadPct: -1 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, cpuLoadPct: 100.1 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, heapUsedMb: -1 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, heapTotalMb: Number.POSITIVE_INFINITY }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, p95TaskMs: -10 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, networkRttMs: Number.NaN }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, batteryLevel: -0.01 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, batteryLevel: 1.01 }).ok).toBe(false);
+    expect(validateRunnerTelemetry({ ...validTelemetry, batteryCharging: 'true' }).ok).toBe(false);
+  });
+});
+
+describe('validateTaskGoalTelemetry', () => {
+  it('accepts full and minimal goal telemetry payloads', () => {
+    const full = validateTaskGoalTelemetry({
+      progress: 0.4,
+      unitsDone: 400,
+      unitsTotal: 1000,
+      unitLabel: 'batches',
+      unitsPerSec: 25.5,
+      etaMs: 23_529,
+      stage: 'reduce',
+      message: 'Reducing partial buckets'
+    });
+    expect(full.ok).toBe(true);
+    if (full.ok) {
+      expect(full.value).toEqual({
+        progress: 0.4,
+        unitsDone: 400,
+        unitsTotal: 1000,
+        unitLabel: 'batches',
+        unitsPerSec: 25.5,
+        etaMs: 23_529,
+        stage: 'reduce',
+        message: 'Reducing partial buckets'
+      });
+    }
+
+    expect(validateTaskGoalTelemetry({ progress: 0 }).ok).toBe(true);
+    expect(validateTaskGoalTelemetry({ progress: 1, unitsDone: 0, unitsTotal: 0 }).ok).toBe(true);
+  });
+
+  it('rejects invalid goal telemetry payloads', () => {
+    expect(validateTaskGoalTelemetry('bad').ok).toBe(false);
+    expect(validateTaskGoalTelemetry({ progress: -0.01 }).ok).toBe(false);
+    expect(validateTaskGoalTelemetry({ progress: 1.01 }).ok).toBe(false);
+    expect(validateTaskGoalTelemetry({ progress: Number.NaN }).ok).toBe(false);
+    expect(validateTaskGoalTelemetry({ progress: 0.5, unitsDone: -1 }).ok).toBe(false);
+    expect(validateTaskGoalTelemetry({ progress: 0.5, unitsTotal: Number.POSITIVE_INFINITY }).ok).toBe(false);
+    expect(validateTaskGoalTelemetry({ progress: 0.5, unitsPerSec: -0.5 }).ok).toBe(false);
+    expect(validateTaskGoalTelemetry({ progress: 0.5, etaMs: -100 }).ok).toBe(false);
+    expect(validateTaskGoalTelemetry({ progress: 0.5, unitLabel: 42 }).ok).toBe(false);
+    expect(validateTaskGoalTelemetry({ progress: 0.5, stage: {} }).ok).toBe(false);
+    expect(validateTaskGoalTelemetry({ progress: 0.5, message: null }).ok).toBe(false);
+  });
+});
+
+describe('telemetry and checkpoint protocol types', () => {
+  it('supports reconnecting status, extended records, and new GridEvent variants', () => {
+    const status: WorkerStatus = 'reconnecting';
+    const checkpoint: TaskCheckpoint = {
+      taskId: 't1',
+      jobId: 'j1',
+      seq: 1,
+      progress: 0.5,
+      state: { idx: 50 },
+      unitsDone: 50,
+      unitsTotal: 100,
+      stage: 'run',
+      message: 'half',
+      savedAt: 1000,
+      workerId: 'w1'
+    };
+    const telemetry = {
+      sampledAt: 1000,
+      activeLanes: 1,
+      maxLanes: 2,
+      tasksPerMin: 5,
+      avgTaskMs: 200,
+      connectionState: 'connected' as const
+    };
+    const goal = { progress: 0.5, unitsDone: 50, unitsTotal: 100, stage: 'run' };
+    const worker: WorkerRecord = {
+      id: 'w1',
+      status,
+      capabilities: cpuWorker,
+      completedTasks: 0,
+      failedTasks: 0,
+      lastHeartbeatAt: 1000,
+      connectedAt: 500,
+      telemetry,
+      goal
+    };
+    const task: TaskRecord = {
+      id: 't1',
+      jobId: 'j1',
+      key: 'k1',
+      executor: 'js-module',
+      payload: {},
+      assets: [],
+      status: 'leased',
+      priority: 0,
+      attempts: 1,
+      maxAttempts: 3,
+      timeoutMs: 10000,
+      progress: 0.5,
+      checkpoint,
+      goal,
+      resumedFromCheckpoint: true,
+      createdAt: 500,
+      updatedAt: 1000
+    };
+    const record: WorkerTelemetryRecord = {
+      id: 1,
+      workerId: 'w1',
+      sampledAt: 1000,
+      telemetry,
+      goal,
+      activeTaskId: 't1'
+    };
+    const events: GridEvent[] = [
+      {
+        type: 'task.checkpointed',
+        timestamp: 1000,
+        data: {
+          taskId: 't1',
+          jobId: 'j1',
+          workerId: 'w1',
+          seq: 1,
+          progress: 0.5,
+          unitsDone: 50,
+          unitsTotal: 100,
+          stage: 'run'
+        }
+      },
+      {
+        type: 'worker.telemetry',
+        timestamp: 1000,
+        data: {
+          workerId: 'w1',
+          telemetry,
+          goal,
+          activeTaskId: 't1'
+        }
+      }
+    ];
+
+    const snapshot: ClusterSnapshot = {
+      timestamp: 1000,
+      buildVersion: '0.1.0-0123456789abcdef',
+      httpsUrl: 'https://localhost:8766',
+      stats: {
+        onlineWorkers: 1,
+        busyWorkers: 1,
+        totalJobs: 1,
+        activeJobs: 1,
+        pendingTasks: 0,
+        leasedTasks: 1,
+        completedTasks: 0,
+        failedTasks: 0,
+        cancelledTasks: 0
+      },
+      workers: [worker],
+      jobs: [],
+      recentTasks: [task]
+    };
+    const resultEntry: JobResultEntry = {
+      taskId: 't1',
+      key: 'k1',
+      status: 'completed',
+      executor: 'js-module',
+      workerId: 'w1',
+      durationMs: 120,
+      result: { ok: true },
+      finishedAt: 1120
+    };
+    const jobResults: JobResultsResponse = {
+      jobId: 'j1',
+      status: 'completed',
+      results: [resultEntry]
+    };
+
+    expect(worker.status).toBe('reconnecting');
+    expect(task.resumedFromCheckpoint).toBe(true);
+    expect(record.activeTaskId).toBe('t1');
+    expect(events).toHaveLength(2);
+    expect(snapshot.httpsUrl).toBe('https://localhost:8766');
+    expect(snapshot.buildVersion).toBe('0.1.0-0123456789abcdef');
+    expect(jobResults.results[0]?.taskId).toBe('t1');
+  });
+
+  it('supports boot_failure DiagnosticCategory, worker.reload events, and reload request validation', () => {
+    const category: DiagnosticCategory = 'boot_failure';
+    expect(VALID_DIAGNOSTIC_CATEGORIES.has(category)).toBe(true);
+
+    const reloadEvent: GridEvent = {
+      type: 'worker.reload',
+      timestamp: 2000,
+      data: {
+        workerId: 'w1',
+        reason: 'new ui build',
+        buildVersion: '0.1.0-abcdef0123456789'
+      }
+    };
+    const req: WorkerReloadRequest = { workerId: 'w1', reason: 'upgrade' };
+    const res: WorkerReloadResponse = {
+      ok: true,
+      workerId: 'w1',
+      reason: 'upgrade',
+      buildVersion: '0.1.0-abcdef0123456789',
+      deliveredAt: 2000
+    };
+    const bootFailures: BootFailuresSummary = {
+      count: 2,
+      lastFailureAt: 1999,
+      lastBuildVersion: '0.1.0-deadbeefcafebabe'
+    };
+    const metrics: Pick<MetricsSnapshot, 'bootFailures'> = { bootFailures };
+
+    expect(reloadEvent.type).toBe('worker.reload');
+    expect(req.workerId).toBe('w1');
+    expect(res.ok).toBe(true);
+    expect(metrics.bootFailures?.count).toBe(2);
+
+    expect(validateWorkerReloadRequest({})).toEqual({ ok: true, value: {} });
+    expect(
+      validateWorkerReloadRequest({ workerId: '  w-1  ', reason: '  deploy  ' })
+    ).toEqual({
+      ok: true,
+      value: { workerId: 'w-1', reason: 'deploy' }
+    });
+    expect(validateWorkerReloadRequest({ reason: '   ' })).toEqual({
+      ok: true,
+      value: {}
+    });
+
+    expect(validateWorkerReloadRequest(null).ok).toBe(false);
+    expect(validateWorkerReloadRequest([]).ok).toBe(false);
+    expect(validateWorkerReloadRequest({ workerId: '' }).ok).toBe(false);
+    expect(validateWorkerReloadRequest({ workerId: '   ' }).ok).toBe(false);
+    expect(validateWorkerReloadRequest({ workerId: 123 }).ok).toBe(false);
+    expect(validateWorkerReloadRequest({ workerId: 'w'.repeat(129) }).ok).toBe(false);
+    expect(validateWorkerReloadRequest({ reason: 42 }).ok).toBe(false);
+    expect(validateWorkerReloadRequest({ reason: 'r'.repeat(501) }).ok).toBe(false);
+  });
+
+  it('caps durationMs at 1 year, restricts asset URLs, caps assets at 128, and validates optional submission taskId', () => {
+    const oneYearMs = 31_536_000_000;
+    expect(
+      validateTaskSubmission({
+        taskId: ' tsk-1 ',
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        result: { ok: true },
+        durationMs: oneYearMs
+      })
+    ).toEqual({
+      ok: true,
+      value: {
+        taskId: 'tsk-1',
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        result: { ok: true },
+        durationMs: oneYearMs
+      }
+    });
+    expect(
+      validateTaskSubmission({
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        result: 1,
+        durationMs: oneYearMs + 1
+      }).ok
+    ).toBe(false);
+    expect(
+      validateTaskSubmission({
+        taskId: '   ',
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        result: 1
+      }).ok
+    ).toBe(false);
+
+    expect(
+      validateTaskFailure({
+        taskId: ' tsk-2 ',
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        error: 'boom',
+        durationMs: oneYearMs
+      })
+    ).toEqual({
+      ok: true,
+      value: {
+        taskId: 'tsk-2',
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        error: 'boom',
+        durationMs: oneYearMs
+      }
+    });
+    expect(
+      validateTaskFailure({
+        workerId: 'w1',
+        leaseToken: 'tok-1',
+        error: 'boom',
+        durationMs: oneYearMs + 1
+      }).ok
+    ).toBe(false);
+
+    // Allowed asset URLs: http:, https:, relative / path.
+    for (const goodUrl of [
+      'http://example.com/a.bin',
+      'https://example.com/b.wasm',
+      '/assets/model.onnx'
+    ]) {
+      expect(
+        validateJobSpec({
+          name: 'asset-ok',
+          defaultAssets: [{ id: 'a', url: goodUrl }],
+          tasks: [{ executor: 'builtin-demo', payload: {} }]
+        }).ok
+      ).toBe(true);
+    }
+
+    // Disallowed asset URLs.
+    for (const badUrl of [
+      'javascript:alert(1)',
+      'data:text/plain,hello',
+      'file:///etc/passwd',
+      '//evil.example/a.bin',
+      'relative/no-leading-slash.bin',
+      'https://example.com/bad\nurl'
+    ]) {
+      expect(
+        validateJobSpec({
+          name: 'asset-bad',
+          defaultAssets: [{ id: 'a', url: badUrl }],
+          tasks: [{ executor: 'builtin-demo', payload: {} }]
+        }).ok
+      ).toBe(false);
+    }
+
+    // Asset array cap (<= 128).
+    const okAssets = Array.from({ length: 128 }, (_, i) => ({
+      id: `a${i}`,
+      url: `/assets/${i}.bin`
+    }));
+    expect(
+      validateJobSpec({
+        name: 'assets-128',
+        defaultAssets: okAssets,
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(true);
+    expect(
+      validateJobSpec({
+        name: 'assets-129',
+        defaultAssets: [...okAssets, { id: 'a128', url: '/assets/128.bin' }],
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
       }).ok
     ).toBe(false);
   });

@@ -3,13 +3,22 @@ import type {
   DeviceCapabilities,
   GridEvent,
   JobRecord,
+  JobResultsResponse,
   JobSpec,
   LeaseGrant,
+  RunnerPerformanceTelemetry,
+  TaskCheckpoint,
+  TaskCheckpointSubmission,
   TaskFailureSubmission,
+  TaskGoalTelemetry,
   TaskRecord,
   TaskResultSubmission,
-  WorkerRecord
+  WorkerRecord,
+  WorkerReloadRequest,
+  WorkerReloadResponse
 } from '@tabgrid/protocol';
+
+export type { JobResultsResponse };
 
 export interface GridClientOptions {
   fetchImpl?: typeof fetch;
@@ -23,10 +32,29 @@ export interface HeartbeatBody {
   leaseToken?: string;
   progress?: number;
   progressMessage?: string;
+  telemetry?: RunnerPerformanceTelemetry;
+  goal?: TaskGoalTelemetry;
 }
 
 export interface HeartbeatResponse {
   worker: WorkerRecord;
+  leaseExpiresAt?: number;
+  rttMs: number;
+}
+
+export interface ClaimTaskOptions {
+  allowConcurrent?: boolean;
+  preferredTaskId?: string;
+}
+
+export interface HealthPingResponse {
+  ok: boolean;
+  rttMs: number;
+}
+
+export interface SaveCheckpointResponse {
+  task: TaskRecord;
+  checkpoint: TaskCheckpoint;
   leaseExpiresAt?: number;
 }
 
@@ -41,12 +69,6 @@ export interface CreateJobResponse {
   tasks: TaskRecord[];
 }
 
-export interface JobResultsResponse {
-  jobId: string;
-  status: string;
-  results: unknown[];
-}
-
 export class GridClientError extends Error {
   readonly status: number;
   readonly body?: unknown;
@@ -59,25 +81,28 @@ export class GridClientError extends Error {
   }
 }
 
-const SSE_EVENT_TYPES = [
+export const SSE_EVENT_TYPES = [
   'snapshot',
   'worker.registered',
   'worker.updated',
   'worker.offline',
+  'worker.telemetry',
+  'worker.reload',
   'job.created',
   'job.updated',
   'task.leased',
   'task.progress',
+  'task.checkpointed',
   'task.completed',
   'task.failed',
   'task.requeued',
   'task.cancelled',
-  'task.queued',
   'heartbeat'
 ] as const;
 
 const DEFAULT_SSE_RECONNECT_BASE_MS = 500;
 const DEFAULT_SSE_RECONNECT_MAX_MS = 10_000;
+const DEFAULT_HEALTH_TIMEOUT_MS = 5_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -152,6 +177,41 @@ export class GridClient {
     return `${this.baseUrl}/api/workers/${encodeURIComponent(workerId)}/offline`;
   }
 
+  async pingHealth(timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS): Promise<HealthPingResponse> {
+    const t0 = Date.now();
+    let signal: AbortSignal | undefined;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        signal = AbortSignal.timeout(timeoutMs);
+      } else if (typeof AbortController !== 'undefined') {
+        const controller = new AbortController();
+        fallbackTimer = setTimeout(() => controller.abort(), timeoutMs);
+        signal = controller.signal;
+      }
+    }
+    try {
+      const res = await this.rawFetch('GET', '/api/health', undefined, signal);
+      const rttMs = Math.max(0, Date.now() - t0);
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return { ok: false, rttMs };
+      }
+      const text = await res.text();
+      const parsed = this.tryParseBody(text);
+      if (isRecord(parsed) && typeof parsed.ok === 'boolean') {
+        return { ok: parsed.ok, rttMs };
+      }
+      return { ok: true, rttMs };
+    } catch {
+      return { ok: false, rttMs: Math.max(0, Date.now() - t0) };
+    } finally {
+      if (fallbackTimer !== undefined) {
+        clearTimeout(fallbackTimer);
+      }
+    }
+  }
+
   async register(input: RegisterWorkerInput): Promise<WorkerRecord> {
     return this.requestJson<WorkerRecord>('POST', '/api/workers/register', input);
   }
@@ -160,6 +220,9 @@ export class GridClient {
     const wireBody: Record<string, unknown> = {};
     if (body.capabilities !== undefined) {
       wireBody.capabilities = body.capabilities;
+    }
+    if (body.leaseToken !== undefined) {
+      wireBody.leaseToken = body.leaseToken;
     }
     if (body.leaseToken !== undefined && body.progress !== undefined) {
       const progressUpdate: Record<string, unknown> = {
@@ -171,17 +234,28 @@ export class GridClient {
         progressUpdate.message = body.progressMessage;
       }
       wireBody.progress = progressUpdate;
+    } else if (body.progressMessage !== undefined) {
+      wireBody.progressMessage = body.progressMessage;
+    }
+    if (body.telemetry !== undefined) {
+      wireBody.telemetry = body.telemetry;
+    }
+    if (body.goal !== undefined) {
+      wireBody.goal = body.goal;
     }
 
+    const t0 = Date.now();
     const raw = await this.requestJson<unknown>(
       'POST',
       `/api/workers/${encodeURIComponent(workerId)}/heartbeat`,
       wireBody
     );
+    const rttMs = Math.max(0, Date.now() - t0);
 
     if (isRecord(raw) && 'worker' in raw) {
       const res: HeartbeatResponse = {
-        worker: raw.worker as WorkerRecord
+        worker: raw.worker as WorkerRecord,
+        rttMs
       };
       if (typeof raw.leaseExpiresAt === 'number') {
         res.leaseExpiresAt = raw.leaseExpiresAt;
@@ -189,7 +263,7 @@ export class GridClient {
       return res;
     }
 
-    return { worker: raw as WorkerRecord };
+    return { worker: raw as WorkerRecord, rttMs };
   }
 
   async setOffline(workerId: string): Promise<void> {
@@ -200,11 +274,19 @@ export class GridClient {
     );
   }
 
-  async claimTask(workerId: string): Promise<LeaseGrant | null> {
+  async claimTask(workerId: string, opts?: ClaimTaskOptions): Promise<LeaseGrant | null> {
+    const wireBody: Record<string, unknown> = {};
+    if (opts?.allowConcurrent !== undefined) {
+      wireBody.allowConcurrent = opts.allowConcurrent;
+    }
+    if (opts?.preferredTaskId !== undefined) {
+      wireBody.preferredTaskId = opts.preferredTaskId;
+    }
+
     const res = await this.rawFetch(
       'POST',
       `/api/workers/${encodeURIComponent(workerId)}/claim`,
-      {}
+      wireBody
     );
 
     if (res.status === 204) {
@@ -235,24 +317,92 @@ export class GridClient {
     return lease;
   }
 
+  async saveCheckpoint(
+    taskId: string,
+    sub: TaskCheckpointSubmission
+  ): Promise<SaveCheckpointResponse> {
+    const raw = await this.requestJson<unknown>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/checkpoint`,
+      sub
+    );
+
+    if (isRecord(raw) && 'task' in raw && 'checkpoint' in raw) {
+      const res: SaveCheckpointResponse = {
+        task: raw.task as TaskRecord,
+        checkpoint: raw.checkpoint as TaskCheckpoint
+      };
+      if (typeof raw.leaseExpiresAt === 'number') {
+        res.leaseExpiresAt = raw.leaseExpiresAt;
+      }
+      return res;
+    }
+
+    throw new GridClientError(
+      'Invalid checkpoint response from coordinator',
+      502,
+      raw
+    );
+  }
+
+  releaseLeaseTracking(leaseToken: string): void {
+    this.leaseTaskIds.delete(leaseToken);
+  }
+
   async completeTask(sub: TaskResultSubmission, taskId?: string): Promise<TaskRecord> {
     const resolvedTaskId = taskId ?? this.leaseTaskIds.get(sub.leaseToken);
-    const path = resolvedTaskId
-      ? `/api/tasks/${encodeURIComponent(resolvedTaskId)}/complete`
-      : '/api/tasks/complete';
-    const raw = await this.requestJson<unknown>('POST', path, sub);
-    this.leaseTaskIds.delete(sub.leaseToken);
-    return (isRecord(raw) && 'task' in raw ? raw.task : raw) as TaskRecord;
+    if (!resolvedTaskId || resolvedTaskId.trim().length === 0) {
+      throw new GridClientError(
+        'Cannot complete task without taskId or tracked leaseToken',
+        400
+      );
+    }
+    const path = `/api/tasks/${encodeURIComponent(resolvedTaskId)}/complete`;
+    const wireSub: TaskResultSubmission = {
+      ...sub,
+      result: sub.result === undefined ? null : sub.result
+    };
+    let shouldRelease = false;
+    try {
+      const raw = await this.requestJson<unknown>('POST', path, wireSub);
+      shouldRelease = true;
+      return (isRecord(raw) && 'task' in raw ? raw.task : raw) as TaskRecord;
+    } catch (err) {
+      if (err instanceof GridClientError && err.status >= 400 && err.status < 500) {
+        shouldRelease = true;
+      }
+      throw err;
+    } finally {
+      if (shouldRelease) {
+        this.leaseTaskIds.delete(sub.leaseToken);
+      }
+    }
   }
 
   async failTask(sub: TaskFailureSubmission, taskId?: string): Promise<TaskRecord> {
     const resolvedTaskId = taskId ?? this.leaseTaskIds.get(sub.leaseToken);
-    const path = resolvedTaskId
-      ? `/api/tasks/${encodeURIComponent(resolvedTaskId)}/fail`
-      : '/api/tasks/fail';
-    const raw = await this.requestJson<unknown>('POST', path, sub);
-    this.leaseTaskIds.delete(sub.leaseToken);
-    return (isRecord(raw) && 'task' in raw ? raw.task : raw) as TaskRecord;
+    if (!resolvedTaskId || resolvedTaskId.trim().length === 0) {
+      throw new GridClientError(
+        'Cannot fail task without taskId or tracked leaseToken',
+        400
+      );
+    }
+    const path = `/api/tasks/${encodeURIComponent(resolvedTaskId)}/fail`;
+    let shouldRelease = false;
+    try {
+      const raw = await this.requestJson<unknown>('POST', path, sub);
+      shouldRelease = true;
+      return (isRecord(raw) && 'task' in raw ? raw.task : raw) as TaskRecord;
+    } catch (err) {
+      if (err instanceof GridClientError && err.status >= 400 && err.status < 500) {
+        shouldRelease = true;
+      }
+      throw err;
+    } finally {
+      if (shouldRelease) {
+        this.leaseTaskIds.delete(sub.leaseToken);
+      }
+    }
   }
 
   async getSnapshot(): Promise<ClusterSnapshot> {
@@ -277,6 +427,10 @@ export class GridClient {
       'GET',
       `/api/jobs/${encodeURIComponent(jobId)}/results`
     );
+  }
+
+  async triggerReload(req: WorkerReloadRequest = {}): Promise<WorkerReloadResponse> {
+    return this.requestJson<WorkerReloadResponse>('POST', '/api/workers/reload', req);
   }
 
   subscribeEvents(
@@ -329,10 +483,11 @@ export class GridClient {
       if (closedByCaller || reconnectTimer !== undefined) {
         return;
       }
-      const delay = Math.min(
+      const baseDelay = Math.min(
         this.sseReconnectBaseMs * 2 ** reconnectAttempt,
         this.sseReconnectMaxMs
       );
+      const delay = baseDelay * (0.5 + Math.random() * 0.5);
       reconnectAttempt += 1;
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
@@ -442,7 +597,12 @@ export class GridClient {
     return parsed as T;
   }
 
-  private async rawFetch(method: string, path: string, body?: unknown): Promise<Response> {
+  private async rawFetch(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal
+  ): Promise<Response> {
     const fetchFn = this.fetchImpl ?? globalThis.fetch;
     if (typeof fetchFn !== 'function') {
       throw new Error('No fetch implementation available for GridClient');
@@ -455,6 +615,10 @@ export class GridClient {
     if (body !== undefined) {
       init.headers = { 'Content-Type': 'application/json' };
       init.body = JSON.stringify(body);
+    }
+
+    if (signal !== undefined) {
+      init.signal = signal;
     }
 
     return fetchFn.call(globalThis, `${this.baseUrl}${path}`, init);

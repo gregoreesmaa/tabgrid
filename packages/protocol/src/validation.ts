@@ -1,15 +1,40 @@
 import type {
   AssetRef,
   DeviceCapabilities,
+  DiagnosticCategory,
   ExecutorKind,
   JobSpec,
   ProgressUpdate,
+  RunnerPerformanceTelemetry,
+  TaskCheckpointSubmission,
   TaskFailureSubmission,
+  TaskGoalTelemetry,
   TaskRequirements,
   TaskResultSubmission,
   TaskSpec,
-  ValidationResult
+  ValidationResult,
+  WorkerReloadRequest
 } from './types.js';
+
+export const VALID_DIAGNOSTIC_CATEGORIES: ReadonlySet<string> = new Set<DiagnosticCategory>([
+  'boot_failure',
+  'render_crash',
+  'task_failed',
+  'worker_error',
+  'connection_lost',
+  'connection_recovered',
+  'uncaught_exception',
+  'http_5xx'
+]);
+
+const MAX_RELOAD_WORKER_ID_LEN = 128;
+const MAX_RELOAD_REASON_LEN = 500;
+
+const VALID_CONNECTION_STATES: ReadonlySet<string> = new Set([
+  'connected',
+  'reconnecting',
+  'disconnected'
+]);
 
 const VALID_EXECUTORS: ReadonlySet<string> = new Set<ExecutorKind>([
   'js-module',
@@ -18,8 +43,22 @@ const VALID_EXECUTORS: ReadonlySet<string> = new Set<ExecutorKind>([
   'builtin-demo'
 ]);
 
+const MAX_JOB_TASKS = 10_000;
+const MAX_TAGS = 64;
+const MAX_ASSETS = 128;
+const MAX_DURATION_MS = 31_536_000_000; // 1 year in ms
+const FORBIDDEN_METRIC_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype'
+]);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -45,7 +84,11 @@ function validateStringArray(
   if (!Array.isArray(value)) {
     return err(`${field} must be an array of strings`);
   }
+  if (value.length > MAX_TAGS) {
+    return err(`${field} must not exceed ${MAX_TAGS} entries`);
+  }
   const result: string[] = [];
+  const seen = new Set<string>();
   for (let i = 0; i < value.length; i++) {
     const item = value[i];
     if (typeof item !== 'string') {
@@ -53,7 +96,11 @@ function validateStringArray(
     }
     const trimmed = item.trim();
     if (trimmed.length > 0) {
-      result.push(trimmed);
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push(trimmed);
+      }
     }
   }
   return ok(result);
@@ -105,6 +152,36 @@ function validateRequirements(
   return ok(out);
 }
 
+function validateAssetUrl(raw: string, field: string): ValidationResult<string> {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return err(`${field} must be a non-empty string`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return err(`${field} must not contain control characters`);
+  }
+  if (trimmed.startsWith('//')) {
+    return err(`${field} must not be protocol-relative`);
+  }
+  const schemeMatch = /^([a-zA-Z][a-zA-Z\d+.-]*):/.exec(trimmed);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') {
+      return err(`${field} must use http:, https:, or a relative / path`);
+    }
+    try {
+      new URL(trimmed);
+    } catch {
+      return err(`${field} is not a valid URL`);
+    }
+    return ok(trimmed);
+  }
+  if (!trimmed.startsWith('/')) {
+    return err(`${field} must use http:, https:, or a relative / path`);
+  }
+  return ok(trimmed);
+}
+
 function validateAsset(value: unknown, field: string): ValidationResult<AssetRef> {
   if (!isRecord(value)) {
     return err(`${field} must be an object`);
@@ -115,10 +192,14 @@ function validateAsset(value: unknown, field: string): ValidationResult<AssetRef
   if (!isNonEmptyString(value.url)) {
     return err(`${field}.url must be a non-empty string`);
   }
+  const urlRes = validateAssetUrl(value.url, `${field}.url`);
+  if (!urlRes.ok) {
+    return urlRes;
+  }
 
   const asset: AssetRef = {
     id: value.id.trim(),
-    url: value.url.trim()
+    url: urlRes.value
   };
 
   if (value.sha256 !== undefined) {
@@ -146,6 +227,9 @@ function validateAsset(value: unknown, field: string): ValidationResult<AssetRef
 function validateAssets(value: unknown, field: string): ValidationResult<AssetRef[]> {
   if (!Array.isArray(value)) {
     return err(`${field} must be an array`);
+  }
+  if (value.length > MAX_ASSETS) {
+    return err(`${field} must not exceed ${MAX_ASSETS} entries`);
   }
   const assets: AssetRef[] = [];
   for (let i = 0; i < value.length; i++) {
@@ -217,10 +301,10 @@ function validateTaskSpec(value: unknown, field: string): ValidationResult<TaskS
   if (value.maxAttempts !== undefined) {
     if (
       !isFiniteNumber(value.maxAttempts) ||
-      !Number.isInteger(value.maxAttempts) ||
+      !Number.isSafeInteger(value.maxAttempts) ||
       value.maxAttempts < 1
     ) {
-      return err(`${field}.maxAttempts must be an integer >= 1`);
+      return err(`${field}.maxAttempts must be a safe integer >= 1`);
     }
     task.maxAttempts = value.maxAttempts;
   }
@@ -331,6 +415,9 @@ export function validateJobSpec(input: unknown): ValidationResult<JobSpec> {
   if (!Array.isArray(input.tasks) || input.tasks.length === 0) {
     return err('job.tasks must be a non-empty array');
   }
+  if (input.tasks.length > MAX_JOB_TASKS) {
+    return err(`job.tasks must not exceed ${MAX_JOB_TASKS} entries`);
+  }
 
   const job: JobSpec = {
     name: input.name.trim(),
@@ -379,10 +466,19 @@ export function validateJobSpec(input: unknown): ValidationResult<JobSpec> {
     job.priority = input.priority;
   }
 
+  const seenTaskIds = new Set<string>();
   for (let i = 0; i < input.tasks.length; i++) {
     const taskRes = validateTaskSpec(input.tasks[i], `job.tasks[${i}]`);
     if (!taskRes.ok) {
       return taskRes;
+    }
+    if (taskRes.value.id !== undefined) {
+      if (seenTaskIds.has(taskRes.value.id)) {
+        return err(
+          `job.tasks[${i}].id duplicates an earlier task id "${taskRes.value.id}"`
+        );
+      }
+      seenTaskIds.add(taskRes.value.id);
     }
     job.tasks.push(taskRes.value);
   }
@@ -405,7 +501,7 @@ export function validateTaskSubmission(
   if (!isNonEmptyString(input.leaseToken)) {
     return err('submission.leaseToken must be a non-empty string');
   }
-  if (!('result' in input)) {
+  if (!('result' in input) || input.result === undefined) {
     return err('submission.result is required');
   }
 
@@ -415,9 +511,22 @@ export function validateTaskSubmission(
     result: input.result
   };
 
+  if (input.taskId !== undefined) {
+    if (!isNonEmptyString(input.taskId)) {
+      return err('submission.taskId must be a non-empty string');
+    }
+    out.taskId = input.taskId.trim();
+  }
+
   if (input.durationMs !== undefined) {
-    if (!isFiniteNumber(input.durationMs) || input.durationMs < 0) {
-      return err('submission.durationMs must be a non-negative finite number');
+    if (
+      !isFiniteNumber(input.durationMs) ||
+      input.durationMs < 0 ||
+      input.durationMs > MAX_DURATION_MS
+    ) {
+      return err(
+        `submission.durationMs must be a finite number between 0 and ${MAX_DURATION_MS}`
+      );
     }
     out.durationMs = input.durationMs;
   }
@@ -428,6 +537,9 @@ export function validateTaskSubmission(
     }
     const metrics: Record<string, number> = {};
     for (const [k, v] of Object.entries(input.metrics)) {
+      if (FORBIDDEN_METRIC_KEYS.has(k)) {
+        return err(`submission.metrics key "${k}" is forbidden`);
+      }
       if (!isFiniteNumber(v)) {
         return err(`submission.metrics.${k} must be a finite number`);
       }
@@ -464,6 +576,13 @@ export function validateTaskFailure(
     error: input.error
   };
 
+  if (input.taskId !== undefined) {
+    if (!isNonEmptyString(input.taskId)) {
+      return err('failure.taskId must be a non-empty string');
+    }
+    out.taskId = input.taskId.trim();
+  }
+
   if (input.retryable !== undefined) {
     if (typeof input.retryable !== 'boolean') {
       return err('failure.retryable must be a boolean');
@@ -471,8 +590,14 @@ export function validateTaskFailure(
     out.retryable = input.retryable;
   }
   if (input.durationMs !== undefined) {
-    if (!isFiniteNumber(input.durationMs) || input.durationMs < 0) {
-      return err('failure.durationMs must be a non-negative finite number');
+    if (
+      !isFiniteNumber(input.durationMs) ||
+      input.durationMs < 0 ||
+      input.durationMs > MAX_DURATION_MS
+    ) {
+      return err(
+        `failure.durationMs must be a finite number between 0 and ${MAX_DURATION_MS}`
+      );
     }
     out.durationMs = input.durationMs;
   }
@@ -514,6 +639,254 @@ export function validateProgressUpdate(
       return err('progress.message must be a string');
     }
     out.message = input.message;
+  }
+
+  return ok(out);
+}
+
+/**
+ * Validates a worker task checkpoint submission payload.
+ */
+export function validateCheckpointSubmission(
+  input: unknown
+): ValidationResult<TaskCheckpointSubmission> {
+  if (!isRecord(input)) {
+    return err('checkpoint must be an object');
+  }
+  if (!isNonEmptyString(input.workerId)) {
+    return err('checkpoint.workerId must be a non-empty string');
+  }
+  if (!isNonEmptyString(input.leaseToken)) {
+    return err('checkpoint.leaseToken must be a non-empty string');
+  }
+  if (
+    !isFiniteNumber(input.seq) ||
+    !Number.isSafeInteger(input.seq) ||
+    input.seq < 1 ||
+    input.seq >= Number.MAX_SAFE_INTEGER
+  ) {
+    return err('checkpoint.seq must be a safe integer in [1, MAX_SAFE_INTEGER - 1]');
+  }
+  if (
+    !isFiniteNumber(input.progress) ||
+    input.progress < 0 ||
+    input.progress > 1
+  ) {
+    return err('checkpoint.progress must be a finite number between 0 and 1');
+  }
+  if (!('state' in input) || input.state === undefined) {
+    return err('checkpoint.state is required');
+  }
+
+  const out: TaskCheckpointSubmission = {
+    workerId: input.workerId.trim(),
+    leaseToken: input.leaseToken.trim(),
+    seq: input.seq,
+    progress: input.progress,
+    state: input.state
+  };
+
+  for (const numKey of ['unitsDone', 'unitsTotal'] as const) {
+    if (input[numKey] !== undefined) {
+      if (!isFiniteNumber(input[numKey]) || input[numKey] < 0) {
+        return err(`checkpoint.${numKey} must be a non-negative finite number`);
+      }
+      out[numKey] = input[numKey];
+    }
+  }
+
+  for (const strKey of ['stage', 'message'] as const) {
+    if (input[strKey] !== undefined) {
+      if (typeof input[strKey] !== 'string') {
+        return err(`checkpoint.${strKey} must be a string`);
+      }
+      out[strKey] = input[strKey];
+    }
+  }
+
+  return ok(out);
+}
+
+/**
+ * Validates a worker runner performance telemetry payload.
+ */
+export function validateRunnerTelemetry(
+  input: unknown
+): ValidationResult<RunnerPerformanceTelemetry> {
+  if (!isRecord(input)) {
+    return err('telemetry must be an object');
+  }
+  if (!isFiniteNumber(input.sampledAt) || input.sampledAt < 0) {
+    return err('telemetry.sampledAt must be a non-negative finite number');
+  }
+  if (
+    !isFiniteNumber(input.activeLanes) ||
+    !Number.isSafeInteger(input.activeLanes) ||
+    input.activeLanes < 0
+  ) {
+    return err('telemetry.activeLanes must be a non-negative safe integer');
+  }
+  if (
+    !isFiniteNumber(input.maxLanes) ||
+    !Number.isSafeInteger(input.maxLanes) ||
+    input.maxLanes < 0
+  ) {
+    return err('telemetry.maxLanes must be a non-negative safe integer');
+  }
+  if (!isFiniteNumber(input.tasksPerMin) || input.tasksPerMin < 0) {
+    return err('telemetry.tasksPerMin must be a non-negative finite number');
+  }
+  if (!isFiniteNumber(input.avgTaskMs) || input.avgTaskMs < 0) {
+    return err('telemetry.avgTaskMs must be a non-negative finite number');
+  }
+  if (
+    typeof input.connectionState !== 'string' ||
+    !VALID_CONNECTION_STATES.has(input.connectionState)
+  ) {
+    return err(
+      `telemetry.connectionState must be one of: ${Array.from(VALID_CONNECTION_STATES).join(', ')}`
+    );
+  }
+
+  const out: RunnerPerformanceTelemetry = {
+    sampledAt: input.sampledAt,
+    activeLanes: input.activeLanes,
+    maxLanes: input.maxLanes,
+    tasksPerMin: input.tasksPerMin,
+    avgTaskMs: input.avgTaskMs,
+    connectionState: input.connectionState as RunnerPerformanceTelemetry['connectionState']
+  };
+
+  if (input.cpuLoadPct !== undefined) {
+    if (
+      !isFiniteNumber(input.cpuLoadPct) ||
+      input.cpuLoadPct < 0 ||
+      input.cpuLoadPct > 100
+    ) {
+      return err('telemetry.cpuLoadPct must be a finite number between 0 and 100');
+    }
+    out.cpuLoadPct = input.cpuLoadPct;
+  }
+
+  for (const numKey of [
+    'heapUsedMb',
+    'heapTotalMb',
+    'p95TaskMs',
+    'networkRttMs'
+  ] as const) {
+    if (input[numKey] !== undefined) {
+      if (!isFiniteNumber(input[numKey]) || input[numKey] < 0) {
+        return err(`telemetry.${numKey} must be a non-negative finite number`);
+      }
+      out[numKey] = input[numKey];
+    }
+  }
+
+  if (input.batteryLevel !== undefined) {
+    if (
+      !isFiniteNumber(input.batteryLevel) ||
+      input.batteryLevel < 0 ||
+      input.batteryLevel > 1
+    ) {
+      return err('telemetry.batteryLevel must be a finite number between 0 and 1');
+    }
+    out.batteryLevel = input.batteryLevel;
+  }
+
+  if (input.batteryCharging !== undefined) {
+    if (typeof input.batteryCharging !== 'boolean') {
+      return err('telemetry.batteryCharging must be a boolean');
+    }
+    out.batteryCharging = input.batteryCharging;
+  }
+
+  return ok(out);
+}
+
+/**
+ * Validates a task goal telemetry payload.
+ */
+export function validateTaskGoalTelemetry(
+  input: unknown
+): ValidationResult<TaskGoalTelemetry> {
+  if (!isRecord(input)) {
+    return err('goal must be an object');
+  }
+  if (
+    !isFiniteNumber(input.progress) ||
+    input.progress < 0 ||
+    input.progress > 1
+  ) {
+    return err('goal.progress must be a finite number between 0 and 1');
+  }
+
+  const out: TaskGoalTelemetry = {
+    progress: input.progress
+  };
+
+  for (const numKey of [
+    'unitsDone',
+    'unitsTotal',
+    'unitsPerSec',
+    'etaMs'
+  ] as const) {
+    if (input[numKey] !== undefined) {
+      if (!isFiniteNumber(input[numKey]) || input[numKey] < 0) {
+        return err(`goal.${numKey} must be a non-negative finite number`);
+      }
+      out[numKey] = input[numKey];
+    }
+  }
+
+  for (const strKey of ['unitLabel', 'stage', 'message'] as const) {
+    if (input[strKey] !== undefined) {
+      if (typeof input[strKey] !== 'string') {
+        return err(`goal.${strKey} must be a string`);
+      }
+      out[strKey] = input[strKey];
+    }
+  }
+
+  return ok(out);
+}
+
+/**
+ * Validates an optional remote client reload request body.
+ */
+export function validateWorkerReloadRequest(
+  input: unknown
+): ValidationResult<WorkerReloadRequest> {
+  if (!isRecord(input)) {
+    return err('reload request body must be an object');
+  }
+
+  const out: WorkerReloadRequest = {};
+
+  if (input.workerId !== undefined) {
+    if (typeof input.workerId !== 'string') {
+      return err('workerId must be a string');
+    }
+    const trimmed = input.workerId.trim();
+    if (trimmed.length === 0) {
+      return err('workerId must be a non-empty string');
+    }
+    if (trimmed.length > MAX_RELOAD_WORKER_ID_LEN) {
+      return err(`workerId must be <= ${MAX_RELOAD_WORKER_ID_LEN} characters`);
+    }
+    out.workerId = trimmed;
+  }
+
+  if (input.reason !== undefined) {
+    if (typeof input.reason !== 'string') {
+      return err('reason must be a string');
+    }
+    const trimmed = input.reason.trim();
+    if (trimmed.length > MAX_RELOAD_REASON_LEN) {
+      return err(`reason must be <= ${MAX_RELOAD_REASON_LEN} characters`);
+    }
+    if (trimmed.length > 0) {
+      out.reason = trimmed;
+    }
   }
 
   return ok(out);

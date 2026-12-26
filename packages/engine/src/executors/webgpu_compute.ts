@@ -65,6 +65,11 @@ export interface GpuQueueLike {
 
 export interface GpuDeviceLike {
   queue: GpuQueueLike;
+  limits?: {
+    maxBufferSize?: number;
+    maxStorageBufferBindingSize?: number;
+    maxComputeWorkgroupsPerDimension?: number;
+  };
   createBuffer(descriptor: { size: number; usage: number; label?: string }): GpuBufferLike;
   createShaderModule(descriptor: { code: string; label?: string }): GpuShaderModuleLike;
   createComputePipeline(descriptor: {
@@ -78,6 +83,8 @@ export interface GpuDeviceLike {
     label?: string;
   }): GpuBindGroupLike;
   createCommandEncoder(descriptor?: { label?: string }): GpuCommandEncoderLike;
+  pushErrorScope?(filter: 'validation' | 'out-of-memory' | 'internal'): void;
+  popErrorScope?(): Promise<{ message?: string } | null>;
   destroy?(): void;
 }
 
@@ -114,6 +121,10 @@ const DEFAULT_MAP_READ = 0x0001;
 const DEFAULT_COPY_SRC = 0x0004;
 const DEFAULT_COPY_DST = 0x0008;
 const DEFAULT_STORAGE = 0x0080;
+const MAX_INPUT_LENGTH = 16 * 1024 * 1024;
+const MAX_OUTPUT_LENGTH = 16 * 1024 * 1024;
+const MAX_WORKGROUP_SIZE = 1024;
+const DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = 65535;
 
 function bufferUsageFlags(): {
   COPY_SRC: number;
@@ -162,6 +173,11 @@ function parsePayload(raw: Record<string, unknown>): Required<WebGpuComputePaylo
   if (!Array.isArray(raw.input) || raw.input.some((v) => typeof v !== 'number' || !Number.isFinite(v))) {
     throw new Error('webgpu-compute payload requires "input" as an array of finite numbers');
   }
+  if (raw.input.length > MAX_INPUT_LENGTH) {
+    throw new Error(
+      `webgpu-compute payload "input" length (${raw.input.length}) exceeds maximum (${MAX_INPUT_LENGTH})`,
+    );
+  }
 
   const outputLength =
     raw.outputLength === undefined ? raw.input.length : raw.outputLength;
@@ -172,6 +188,11 @@ function parsePayload(raw: Record<string, unknown>): Required<WebGpuComputePaylo
   ) {
     throw new Error('webgpu-compute payload "outputLength" must be a positive integer');
   }
+  if (outputLength > MAX_OUTPUT_LENGTH) {
+    throw new Error(
+      `webgpu-compute payload "outputLength" (${outputLength}) exceeds maximum (${MAX_OUTPUT_LENGTH})`,
+    );
+  }
 
   const workgroupSize =
     raw.workgroupSize === undefined ? 64 : raw.workgroupSize;
@@ -181,6 +202,11 @@ function parsePayload(raw: Record<string, unknown>): Required<WebGpuComputePaylo
     workgroupSize <= 0
   ) {
     throw new Error('webgpu-compute payload "workgroupSize" must be a positive integer');
+  }
+  if (workgroupSize > MAX_WORKGROUP_SIZE) {
+    throw new Error(
+      `webgpu-compute payload "workgroupSize" (${workgroupSize}) exceeds maximum (${MAX_WORKGROUP_SIZE})`,
+    );
   }
 
   return {
@@ -254,6 +280,7 @@ export class WebGpuComputeExecutor implements TaskExecutor {
 
       if (typeof shaderModule.getCompilationInfo === 'function') {
         const info = await shaderModule.getCompilationInfo();
+        throwIfAborted(ctx.signal);
         const errors = info.messages.filter((m) => m.type === 'error');
         if (errors.length > 0) {
           const detail = errors
@@ -270,77 +297,158 @@ export class WebGpuComputeExecutor implements TaskExecutor {
       const inputArray = Float32Array.from(payload.input);
       const inputByteLength = Math.max(4, inputArray.byteLength);
       const outputByteLength = Math.max(4, payload.outputLength * 4);
-
-      inputBuffer = device.createBuffer({
-        size: inputByteLength,
-        usage: usage.STORAGE | usage.COPY_DST,
-        label: 'tabgrid-input',
-      });
-      outputBuffer = device.createBuffer({
-        size: outputByteLength,
-        usage: usage.STORAGE | usage.COPY_SRC,
-        label: 'tabgrid-output',
-      });
-      readBuffer = device.createBuffer({
-        size: outputByteLength,
-        usage: usage.COPY_DST | usage.MAP_READ,
-        label: 'tabgrid-readback',
-      });
-
-      if (inputArray.byteLength > 0) {
-        device.queue.writeBuffer(inputBuffer, 0, inputArray);
-      }
-
-      const pipeline = device.createComputePipeline({
-        layout: 'auto',
-        compute: {
-          module: shaderModule,
-          entryPoint: payload.entryPoint,
-        },
-        label: 'tabgrid-compute-pipeline',
-      });
-
-      const bindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: inputBuffer } },
-          { binding: 1, resource: { buffer: outputBuffer } },
-        ],
-        label: 'tabgrid-bind-group',
-      });
-
       const dispatchCount = Math.max(
         1,
         Math.ceil(payload.outputLength / payload.workgroupSize),
       );
+      const rawMaxWorkgroups = device.limits?.maxComputeWorkgroupsPerDimension;
+      const maxWorkgroups =
+        typeof rawMaxWorkgroups === 'number' &&
+        Number.isFinite(rawMaxWorkgroups) &&
+        rawMaxWorkgroups > 0
+          ? Math.floor(rawMaxWorkgroups)
+          : DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION;
+      if (dispatchCount > maxWorkgroups) {
+        throw new Error(
+          `webgpu-compute dispatchCount (${dispatchCount}) exceeds maxComputeWorkgroupsPerDimension (${maxWorkgroups})`,
+        );
+      }
+      const hasErrorScope =
+        typeof device.pushErrorScope === 'function' &&
+        typeof device.popErrorScope === 'function';
 
-      ctx.reportProgress(
-        clampProgress(0.5),
-        `Dispatching ${dispatchCount} workgroup(s)`,
-      );
+      let startMs = nowMs();
+      let gpuValidationError: { message?: string } | null = null;
+      let gpuOomError: { message?: string } | null = null;
+      let scopePopErr: unknown;
+      let hasScopePopErr = false;
+      let primaryErr: unknown;
+      let hasPrimaryErr = false;
+      let pushedOom = false;
+      let pushedValidation = false;
 
-      const startMs = nowMs();
-      const encoder = device.createCommandEncoder({ label: 'tabgrid-encoder' });
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bindGroup);
-      pass.dispatchWorkgroups(dispatchCount);
-      pass.end();
-      encoder.copyBufferToBuffer(outputBuffer, 0, readBuffer, 0, outputByteLength);
-      device.queue.submit([encoder.finish()]);
+      if (hasErrorScope) {
+        try {
+          device.pushErrorScope!('out-of-memory');
+          pushedOom = true;
+        } catch {
+          // Minimal WebGPU backends/mocks may only support 'validation'.
+        }
+        device.pushErrorScope!('validation');
+        pushedValidation = true;
+      }
+      try {
+        inputBuffer = device.createBuffer({
+          size: inputByteLength,
+          usage: usage.STORAGE | usage.COPY_DST,
+          label: 'tabgrid-input',
+        });
+        outputBuffer = device.createBuffer({
+          size: outputByteLength,
+          usage: usage.STORAGE | usage.COPY_SRC,
+          label: 'tabgrid-output',
+        });
+        readBuffer = device.createBuffer({
+          size: outputByteLength,
+          usage: usage.COPY_DST | usage.MAP_READ,
+          label: 'tabgrid-readback',
+        });
+
+        if (inputArray.byteLength > 0) {
+          device.queue.writeBuffer(inputBuffer, 0, inputArray);
+        }
+
+        const pipeline = device.createComputePipeline({
+          layout: 'auto',
+          compute: {
+            module: shaderModule,
+            entryPoint: payload.entryPoint,
+          },
+          label: 'tabgrid-compute-pipeline',
+        });
+
+        const bindGroup = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: inputBuffer } },
+            { binding: 1, resource: { buffer: outputBuffer } },
+          ],
+          label: 'tabgrid-bind-group',
+        });
+
+        ctx.reportProgress(
+          clampProgress(0.5),
+          `Dispatching ${dispatchCount} workgroup(s)`,
+        );
+
+        startMs = nowMs();
+        const encoder = device.createCommandEncoder({ label: 'tabgrid-encoder' });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.dispatchWorkgroups(dispatchCount);
+        pass.end();
+        encoder.copyBufferToBuffer(outputBuffer, 0, readBuffer, 0, outputByteLength);
+        device.queue.submit([encoder.finish()]);
+      } catch (err) {
+        primaryErr = err;
+        hasPrimaryErr = true;
+      } finally {
+        if (pushedValidation) {
+          try {
+            gpuValidationError = await device.popErrorScope!();
+          } catch (err) {
+            if (!hasScopePopErr) {
+              scopePopErr = err;
+              hasScopePopErr = true;
+            }
+          }
+        }
+        if (pushedOom) {
+          try {
+            gpuOomError = await device.popErrorScope!();
+          } catch (err) {
+            if (!hasScopePopErr) {
+              scopePopErr = err;
+              hasScopePopErr = true;
+            }
+          }
+        }
+      }
+
+      if (hasPrimaryErr) {
+        throw primaryErr;
+      }
+      if (gpuValidationError) {
+        throw new Error(
+          `WebGPU validation error: ${gpuValidationError.message || 'unknown error'}`,
+        );
+      }
+      if (gpuOomError) {
+        throw new Error(
+          `WebGPU out-of-memory error: ${gpuOomError.message || 'unknown error'}`,
+        );
+      }
+      if (hasScopePopErr) {
+        throw scopePopErr instanceof Error
+          ? scopePopErr
+          : new Error(`WebGPU popErrorScope failed: ${String(scopePopErr)}`);
+      }
+      throwIfAborted(ctx.signal);
 
       if (typeof device.queue.onSubmittedWorkDone === 'function') {
         await device.queue.onSubmittedWorkDone();
+        throwIfAborted(ctx.signal);
       }
 
-      await readBuffer.mapAsync(mapModeRead(), 0, outputByteLength);
+      await readBuffer!.mapAsync(mapModeRead(), 0, outputByteLength);
       const gpuTimeMs = Math.max(0, nowMs() - startMs);
       throwIfAborted(ctx.signal);
 
       ctx.reportProgress(clampProgress(0.85), 'Reading back output buffer');
-      const mapped = readBuffer.getMappedRange(0, outputByteLength);
+      const mapped = readBuffer!.getMappedRange(0, outputByteLength);
       const rawFloats = new Float32Array(mapped.slice(0));
-      readBuffer.unmap();
+      readBuffer!.unmap();
 
       const output = Array.from(rawFloats.subarray(0, payload.outputLength));
       ctx.reportProgress(1, 'WebGPU compute completed');

@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { DeviceCapabilities, ExecutorKind, TaskRecord } from '@tabgrid/protocol';
+import type {
+  DeviceCapabilities,
+  ExecutorKind,
+  TaskCheckpoint,
+  TaskRecord,
+} from '@tabgrid/protocol';
 import {
   BuiltinDemoExecutor,
   ExecutorRegistry,
@@ -15,6 +20,8 @@ import {
   type MandelbrotTileResult,
   type MatmulResult,
   type PrimeSieveResult,
+  type ReportGoalInput,
+  type SaveCheckpointOptions,
 } from '../src/executors/index.js';
 
 function makeCapabilities(overrides: Partial<DeviceCapabilities> = {}): DeviceCapabilities {
@@ -66,9 +73,19 @@ function makeContext(
     capabilities?: Partial<DeviceCapabilities>;
     fetchAsset?: ExecutorContext['fetchAsset'];
     signal?: AbortSignal;
+    checkpoint?: TaskCheckpoint;
+    saveCheckpoint?: ExecutorContext['saveCheckpoint'];
+    reportGoal?: ExecutorContext['reportGoal'];
   } = {},
-): { ctx: ExecutorContext; progressEvents: Array<{ progress: number; message?: string }> } {
+): {
+  ctx: ExecutorContext;
+  progressEvents: Array<{ progress: number; message?: string }>;
+  goalEvents: ReportGoalInput[];
+  checkpoints: Array<{ state: unknown; opts?: SaveCheckpointOptions }>;
+} {
   const progressEvents: Array<{ progress: number; message?: string }> = [];
+  const goalEvents: ReportGoalInput[] = [];
+  const checkpoints: Array<{ state: unknown; opts?: SaveCheckpointOptions }> = [];
   const ctx: ExecutorContext = {
     task,
     capabilities: makeCapabilities(options.capabilities),
@@ -81,8 +98,19 @@ function makeContext(
       progressEvents.push({ progress, message });
     },
     signal: options.signal ?? new AbortController().signal,
+    checkpoint: options.checkpoint,
+    saveCheckpoint:
+      options.saveCheckpoint ??
+      (async (state, opts) => {
+        checkpoints.push({ state, opts });
+      }),
+    reportGoal:
+      options.reportGoal ??
+      ((goal) => {
+        goalEvents.push(goal);
+      }),
   };
-  return { ctx, progressEvents };
+  return { ctx, progressEvents, goalEvents, checkpoints };
 }
 
 function encodeUleb128(value: number): number[] {
@@ -450,6 +478,135 @@ describe('BuiltinDemoExecutor', () => {
     await expect(executor.execute(ctx)).rejects.toMatchObject({ name: 'AbortError' });
   });
 
+  it('aborts prime-sieve mid-task and resumes from checkpoint with bit-identical output', async () => {
+    const task = makeTask('builtin-demo', {
+      demo: 'prime-sieve',
+      start: 2,
+      end: 100_001,
+      chunkSize: 25_000,
+    });
+
+    // Uninterrupted baseline.
+    const baselineRun = makeContext(task);
+    const baseline = (await executor.execute(baselineRun.ctx)) as PrimeSieveResult;
+    expect(baselineRun.checkpoints).toHaveLength(4);
+    expect(baselineRun.goalEvents[0]!.unitLabel).toBe('numbers');
+    expect(baselineRun.goalEvents[0]!.stage).toBe('sieving');
+    expect(baselineRun.goalEvents[baselineRun.goalEvents.length - 1]!.unitsDone).toBe(100_000);
+    expect(baselineRun.goalEvents[baselineRun.goalEvents.length - 1]!.unitsTotal).toBe(100_000);
+
+    // Attempt 1: save checkpoints and abort once >= 50% complete.
+    const controller = new AbortController();
+    let latestCheckpoint: TaskCheckpoint | undefined;
+    let attempt1Checkpoints = 0;
+    const attempt1 = makeContext(task, {
+      signal: controller.signal,
+      saveCheckpoint: async (state, opts) => {
+        attempt1Checkpoints += 1;
+        latestCheckpoint = {
+          taskId: task.id,
+          jobId: task.jobId,
+          seq: attempt1Checkpoints,
+          progress: opts?.progress ?? 0,
+          state,
+          unitsDone: opts?.unitsDone,
+          unitsTotal: opts?.unitsTotal,
+          stage: opts?.stage,
+          message: opts?.message,
+          savedAt: Date.now(),
+          workerId: 'worker-a',
+        };
+        if ((opts?.progress ?? 0) >= 0.5) {
+          controller.abort();
+        }
+      },
+    });
+
+    await expect(executor.execute(attempt1.ctx)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(latestCheckpoint).toBeDefined();
+    expect(attempt1Checkpoints).toBe(2);
+    expect(latestCheckpoint!.unitsDone).toBe(50_000);
+    expect(latestCheckpoint!.progress).toBeCloseTo(0.5, 6);
+
+    // Attempt 2: resume from the saved checkpoint on a new runner.
+    const attempt2 = makeContext(task, { checkpoint: latestCheckpoint });
+    const resumed = (await executor.execute(attempt2.ctx)) as PrimeSieveResult;
+
+    expect(resumed).toEqual(baseline);
+    // Skipped the first 2 chunks (50,000 numbers).
+    expect(attempt2.checkpoints).toHaveLength(2);
+    expect(attempt2.goalEvents[0]!.unitsDone).toBe(75_000);
+    expect(attempt2.goalEvents[attempt2.goalEvents.length - 1]!.unitsDone).toBe(100_000);
+
+    // Resuming from an already-completed checkpoint skips all chunk work.
+    const finalCheckpoint: TaskCheckpoint = {
+      ...latestCheckpoint!,
+      seq: 99,
+      progress: 1,
+      state: {
+        nextStart: 100_002,
+        count: baseline.count,
+        checksum: baseline.checksum,
+        primesSample: baseline.primesSample,
+      },
+    };
+    const noopRun = makeContext(task, { checkpoint: finalCheckpoint });
+    const noopRes = (await executor.execute(noopRun.ctx)) as PrimeSieveResult;
+    expect(noopRes).toEqual(baseline);
+    expect(noopRun.checkpoints).toHaveLength(0);
+  });
+
+  it('checkpoints and resumes matmul row blocks with bit-identical checksum', async () => {
+    const task = makeTask('builtin-demo', {
+      demo: 'matmul',
+      size: 16,
+      seed: 123,
+      checkpointRows: 4,
+    });
+
+    const baselineRun = makeContext(task);
+    const baseline = (await executor.execute(baselineRun.ctx)) as MatmulResult;
+    expect(baselineRun.checkpoints).toHaveLength(4);
+    expect(baselineRun.goalEvents[0]!.unitLabel).toBe('rows');
+    expect(baselineRun.goalEvents[0]!.stage).toBe('matmul');
+
+    const controller = new AbortController();
+    let midCheckpoint: TaskCheckpoint | undefined;
+    let savedCount = 0;
+    const attempt1 = makeContext(task, {
+      signal: controller.signal,
+      saveCheckpoint: async (state, opts) => {
+        savedCount += 1;
+        midCheckpoint = {
+          taskId: task.id,
+          jobId: task.jobId,
+          seq: savedCount,
+          progress: opts?.progress ?? 0,
+          state,
+          unitsDone: opts?.unitsDone,
+          unitsTotal: opts?.unitsTotal,
+          stage: opts?.stage,
+          savedAt: Date.now(),
+          workerId: 'worker-a',
+        };
+        if ((opts?.unitsDone ?? 0) >= 8) {
+          controller.abort();
+        }
+      },
+    });
+
+    await expect(executor.execute(attempt1.ctx)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(midCheckpoint?.unitsDone).toBe(8);
+
+    const attempt2 = makeContext(task, { checkpoint: midCheckpoint });
+    const resumed = (await executor.execute(attempt2.ctx)) as MatmulResult;
+    expect(resumed.checksum).toBe(baseline.checksum);
+    expect(resumed.size).toBe(16);
+    expect(resumed.backend).toBe('cpu');
+    expect(attempt2.checkpoints).toHaveLength(2);
+    expect(attempt2.goalEvents[0]!.unitsDone).toBe(9);
+  });
+
   it('computes deterministic matmul on CPU and uses WebGPU when requested and available', async () => {
     const taskA = makeTask('builtin-demo', { demo: 'matmul', size: 16, seed: 42 });
     const taskB = makeTask('builtin-demo', { demo: 'matmul', size: 16, seed: 42 });
@@ -518,7 +675,7 @@ describe('BuiltinDemoExecutor', () => {
       maxIter: 64,
     });
 
-    const { ctx, progressEvents } = makeContext(task0);
+    const { ctx, progressEvents, goalEvents } = makeContext(task0);
     const tile0 = (await executor.execute(ctx)) as MandelbrotTileResult;
     const tile0Repeat = (await executor.execute(makeContext(task0).ctx)) as MandelbrotTileResult;
     const tile1 = (await executor.execute(makeContext(task1).ctx)) as MandelbrotTileResult;
@@ -536,6 +693,11 @@ describe('BuiltinDemoExecutor', () => {
     expect(decoded.byteLength).toBe(24 * 16 * 4);
     expect(decoded[3]).toBe(255);
     expect(progressEvents[progressEvents.length - 1]!.progress).toBe(1);
+    expect(goalEvents.length).toBeGreaterThan(0);
+    expect(goalEvents[0]!.unitLabel).toBe('scanlines');
+    expect(goalEvents[0]!.stage).toBe('render');
+    expect(goalEvents[goalEvents.length - 1]!.unitsDone).toBe(16);
+    expect(goalEvents[goalEvents.length - 1]!.unitsTotal).toBe(16);
   });
 
   it('rejects unknown demo workloads and abort signals', async () => {
@@ -617,8 +779,16 @@ describe('JsModuleExecutor', () => {
     expect(validateModuleUrl('http://localhost:3000/task.js')).toBe('http://localhost:3000/task.js');
     expect(validateModuleUrl('blob:https://example.com/550e8400')).toBe('blob:https://example.com/550e8400');
     expect(validateModuleUrl('./workers/task.js')).toBe('./workers/task.js');
-    expect(validateModuleUrl('../shared/task.js')).toBe('../shared/task.js');
+    expect(validateModuleUrl('./foo..bar.js')).toBe('./foo..bar.js');
     expect(validateModuleUrl('/tasks/task.js')).toBe('/tasks/task.js');
+
+    expect(() => validateModuleUrl('../shared/task.js')).toThrow(/\.\./);
+    expect(() => validateModuleUrl('./a/../b.js')).toThrow(/\.\./);
+    expect(() => validateModuleUrl('./%2e%2e/secret.js')).toThrow(/\.\./);
+    expect(() => validateModuleUrl('https://example.com/../secret.js')).toThrow(/\.\./);
+    expect(() => validateModuleUrl('..\\secret.js')).toThrow(/backslash/i);
+    expect(() => validateModuleUrl('./a\\b.js')).toThrow(/backslash/i);
+    expect(() => validateModuleUrl('./%5csecret.js')).toThrow(/backslash/i);
 
     expect(() => validateModuleUrl('')).toThrow();
     expect(() => validateModuleUrl('//evil.example/a.js')).toThrow();
@@ -742,5 +912,287 @@ describe('WebGpuComputeExecutor', () => {
 
     const badInput = makeTask('webgpu-compute', { wgsl: 'fn main(){}', input: ['nope'] });
     await expect(executor.execute(makeContext(badInput).ctx)).rejects.toThrow(/input/);
+
+    const oversizedOut = makeTask('webgpu-compute', {
+      wgsl: 'fn main(){}',
+      input: [1],
+      outputLength: 999_999_999,
+    });
+    await expect(executor.execute(makeContext(oversizedOut).ctx)).rejects.toThrow(/maximum/);
+
+    // Validation and OOM error scopes surface errors cleanly.
+    const pushErrorScope = vi.fn();
+    const popErrorScope = vi
+      .fn()
+      .mockResolvedValueOnce({ message: 'invalid bind group' })
+      .mockResolvedValueOnce(null);
+    const scopedMock = createMockGpu(() => new Float32Array(1));
+    scopedMock.device.pushErrorScope = pushErrorScope;
+    scopedMock.device.popErrorScope = popErrorScope;
+    const scopedExec = new WebGpuComputeExecutor({ gpu: scopedMock.gpu });
+    const scopedTask = makeTask('webgpu-compute', {
+      wgsl: '@compute @workgroup_size(1) fn main() {}',
+      input: [1],
+    });
+    await expect(scopedExec.execute(makeContext(scopedTask).ctx)).rejects.toThrow(
+      /invalid bind group/,
+    );
+    expect(pushErrorScope).toHaveBeenCalledWith('out-of-memory');
+    expect(pushErrorScope).toHaveBeenCalledWith('validation');
+    expect(popErrorScope).toHaveBeenCalledTimes(2);
+
+    // Out-of-memory error scope surfaces OOM errors.
+    const oomMock = createMockGpu(() => new Float32Array(1));
+    oomMock.device.pushErrorScope = vi.fn();
+    oomMock.device.popErrorScope = vi
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ message: 'buffer alloc failed' });
+    await expect(
+      new WebGpuComputeExecutor({ gpu: oomMock.gpu }).execute(makeContext(scopedTask).ctx),
+    ).rejects.toThrow(/out-of-memory.*buffer alloc failed/i);
+
+    // popErrorScope rejection is surfaced as an error rather than swallowed.
+    const popRejectMock = createMockGpu(() => new Float32Array(1));
+    popRejectMock.device.pushErrorScope = vi.fn();
+    popRejectMock.device.popErrorScope = vi.fn().mockRejectedValue(new Error('device lost on pop'));
+    await expect(
+      new WebGpuComputeExecutor({ gpu: popRejectMock.gpu }).execute(makeContext(scopedTask).ctx),
+    ).rejects.toThrow(/device lost on pop/);
+  });
+
+  it('guards wasm_kernel bigint outPtr === inPtr double-dealloc, bounds checks, and missing length metadata', async () => {
+    // Build a synthetic WASM instance by stubbing WebAssembly.compile / instantiate.
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const deallocSpy = vi.fn();
+    let mode: 'same-ptr' | 'oob' | 'no-len' | 'neg-len' = 'same-ptr';
+
+    const fakeExports: Record<string, unknown> = {
+      memory,
+      alloc: (len: number) => {
+        expect(len).toBeGreaterThan(0);
+        return 16;
+      },
+      dealloc: deallocSpy,
+      run: (inPtr: number, inLen: number) => {
+        if (mode === 'same-ptr') {
+          return (BigInt(inPtr) << 32n) | BigInt(inLen);
+        }
+        if (mode === 'oob') {
+          return (BigInt(65530) << 32n) | BigInt(100);
+        }
+        if (mode === 'neg-len') {
+          return inPtr;
+        }
+        return inPtr;
+      },
+    };
+
+    const fakeModule = {} as WebAssembly.Module;
+    const compileSpy = vi.spyOn(WebAssembly, 'compile').mockResolvedValue(fakeModule);
+    const instSpy = vi
+      .spyOn(WebAssembly, 'instantiate')
+      .mockResolvedValue({ exports: fakeExports } as unknown as WebAssembly.Instance);
+
+    try {
+      const executor = new WasmKernelExecutor();
+      const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]).buffer;
+
+      // 1. outPtr === inPtr calls dealloc only ONCE (outer finally), not twice.
+      const res1 = await executor.execute(
+        makeContext(makeTask('wasm-kernel', { json: { ok: true } }), {
+          fetchAsset: async () => bytes,
+        }).ctx,
+      );
+      expect(res1.result).toEqual({ ok: true });
+      expect(deallocSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Module cache reuses compiled WebAssembly.Module for identical bytes.
+      deallocSpy.mockClear();
+      await executor.execute(
+        makeContext(makeTask('wasm-kernel', { json: { ok: true } }), {
+          fetchAsset: async () => bytes,
+        }).ctx,
+      );
+      expect(compileSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Out-of-bounds packed range throws without calling dealloc on bad output ptr.
+      mode = 'oob';
+      deallocSpy.mockClear();
+      await expect(
+        executor.execute(
+          makeContext(makeTask('wasm-kernel', { json: { x: 1 } }), {
+            fetchAsset: async () => bytes,
+          }).ctx,
+        ),
+      ).rejects.toThrow(/exceeds linear memory/);
+      expect(deallocSpy).toHaveBeenCalledTimes(1);
+
+      // 4. Number return without result_len or payload.outLen throws explicitly.
+      mode = 'no-len';
+      await expect(
+        executor.execute(
+          makeContext(makeTask('wasm-kernel', { json: { x: 1 } }), {
+            fetchAsset: async () => bytes,
+          }).ctx,
+        ),
+      ).rejects.toThrow(/without length metadata/);
+
+      // 5. Negative payload.outLen throws explicitly.
+      mode = 'neg-len';
+      await expect(
+        executor.execute(
+          makeContext(makeTask('wasm-kernel', { json: { x: 1 }, outLen: -4 }), {
+            fetchAsset: async () => bytes,
+          }).ctx,
+        ),
+      ).rejects.toThrow(/non-negative integer/);
+    } finally {
+      compileSpy.mockRestore();
+      instSpy.mockRestore();
+    }
+  });
+
+  it('rethrows abort in runMatmul even when WebGPU throws a non-AbortError, and validates mandelbrot/matmul bounds', async () => {
+    const controller = new AbortController();
+    const abortingGpu: GpuLike = {
+      requestAdapter: vi.fn(async () => {
+        controller.abort(new Error('cancelled'));
+        throw new Error('GPU driver hiccup');
+      }),
+    };
+    const gpuExec = new BuiltinDemoExecutor({ gpu: abortingGpu });
+    const matmulTask = makeTask('builtin-demo', {
+      demo: 'matmul',
+      size: 4,
+      useWebGpu: true,
+    });
+    await expect(
+      gpuExec.execute(
+        makeContext(matmulTask, {
+          capabilities: { webgpu: true },
+          signal: controller.signal,
+        }).ctx,
+      ),
+    ).rejects.toThrow(/GPU driver hiccup/);
+
+    const badSize = makeTask('builtin-demo', { demo: 'matmul', size: 10_000 });
+    await expect(gpuExec.execute(makeContext(badSize).ctx)).rejects.toThrow(/maximum/);
+
+    const hugeSieveEnd = makeTask('builtin-demo', {
+      demo: 'prime-sieve',
+      start: 2,
+      end: 50_000_001
+    });
+    await expect(gpuExec.execute(makeContext(hugeSieveEnd).ctx)).rejects.toThrow(/maximum/);
+
+    const hugeSieveChunk = makeTask('builtin-demo', {
+      demo: 'prime-sieve',
+      start: 2,
+      end: 1000,
+      chunkSize: 5_000_001
+    });
+    await expect(gpuExec.execute(makeContext(hugeSieveChunk).ctx)).rejects.toThrow(/maximum/);
+
+    // Matmul resumed at startRow === size reports gflops = 0 instead of full-matrix FLOPs.
+    const doneMatmul = makeTask('builtin-demo', { demo: 'matmul', size: 8, seed: 1 });
+    const doneRes = (await gpuExec.execute(
+      makeContext(doneMatmul, {
+        checkpoint: {
+          taskId: doneMatmul.id,
+          jobId: doneMatmul.jobId,
+          seq: 1,
+          progress: 1,
+          state: { nextRow: 8, partialChecksum: 'deadbeef' },
+          savedAt: Date.now(),
+          workerId: 'w-1'
+        }
+      }).ctx
+    )) as MatmulResult;
+    expect(doneRes.gflops).toBe(0);
+
+    // WebGpuComputeExecutor rejects dispatchCount > maxComputeWorkgroupsPerDimension.
+    const limitMock = createMockGpu(() => new Float32Array(0));
+    limitMock.device.limits = { maxComputeWorkgroupsPerDimension: 4 };
+    const limitExec = new WebGpuComputeExecutor({ gpu: limitMock.gpu });
+    const tooManyGroups = makeTask('webgpu-compute', {
+      wgsl: '@compute @workgroup_size(1) fn main() {}',
+      input: [1],
+      outputLength: 5,
+      workgroupSize: 1
+    });
+    await expect(limitExec.execute(makeContext(tooManyGroups).ctx)).rejects.toThrow(
+      /maxComputeWorkgroupsPerDimension/
+    );
+
+    // tryMatmulWebGpu checks shader compilation errors, device limits, and error scopes, falling back to CPU.
+    const badShaderMatmulMock = createMockGpu(() => new Float32Array(16), {
+      compilationErrors: [{ type: 'error', message: 'bad wgsl' }]
+    });
+    const badShaderMatmulRes = (await new BuiltinDemoExecutor({ gpu: badShaderMatmulMock.gpu }).execute(
+      makeContext(makeTask('builtin-demo', { demo: 'matmul', size: 4, useWebGpu: true }), {
+        capabilities: { webgpu: true }
+      }).ctx
+    )) as MatmulResult;
+    expect(badShaderMatmulRes.backend).toBe('cpu');
+    expect(badShaderMatmulMock.buffers).toHaveLength(0);
+
+    const limitedMatmulMock = createMockGpu(() => new Float32Array(64));
+    limitedMatmulMock.device.limits = { maxBufferSize: 16 };
+    const limitedMatmulRes = (await new BuiltinDemoExecutor({ gpu: limitedMatmulMock.gpu }).execute(
+      makeContext(makeTask('builtin-demo', { demo: 'matmul', size: 4, useWebGpu: true }), {
+        capabilities: { webgpu: true }
+      }).ctx
+    )) as MatmulResult;
+    expect(limitedMatmulRes.backend).toBe('cpu');
+    expect(limitedMatmulMock.buffers).toHaveLength(0);
+
+    const storageLimitedMock = createMockGpu(() => new Float32Array(64));
+    storageLimitedMock.device.limits = { maxStorageBufferBindingSize: 16 };
+    const storageLimitedRes = (await new BuiltinDemoExecutor({ gpu: storageLimitedMock.gpu }).execute(
+      makeContext(makeTask('builtin-demo', { demo: 'matmul', size: 4, useWebGpu: true }), {
+        capabilities: { webgpu: true }
+      }).ctx
+    )) as MatmulResult;
+    expect(storageLimitedRes.backend).toBe('cpu');
+
+    const wgLimitedMock = createMockGpu(() => new Float32Array(256));
+    wgLimitedMock.device.limits = { maxComputeWorkgroupsPerDimension: 1 };
+    const wgLimitedRes = (await new BuiltinDemoExecutor({ gpu: wgLimitedMock.gpu }).execute(
+      makeContext(makeTask('builtin-demo', { demo: 'matmul', size: 16, useWebGpu: true }), {
+        capabilities: { webgpu: true }
+      }).ctx
+    )) as MatmulResult;
+    expect(wgLimitedRes.backend).toBe('cpu');
+
+    const scopedMatmulMock = createMockGpu(() => new Float32Array(16));
+    const matmulPush = vi.fn();
+    const matmulPop = vi.fn().mockResolvedValueOnce({ message: 'bad dispatch' }).mockResolvedValueOnce(null);
+    scopedMatmulMock.device.pushErrorScope = matmulPush;
+    scopedMatmulMock.device.popErrorScope = matmulPop;
+    const scopedMatmulRes = (await new BuiltinDemoExecutor({ gpu: scopedMatmulMock.gpu }).execute(
+      makeContext(makeTask('builtin-demo', { demo: 'matmul', size: 4, useWebGpu: true }), {
+        capabilities: { webgpu: true }
+      }).ctx
+    )) as MatmulResult;
+    expect(scopedMatmulRes.backend).toBe('cpu');
+    expect(matmulPush).toHaveBeenCalledWith('out-of-memory');
+    expect(matmulPush).toHaveBeenCalledWith('validation');
+    expect(matmulPop).toHaveBeenCalledTimes(2);
+
+    const nonFiniteBounds = makeTask('builtin-demo', {
+      demo: 'mandelbrot-tile',
+      width: 8,
+      height: 8,
+      xMin: Number.NaN,
+    });
+    await expect(gpuExec.execute(makeContext(nonFiniteBounds).ctx)).rejects.toThrow(/finite/);
+
+    const oversizedTile = makeTask('builtin-demo', {
+      demo: 'mandelbrot-tile',
+      width: 10_000,
+      height: 8,
+    });
+    await expect(gpuExec.execute(makeContext(oversizedTile).ctx)).rejects.toThrow(/maximum/);
   });
 });

@@ -2,8 +2,26 @@ import type {
   AssetRef,
   DeviceCapabilities,
   ExecutorKind,
+  TaskCheckpoint,
   TaskRecord,
 } from '@tabgrid/protocol';
+
+export interface SaveCheckpointOptions {
+  progress?: number;
+  unitsDone?: number;
+  unitsTotal?: number;
+  stage?: string;
+  message?: string;
+}
+
+export interface ReportGoalInput {
+  unitsDone?: number;
+  unitsTotal?: number;
+  unitLabel?: string;
+  progress?: number;
+  stage?: string;
+  message?: string;
+}
 
 /**
  * Runtime context passed to every executor when running a leased task.
@@ -14,6 +32,12 @@ export interface ExecutorContext {
   fetchAsset: (assetOrId: AssetRef | string) => Promise<ArrayBuffer>;
   reportProgress: (progress: number, message?: string) => void;
   signal: AbortSignal;
+  /** Latest committed checkpoint from a prior attempt or runner, if any. */
+  checkpoint?: TaskCheckpoint;
+  /** Persist a resumable checkpoint during long-running task execution. */
+  saveCheckpoint?: (state: unknown, opts?: SaveCheckpointOptions) => Promise<void>;
+  /** Report structured goal-completion progress for live ETA/rate telemetry. */
+  reportGoal?: (goal: ReportGoalInput) => void;
 }
 
 /**

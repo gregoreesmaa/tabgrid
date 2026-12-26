@@ -360,4 +360,118 @@ describe('ObservabilityPanel', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent('Coordinator unreachable');
   });
+
+  it('guards null byWorker and non-finite shareOfWorkPct, prefers recent workerName, uses role=group and data-selected, and supports tap tooltip', () => {
+    const { container } = render(() => (
+      <ObservabilityPanel
+        metrics={{
+          generatedAt: Date.now(),
+          summary: {
+            totalExecutions: 3,
+            completed: 3,
+            failed: 0,
+            expired: 0,
+            successRate: 1,
+            totalComputeMs: 300,
+            avgMs: 100,
+            p50Ms: 100,
+            p95Ms: 100,
+            tasksPerMin: 3
+          },
+          devices: [
+            {
+              workerId: 'w-nan',
+              workerName: 'Device NaN',
+              platform: 'linux',
+              gpuRenderer: 'unknown',
+              completed: 2,
+              failed: 0,
+              expired: 0,
+              successRate: 1,
+              totalComputeMs: 200,
+              avgMs: 100,
+              p50Ms: 100,
+              p95Ms: 100,
+              minMs: 100,
+              maxMs: 100,
+              tasksPerMin: 2,
+              shareOfWorkPct: Number.NaN,
+              firstSeenAt: Date.now() - 10_000,
+              lastActiveAt: Date.now()
+            }
+          ],
+          executors: [],
+          timeline: [
+            {
+              bucketStart: Date.now() - 120_000,
+              bucketEnd: Date.now() - 60_000,
+              completed: 1,
+              failed: 0,
+              expired: 0,
+              avgDurationMs: 100,
+              totalComputeMs: 100,
+              byWorker: null as unknown as Record<string, number>
+            },
+            {
+              bucketStart: Date.now() - 60_000,
+              bucketEnd: Date.now(),
+              completed: 2,
+              failed: 0,
+              expired: 0,
+              avgDurationMs: 100,
+              totalComputeMs: 200,
+              byWorker: { 'w-ghost-123456789': 2 }
+            }
+          ],
+          recent: [
+            {
+              id: 1,
+              taskId: 't-1',
+              jobId: 'j-1',
+              taskKey: 'ghost-task',
+              executor: 'builtin-demo',
+              workerId: 'w-ghost-123456789',
+              workerName: 'Ghost Friendly Name',
+              platform: 'macos',
+              gpuRenderer: 'unknown',
+              status: 'completed',
+              attempt: 1,
+              startedAt: Date.now() - 200,
+              finishedAt: Date.now() - 100,
+              durationMs: 100
+            }
+          ]
+        }}
+        loading={false}
+        error={null}
+        range="24h"
+        onRangeChange={vi.fn()}
+        onRefresh={vi.fn()}
+        selectedWorkerId="w-nan"
+        onSelectWorker={vi.fn()}
+      />
+    ));
+
+    // Interactive chart uses role="group" (not role="img").
+    const svg = container.querySelector('.tg-obs-chart') as SVGElement;
+    expect(svg).toHaveAttribute('role', 'group');
+
+    // Leaderboard row uses data-selected, not aria-selected, and guards NaN shareOfWorkPct.
+    const row = container.querySelector('.tg-obs-device-row') as HTMLTableRowElement;
+    expect(row).toHaveAttribute('data-selected', 'true');
+    expect(row).not.toHaveAttribute('aria-selected');
+    expect(row.textContent).toContain('0.0%');
+
+    // Legend prefers recent[].workerName over truncated timeline worker ID.
+    expect(container.querySelector('.tg-obs-legend')?.textContent).toContain(
+      'Ghost Friendly Name'
+    );
+
+    // Tap (click) toggles tooltip on timeline hit target.
+    const hitTargets = container.querySelectorAll('.tg-obs-hit');
+    fireEvent.click(hitTargets[1]!);
+    expect(screen.getByRole('status')).toHaveTextContent(/Ghost Friendly Name: 2/);
+    fireEvent.click(hitTargets[1]!);
+    expect(container.querySelector('.tg-obs-tooltip')).toBeNull();
+  });
 });

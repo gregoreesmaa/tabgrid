@@ -1,3 +1,8 @@
+import type {
+  RunnerPerformanceTelemetry,
+  TaskGoalTelemetry,
+} from '@tabgrid/protocol';
+
 export interface TelemetrySample {
   timestamp: number;
   tasksPerMin: number;
@@ -16,6 +21,33 @@ export interface TelemetrySnapshot {
   samples: TelemetrySample[];
 }
 
+export interface RunnerTelemetryOptions {
+  maxLanes: number;
+  connectionState: 'connected' | 'reconnecting' | 'disconnected';
+  batteryLevel?: number;
+  batteryCharging?: boolean;
+}
+
+export interface GoalProgressTrackerOptions {
+  /** Injectable clock for deterministic testing. */
+  now?: () => number;
+  /** Optional explicit start timestamp in milliseconds. */
+  startedAt?: number;
+  /** Default unit label (e.g. "numbers", "rows", "scanlines"). */
+  unitLabel?: string;
+  /** Completed units restored from a checkpoint before new work begins. */
+  baselineUnitsDone?: number;
+}
+
+export interface GoalProgressUpdate {
+  unitsDone?: number;
+  unitsTotal?: number;
+  unitLabel?: string;
+  progress?: number;
+  stage?: string;
+  message?: string;
+}
+
 export interface TelemetryTrackerOptions {
   /** Maximum number of sparkline samples retained in the ring buffer. */
   maxSamples?: number;
@@ -27,10 +59,87 @@ export interface TelemetryTrackerOptions {
   now?: () => number;
 }
 
+function clampUnit(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  if (value <= 0) {
+    return 0;
+  }
+  if (value >= 1) {
+    return 1;
+  }
+  return value;
+}
+
+function roundTo(value: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+function readHeapMemoryMb(): { heapUsedMb?: number; heapTotalMb?: number } {
+  const perf = (
+    globalThis as {
+      performance?: {
+        memory?: { usedJSHeapSize?: number; totalJSHeapSize?: number };
+      };
+    }
+  ).performance;
+
+  if (perf?.memory) {
+    const used = perf.memory.usedJSHeapSize;
+    const total = perf.memory.totalJSHeapSize;
+    const out: { heapUsedMb?: number; heapTotalMb?: number } = {};
+    if (typeof used === 'number' && Number.isFinite(used) && used >= 0) {
+      out.heapUsedMb = roundTo(used / (1024 * 1024), 2);
+    }
+    if (typeof total === 'number' && Number.isFinite(total) && total >= 0) {
+      out.heapTotalMb = roundTo(total / (1024 * 1024), 2);
+    }
+    if (out.heapUsedMb !== undefined || out.heapTotalMb !== undefined) {
+      return out;
+    }
+  }
+
+  const proc = (
+    globalThis as {
+      process?: {
+        memoryUsage?: () => { heapUsed?: number; heapTotal?: number };
+      };
+    }
+  ).process;
+
+  if (typeof proc?.memoryUsage === 'function') {
+    try {
+      const usage = proc.memoryUsage();
+      const out: { heapUsedMb?: number; heapTotalMb?: number } = {};
+      if (
+        typeof usage.heapUsed === 'number' &&
+        Number.isFinite(usage.heapUsed) &&
+        usage.heapUsed >= 0
+      ) {
+        out.heapUsedMb = roundTo(usage.heapUsed / (1024 * 1024), 2);
+      }
+      if (
+        typeof usage.heapTotal === 'number' &&
+        Number.isFinite(usage.heapTotal) &&
+        usage.heapTotal >= 0
+      ) {
+        out.heapTotalMb = roundTo(usage.heapTotal / (1024 * 1024), 2);
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  return {};
+}
+
 /**
  * Tracks rolling task durations, throughput (tasks/min), cumulative
- * completed/failed counts, fetched bytes, and a ring buffer of samples for
- * live UI sparklines.
+ * completed/failed counts, fetched bytes, network RTT, and a ring buffer of
+ * samples for live UI sparklines.
  */
 export class TelemetryTracker {
   private readonly maxSamples: number;
@@ -42,6 +151,7 @@ export class TelemetryTracker {
   private failedCount = 0;
   private bytesFetchedTotal = 0;
   private activeLanesCount = 0;
+  private latestRttMs: number | undefined;
 
   private durations: number[] = [];
   private completionTimestamps: number[] = [];
@@ -99,6 +209,12 @@ export class TelemetryTracker {
     }
   }
 
+  recordRtt(rttMs: number): void {
+    if (Number.isFinite(rttMs) && rttMs >= 0) {
+      this.latestRttMs = rttMs;
+    }
+  }
+
   setActiveLanes(count: number): void {
     if (Number.isFinite(count)) {
       this.activeLanesCount = Math.max(0, Math.floor(count));
@@ -129,6 +245,50 @@ export class TelemetryTracker {
     const ts = this.now();
     this.pruneWindow(ts);
     return (this.completionTimestamps.length * 60_000) / this.windowMs;
+  }
+
+  buildRunnerTelemetry(opts: RunnerTelemetryOptions): RunnerPerformanceTelemetry {
+    const sampledAt = this.now();
+    this.pruneWindow(sampledAt);
+    const maxLanes = Number.isFinite(opts.maxLanes)
+      ? Math.max(0, Math.floor(opts.maxLanes))
+      : 0;
+    const cpuLoadPct =
+      maxLanes > 0
+        ? roundTo(Math.min(100, Math.max(0, (this.activeLanesCount / maxLanes) * 100)), 1)
+        : 0;
+    const heap = readHeapMemoryMb();
+
+    const telemetry: RunnerPerformanceTelemetry = {
+      sampledAt,
+      cpuLoadPct,
+      activeLanes: this.activeLanesCount,
+      maxLanes,
+      tasksPerMin: (this.completionTimestamps.length * 60_000) / this.windowMs,
+      avgTaskMs: this.getAverageMs(),
+      connectionState: opts.connectionState,
+    };
+
+    if (heap.heapUsedMb !== undefined) {
+      telemetry.heapUsedMb = heap.heapUsedMb;
+    }
+    if (heap.heapTotalMb !== undefined) {
+      telemetry.heapTotalMb = heap.heapTotalMb;
+    }
+    if (this.durations.length > 0) {
+      telemetry.p95TaskMs = this.getP95Ms();
+    }
+    if (this.latestRttMs !== undefined) {
+      telemetry.networkRttMs = this.latestRttMs;
+    }
+    if (typeof opts.batteryLevel === 'number' && Number.isFinite(opts.batteryLevel)) {
+      telemetry.batteryLevel = clampUnit(opts.batteryLevel);
+    }
+    if (typeof opts.batteryCharging === 'boolean') {
+      telemetry.batteryCharging = opts.batteryCharging;
+    }
+
+    return telemetry;
   }
 
   sample(): TelemetrySample {
@@ -169,8 +329,133 @@ export class TelemetryTracker {
     this.failedCount = 0;
     this.bytesFetchedTotal = 0;
     this.activeLanesCount = 0;
+    this.latestRttMs = undefined;
     this.durations = [];
     this.completionTimestamps = [];
     this.samples = [];
+  }
+}
+
+/**
+ * Tracks per-task goal completion progress, throughput (units/sec), and ETA.
+ */
+export class GoalProgressTracker {
+  private readonly now: () => number;
+  private startedAt: number;
+  private baselineUnitsDone: number;
+  private unitsDone: number | undefined;
+  private unitsTotal: number | undefined;
+  private unitLabel: string | undefined;
+  private stage: string | undefined;
+  private message: string | undefined;
+  private lastProgress = 0;
+
+  constructor(opts: GoalProgressTrackerOptions = {}) {
+    this.now = opts.now ?? (() => Date.now());
+    this.startedAt = opts.startedAt ?? this.now();
+    this.baselineUnitsDone =
+      typeof opts.baselineUnitsDone === 'number' &&
+      Number.isFinite(opts.baselineUnitsDone) &&
+      opts.baselineUnitsDone >= 0
+        ? opts.baselineUnitsDone
+        : 0;
+    this.unitLabel = opts.unitLabel;
+  }
+
+  update(input: GoalProgressUpdate): TaskGoalTelemetry {
+    if (typeof input.unitsDone === 'number' && Number.isFinite(input.unitsDone) && input.unitsDone >= 0) {
+      this.unitsDone = input.unitsDone;
+    }
+    if (typeof input.unitsTotal === 'number' && Number.isFinite(input.unitsTotal) && input.unitsTotal >= 0) {
+      this.unitsTotal = input.unitsTotal;
+    }
+    if (input.unitLabel !== undefined) {
+      this.unitLabel = input.unitLabel;
+    }
+    if (input.stage !== undefined) {
+      this.stage = input.stage;
+    }
+    if (input.message !== undefined) {
+      this.message = input.message;
+    }
+
+    let progress = this.lastProgress;
+    if (typeof input.progress === 'number' && Number.isFinite(input.progress)) {
+      progress = clampUnit(input.progress);
+    } else if (
+      this.unitsDone !== undefined &&
+      this.unitsTotal !== undefined &&
+      this.unitsTotal > 0
+    ) {
+      progress = clampUnit(this.unitsDone / this.unitsTotal);
+    }
+    this.lastProgress = progress;
+
+    const elapsedMs = Math.max(0, this.now() - this.startedAt);
+    const elapsedSec = elapsedMs / 1000;
+
+    let unitsPerSec: number | undefined;
+    let etaMs: number | undefined;
+    const deltaUnits =
+      this.unitsDone !== undefined ? this.unitsDone - this.baselineUnitsDone : undefined;
+
+    if (
+      this.unitsDone !== undefined &&
+      deltaUnits !== undefined &&
+      deltaUnits > 0 &&
+      elapsedSec > 0
+    ) {
+      unitsPerSec = deltaUnits / elapsedSec;
+      if (
+        Number.isFinite(unitsPerSec) &&
+        unitsPerSec > 0 &&
+        this.unitsTotal !== undefined &&
+        this.unitsTotal >= this.unitsDone
+      ) {
+        const remaining = this.unitsTotal - this.unitsDone;
+        etaMs = remaining === 0 ? 0 : (remaining / unitsPerSec) * 1000;
+      }
+    } else if (progress >= 1) {
+      etaMs = 0;
+    } else if (this.unitsDone === undefined && progress > 0 && elapsedMs > 0) {
+      etaMs = (elapsedMs * (1 - progress)) / progress;
+    }
+
+    const goal: TaskGoalTelemetry = { progress };
+    if (this.unitsDone !== undefined) {
+      goal.unitsDone = this.unitsDone;
+    }
+    if (this.unitsTotal !== undefined) {
+      goal.unitsTotal = this.unitsTotal;
+    }
+    if (this.unitLabel !== undefined) {
+      goal.unitLabel = this.unitLabel;
+    }
+    if (unitsPerSec !== undefined && Number.isFinite(unitsPerSec) && unitsPerSec >= 0) {
+      goal.unitsPerSec = unitsPerSec;
+    }
+    if (etaMs !== undefined && Number.isFinite(etaMs) && etaMs >= 0) {
+      goal.etaMs = etaMs;
+    }
+    if (this.stage !== undefined) {
+      goal.stage = this.stage;
+    }
+    if (this.message !== undefined) {
+      goal.message = this.message;
+    }
+    return goal;
+  }
+
+  reset(startedAt?: number, baselineUnitsDone = 0): void {
+    this.startedAt = startedAt ?? this.now();
+    this.baselineUnitsDone =
+      Number.isFinite(baselineUnitsDone) && baselineUnitsDone >= 0
+        ? baselineUnitsDone
+        : 0;
+    this.unitsDone = undefined;
+    this.unitsTotal = undefined;
+    this.stage = undefined;
+    this.message = undefined;
+    this.lastProgress = 0;
   }
 }

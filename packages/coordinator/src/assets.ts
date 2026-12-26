@@ -31,6 +31,12 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
 export interface ServeStaticOptions {
   /** Override Cache-Control header value. */
   cacheControl?: string;
+  /** Optional extra response headers (e.g. Pragma, Expires). */
+  extraHeaders?: Record<string, string>;
+  /** Omit ETag and Last-Modified headers and skip 304 revalidation. */
+  disableValidators?: boolean;
+  /** Apply sandbox CSP header to active untrusted content (.html, .htm, .svg). */
+  sandboxActiveContent?: boolean;
 }
 
 export type StaticServeResult = 'served' | 'not_found' | 'forbidden' | 'bad_request';
@@ -119,8 +125,16 @@ function parseRangeHeader(
 }
 
 function isWithinRoot(rootPath: string, candidatePath: string): boolean {
-  const normalizedRoot = rootPath.endsWith(path.sep) ? rootPath : rootPath + path.sep;
-  return candidatePath === rootPath || candidatePath.startsWith(normalizedRoot);
+  const root =
+    process.platform === 'win32'
+      ? rootPath.replace(/^[A-Za-z]:/, (d) => d.toLowerCase())
+      : rootPath;
+  const candidate =
+    process.platform === 'win32'
+      ? candidatePath.replace(/^[A-Za-z]:/, (d) => d.toLowerCase())
+      : candidatePath;
+  const normalizedRoot = root.endsWith(path.sep) ? root : root + path.sep;
+  return candidate === root || candidate.startsWith(normalizedRoot);
 }
 
 /**
@@ -212,13 +226,15 @@ export async function serveStaticFile(
     ext === '.html' || ext === '.htm' ? 'no-cache' : 'public, max-age=3600';
   const cacheControl = options.cacheControl ?? defaultCache;
 
-  res.setHeader('Content-Type', mimeType);
-  res.setHeader('ETag', etag);
-  res.setHeader('Cache-Control', cacheControl);
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Last-Modified', new Date(mtimeMs).toUTCString());
-
-  if (etagMatches(req.headers['if-none-match'], etag)) {
+  if (!options.disableValidators && etagMatches(req.headers['if-none-match'], etag)) {
+    res.setHeader('Cache-Control', cacheControl);
+    if (options.extraHeaders) {
+      for (const [name, value] of Object.entries(options.extraHeaders)) {
+        res.setHeader(name, value);
+      }
+    }
+    res.setHeader('ETag', etag);
+    res.setHeader('Last-Modified', new Date(mtimeMs).toUTCString());
     res.statusCode = 304;
     res.end();
     return 'served';
@@ -232,9 +248,32 @@ export async function serveStaticFile(
 
   if (range === 'invalid') {
     res.statusCode = 416;
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Range', `bytes */${size}`);
     res.end();
     return 'served';
+  }
+
+  res.setHeader('Content-Type', mimeType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (
+    options.sandboxActiveContent &&
+    (ext === '.html' || ext === '.htm' || ext === '.svg')
+  ) {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  }
+  res.setHeader('Cache-Control', cacheControl);
+  if (options.extraHeaders) {
+    for (const [name, value] of Object.entries(options.extraHeaders)) {
+      res.setHeader(name, value);
+    }
+  }
+  res.setHeader('Accept-Ranges', 'bytes');
+
+  if (!options.disableValidators) {
+    res.setHeader('ETag', etag);
+    res.setHeader('Last-Modified', new Date(mtimeMs).toUTCString());
   }
 
   const isHead = req.method === 'HEAD';
@@ -274,7 +313,20 @@ function streamFile(
     };
     stream.on('error', () => {
       if (!res.headersSent) {
+        res.removeHeader('Content-Length');
+        res.removeHeader('Content-Range');
+        res.removeHeader('ETag');
+        res.removeHeader('Last-Modified');
+        res.removeHeader('Accept-Ranges');
+        res.removeHeader('Cache-Control');
+        res.removeHeader('Pragma');
+        res.removeHeader('Expires');
+        res.removeHeader('Content-Security-Policy');
         res.statusCode = 500;
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Length', String(Buffer.byteLength('Internal Server Error')));
         res.end('Internal Server Error');
       } else if (!res.writableEnded && !res.destroyed) {
         res.destroy();

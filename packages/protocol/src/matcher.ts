@@ -14,7 +14,8 @@ function normalizeTag(tag: string): string {
  */
 export function matchesRequirements(
   caps: DeviceCapabilities,
-  req?: TaskRequirements
+  req?: TaskRequirements,
+  workerTagsSet?: ReadonlySet<string>
 ): RequirementMatchResult {
   if (!req) {
     return { ok: true, reasons: [] };
@@ -64,7 +65,7 @@ export function matchesRequirements(
   }
 
   if (req.tags && req.tags.length > 0) {
-    const workerTags = new Set(caps.tags.map(normalizeTag));
+    const workerTags = workerTagsSet ?? new Set(caps.tags.map(normalizeTag));
     for (const requiredTag of req.tags) {
       const normalized = normalizeTag(requiredTag);
       if (normalized.length > 0 && !workerTags.has(normalized)) {
@@ -82,20 +83,28 @@ export function matchesRequirements(
  * Returns `-1` when the worker does not satisfy `req`.
  * Otherwise returns a positive numeric score where higher is better:
  * - Rewards CPU core count, memory, and WebAssembly SIMD headroom.
- * - Strongly rewards WebGPU, shader-f16, and buffer headroom when requested.
+ * - Strongly rewards WebGPU, shader-f16, buffer headroom, and GPU GFLOPS when requested.
+ * - Rewards CPU GFLOPS, NPU support, and available disk space when relevant.
  * - Applies a mild scarcity penalty to GPU-capable workers for tasks that do not
- *   request WebGPU/shader-f16 so scarce GPU tabs stay free when CPU tabs suffice.
+ *   request WebGPU/shader-f16/buffer/GPU-GFLOPS so scarce GPU tabs stay free when CPU tabs suffice.
  * - Adds small bonuses for OPFS caching and Wake Lock stability.
+ * - Rewards unique normalized tag alignment.
  */
 export function scoreWorkerFit(
   caps: DeviceCapabilities,
-  req?: TaskRequirements
+  req?: TaskRequirements,
+  workerTagsSet?: ReadonlySet<string>
 ): number {
-  if (!matchesRequirements(caps, req).ok) {
+  if (!matchesRequirements(caps, req, workerTagsSet).ok) {
     return -1;
   }
 
-  const needsGpu = Boolean(req?.webgpu || req?.shaderF16 || (req?.minBufferBytes ?? 0) > 0);
+  const needsGpu = Boolean(
+    req?.webgpu ||
+      req?.shaderF16 ||
+      (req?.minBufferBytes ?? 0) > 0 ||
+      (req?.minGpuGflops ?? 0) > 0
+  );
   let score = 100;
 
   // General compute headroom (capped softly so outliers remain comparable).
@@ -118,6 +127,9 @@ export function scoreWorkerFit(
       const mib = caps.maxBufferSize / (1024 * 1024);
       score += Math.min(Math.log2(Math.max(mib, 1)) * 3, 40);
     }
+    if ((caps.gpuGflops ?? 0) > 0) {
+      score += Math.min(Math.log2((caps.gpuGflops as number) + 1) * 3, 40);
+    }
   } else {
     // Prefer non-GPU workers slightly for CPU-only tasks to preserve scarce GPUs.
     if (caps.webgpu) {
@@ -128,6 +140,19 @@ export function scoreWorkerFit(
     }
   }
 
+  if (((req?.minCpuGflops ?? 0) > 0 || !needsGpu) && (caps.cpuGflops ?? 0) > 0) {
+    score += Math.min(Math.log2((caps.cpuGflops as number) + 1) * 3, 30);
+  }
+
+  if (req?.npu === true && caps.npu) {
+    score += 40;
+  }
+
+  if ((req?.minDiskBytes ?? 0) > 0 && (caps.diskAvailableBytes ?? 0) > 0) {
+    const mib = (caps.diskAvailableBytes as number) / (1024 * 1024);
+    score += Math.min(Math.log2(mib + 1) * 2, 25);
+  }
+
   // Reliability and asset caching bonuses.
   if (caps.opfs) {
     score += 6;
@@ -136,9 +161,16 @@ export function scoreWorkerFit(
     score += 4;
   }
 
-  // Reward explicit tag alignment.
+  // Reward unique non-empty normalized tag alignment.
   if (req?.tags && req.tags.length > 0) {
-    score += req.tags.length * 10;
+    const uniqueTags = new Set<string>();
+    for (const tag of req.tags) {
+      const normalized = normalizeTag(tag);
+      if (normalized.length > 0) {
+        uniqueTags.add(normalized);
+      }
+    }
+    score += uniqueTags.size * 10;
   }
 
   return Math.round(score * 100) / 100;

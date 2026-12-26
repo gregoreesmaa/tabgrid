@@ -13,6 +13,7 @@
  *     --out omr-eval-job.json
  */
 
+import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,12 +29,63 @@ const BOOLEAN_FLAGS = new Set([
   'emit-musicxml',
 ]);
 
+const VALUE_FLAGS = new Set([
+  'manifest',
+  'name',
+  'assets-base-url',
+  'out',
+  'entrypoint',
+  'runtime-url',
+  'ocr-path',
+  'wasm-path',
+  'model-id',
+  'model-file',
+  'model-sha256',
+  'model-size',
+  'min-gpu-gflops',
+  'min-cores',
+  'min-memory-gb',
+  'min-disk-bytes',
+  'tag',
+  'priority',
+  'max-attempts',
+  'timeout-ms',
+]);
+
+const OPTIONAL_STRING_FLAGS = new Set([
+  'out',
+  'entrypoint',
+  'runtime-url',
+  'ocr-path',
+  'wasm-path',
+  'model-id',
+  'model-file',
+  'model-sha256',
+]);
+
 const DEFAULT_WEBGPU_MODEL_ID = 'omr-model-webgpu-int4';
 const DEFAULT_WASM_MODEL_ID = 'omr-model-wasm-int8';
 const DEFAULT_WEBGPU_MODEL_FILE = 'omr/models/uniomr-webgpu-int4.onnx';
 const DEFAULT_WASM_MODEL_FILE = 'omr/models/uniomr-wasm-int8.onnx';
 const DEFAULT_WEBGPU_MODEL_BYTES = 86 * 1024 * 1024;
 const DEFAULT_WASM_MODEL_BYTES = 141 * 1024 * 1024;
+
+function urlCacheSuffix(url) {
+  return createHash('sha256').update(url).digest('hex').slice(0, 16);
+}
+
+function parseBooleanValue(raw, flagName) {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0') {
+    return false;
+  }
+  throw new Error(
+    `Flag --${flagName} must be a valid boolean ("true", "false", "1", or "0")`,
+  );
+}
 
 function parseArgs(argv) {
   const flags = {};
@@ -50,6 +102,10 @@ function parseArgs(argv) {
     const key = eqIdx === -1 ? token.slice(2) : token.slice(2, eqIdx);
     const explicit = eqIdx === -1 ? undefined : token.slice(eqIdx + 1);
 
+    if (!BOOLEAN_FLAGS.has(key) && !VALUE_FLAGS.has(key)) {
+      throw new Error(`Unknown flag --${key}`);
+    }
+
     if (BOOLEAN_FLAGS.has(key) && explicit === undefined) {
       flags[key] = true;
       continue;
@@ -61,37 +117,66 @@ function parseArgs(argv) {
     }
 
     if (BOOLEAN_FLAGS.has(key)) {
-      flags[key] = value === 'true' || value === '1';
+      flags[key] = parseBooleanValue(value, key);
     } else if (key === 'tag') {
+      if (value.trim().length === 0) {
+        throw new Error('Flag --tag must not be empty or whitespace-only');
+      }
       const parts = value
         .split(',')
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
+      if (parts.length === 0) {
+        throw new Error('Flag --tag must contain at least one non-empty tag');
+      }
       flags.tag = Array.isArray(flags.tag) ? [...flags.tag, ...parts] : parts;
     } else {
-      flags[key] = value;
+      if (OPTIONAL_STRING_FLAGS.has(key) && value.trim().length === 0) {
+        throw new Error(`Flag --${key} must not be empty or whitespace-only`);
+      }
+      flags[key] = OPTIONAL_STRING_FLAGS.has(key) ? value.trim() : value;
     }
   }
   return flags;
 }
 
-function parseNumber(raw, flagName) {
+function parseNumber(raw, flagName, options = {}) {
   if (raw === undefined) {
     return undefined;
   }
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    throw new Error(`Flag --${flagName} must be a valid finite number`);
+  }
   const num = Number(raw);
-  if (!Number.isFinite(num) || num < 0) {
+  if (!Number.isFinite(num)) {
+    throw new Error(`Flag --${flagName} must be a finite number`);
+  }
+  if (!options.allowNegative && num < 0) {
     throw new Error(`Flag --${flagName} must be a non-negative finite number`);
+  }
+  if (options.min !== undefined && num < options.min) {
+    throw new Error(`Flag --${flagName} must be a finite number >= ${options.min}`);
+  }
+  if (options.safeInteger && !Number.isSafeInteger(num)) {
+    throw new Error(`Flag --${flagName} must be a safe integer`);
   }
   return num;
 }
 
 function joinAssetUrl(baseUrl, target) {
-  if (/^https?:\/\//i.test(target)) {
-    return target;
+  const trimmedBase = baseUrl.trim();
+  const trimmedTarget = target.trim();
+  if (trimmedTarget.startsWith('//')) {
+    throw new Error(`Protocol-relative asset URL is not allowed: ${trimmedTarget}`);
   }
-  const cleanBase = baseUrl.replace(/\/+$/, '');
-  const cleanPath = target.replace(/^\/+/, '');
+  if (/^https?:\/\//i.test(trimmedTarget)) {
+    return trimmedTarget;
+  }
+  if (trimmedBase.startsWith('//')) {
+    throw new Error(`Protocol-relative base URL is not allowed: ${trimmedBase}`);
+  }
+  const cleanBase = trimmedBase.replace(/\/+$/, '');
+  const cleanPath = trimmedTarget.replace(/^\/+/, '');
   return `${cleanBase}/${cleanPath}`;
 }
 
@@ -158,9 +243,10 @@ function resolvePageEntry(entry, index, assetsBaseUrl) {
     );
   }
 
+  const resolvedUrl = joinAssetUrl(assetsBaseUrl, rawImage.trim());
   const imageAsset = {
     id: 'page-image',
-    url: joinAssetUrl(assetsBaseUrl, rawImage.trim()),
+    url: resolvedUrl,
   };
   if (typeof entry.sha256 === 'string' && entry.sha256.trim().length > 0) {
     imageAsset.sha256 = entry.sha256.trim();
@@ -175,7 +261,7 @@ function resolvePageEntry(entry, index, assetsBaseUrl) {
   if (typeof entry.cacheKey === 'string' && entry.cacheKey.trim().length > 0) {
     imageAsset.cacheKey = entry.cacheKey.trim();
   } else {
-    imageAsset.cacheKey = `page:${pageId}`;
+    imageAsset.cacheKey = `page:${pageId}:${urlCacheSuffix(resolvedUrl)}`;
   }
 
   return {
@@ -206,23 +292,40 @@ export function buildOmrJobSpec(entries, options) {
   if (!assetsBaseUrl) {
     throw new Error('Missing required --assets-base-url');
   }
+  let parsedBase;
+  try {
+    parsedBase = new URL(assetsBaseUrl);
+  } catch {
+    throw new Error(`Invalid --assets-base-url: "${assetsBaseUrl}"`);
+  }
+  if (parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') {
+    throw new Error(
+      `--assets-base-url must use http: or https: scheme (got "${parsedBase.protocol}")`,
+    );
+  }
 
   const requireWebGpu = Boolean(options.requireWebGpu);
+  const useGpuDefaults = Boolean(
+    options.requireWebGpu ||
+      options.requireF16 ||
+      (options.minGpuGflops ?? 0) > 0,
+  );
   const modelId =
     options.modelId ??
-    (requireWebGpu ? DEFAULT_WEBGPU_MODEL_ID : DEFAULT_WASM_MODEL_ID);
+    (useGpuDefaults ? DEFAULT_WEBGPU_MODEL_ID : DEFAULT_WASM_MODEL_ID);
   const modelFile =
     options.modelFile ??
-    (requireWebGpu ? DEFAULT_WEBGPU_MODEL_FILE : DEFAULT_WASM_MODEL_FILE);
+    (useGpuDefaults ? DEFAULT_WEBGPU_MODEL_FILE : DEFAULT_WASM_MODEL_FILE);
   const modelSizeBytes =
     options.modelSizeBytes ??
-    (requireWebGpu ? DEFAULT_WEBGPU_MODEL_BYTES : DEFAULT_WASM_MODEL_BYTES);
+    (useGpuDefaults ? DEFAULT_WEBGPU_MODEL_BYTES : DEFAULT_WASM_MODEL_BYTES);
 
+  const modelUrl = joinAssetUrl(assetsBaseUrl, modelFile);
   const defaultModelAsset = {
     id: modelId,
-    url: joinAssetUrl(assetsBaseUrl, modelFile),
+    url: modelUrl,
     sizeBytes: modelSizeBytes,
-    cacheKey: `model:${modelId}`,
+    cacheKey: `model:${modelId}:${urlCacheSuffix(modelUrl)}`,
   };
   if (options.modelSha256) {
     defaultModelAsset.sha256 = options.modelSha256;
@@ -272,14 +375,19 @@ export function buildOmrJobSpec(entries, options) {
     ...(options.emitMusicXml ? { emit_musicxml: true } : {}),
   };
 
+  const seenPageIds = new Set();
   const tasks = entries.map((entry, idx) => {
     const page = resolvePageEntry(entry, idx, assetsBaseUrl);
+    if (seenPageIds.has(page.pageId)) {
+      throw new Error(`Duplicate pageId "${page.pageId}" in manifest`);
+    }
+    seenPageIds.add(page.pageId);
     const payload = {
       pageId: page.pageId,
       runtimeUrl,
       imageAssetId: 'page-image',
       modelAssetId: modelId,
-      preferredBackend: requireWebGpu ? 'webgpu' : 'wasm',
+      preferredBackend: useGpuDefaults ? 'webgpu' : 'wasm',
       decodeFlags: {
         ...baseDecodeFlags,
         ...(page.decodeFlags ?? {}),
@@ -317,7 +425,7 @@ export function buildOmrJobSpec(entries, options) {
     metadata: {
       generator: 'examples/omr-batch/generate_omr_job.mjs',
       pageCount: tasks.length,
-      backend: requireWebGpu ? 'webgpu' : 'wasm',
+      backend: useGpuDefaults ? 'webgpu' : 'wasm',
     },
     defaultAssets: [defaultModelAsset],
     tasks,
@@ -414,9 +522,12 @@ async function main() {
     minMemoryGb: parseNumber(flags['min-memory-gb'], 'min-memory-gb'),
     minDiskBytes: parseNumber(flags['min-disk-bytes'], 'min-disk-bytes'),
     tags: Array.isArray(flags.tag) ? flags.tag : undefined,
-    priority: parseNumber(flags.priority, 'priority'),
-    maxAttempts: parseNumber(flags['max-attempts'], 'max-attempts'),
-    timeoutMs: parseNumber(flags['timeout-ms'], 'timeout-ms'),
+    priority: parseNumber(flags.priority, 'priority', { allowNegative: true }),
+    maxAttempts: parseNumber(flags['max-attempts'], 'max-attempts', {
+      min: 1,
+      safeInteger: true,
+    }),
+    timeoutMs: parseNumber(flags['timeout-ms'], 'timeout-ms', { min: 1 }),
     emitMusicXml: Boolean(flags['emit-musicxml']),
     barKvRewind: flags['bar-kv-rewind'] !== undefined ? Boolean(flags['bar-kv-rewind']) : true,
     twoGear: flags['two-gear'] !== undefined ? Boolean(flags['two-gear']) : true,

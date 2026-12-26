@@ -57,6 +57,7 @@ export async function runTaskWithTimeout(
   const racePromises: Promise<unknown>[] = [];
 
   if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    const clampedTimeoutMs = Math.min(timeoutMs, 0x7fffffff);
     racePromises.push(
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
@@ -65,7 +66,7 @@ export async function runTaskWithTimeout(
           // executor cannot settle Promise.race ahead of TaskTimeoutError.
           reject(timeoutError);
           controller.abort(timeoutError);
-        }, timeoutMs);
+        }, clampedTimeoutMs);
       })
     );
   }

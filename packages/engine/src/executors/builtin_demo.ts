@@ -47,6 +47,12 @@ const DEFAULT_COPY_SRC = 0x0004;
 const DEFAULT_COPY_DST = 0x0008;
 const DEFAULT_STORAGE = 0x0080;
 const DEFAULT_UNIFORM = 0x0040;
+const MAX_PRIME_SIEVE_END = 50_000_000;
+const MAX_PRIME_SIEVE_CHUNK_SIZE = 5_000_000;
+const MAX_MATMUL_SIZE = 4096;
+const MAX_MANDELBROT_DIM = 4096;
+const MAX_MANDELBROT_PIXELS = 4096 * 4096;
+const MAX_MANDELBROT_ITER = 100_000;
 
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
@@ -58,6 +64,29 @@ function mulberry32(seed: number): () => number {
   };
 }
 
+interface PrimeSieveCheckpointState {
+  nextStart: number;
+  count: number;
+  checksum: string;
+  primesSample: number[];
+}
+
+interface MatmulCheckpointState {
+  nextRow: number;
+  partialChecksum: string;
+}
+
+function parseHexUint32(value: unknown): number | null {
+  if (typeof value !== 'string' || !/^[0-9a-fA-F]{1,8}$/.test(value)) {
+    return null;
+  }
+  const parsed = Number.parseInt(value, 16);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 0xffffffff) {
+    return null;
+  }
+  return parsed >>> 0;
+}
+
 function hashFloat32Matrix(data: Float32Array): string {
   const normalized = new Float32Array(data.length);
   for (let i = 0; i < data.length; i += 1) {
@@ -67,12 +96,96 @@ function hashFloat32Matrix(data: Float32Array): string {
   return fnv1aHex(new Uint8Array(normalized.buffer));
 }
 
-function runPrimeSieve(
+function fnv1aUpdateBytes(hash: number, bytes: Uint8Array): number {
+  let h = hash >>> 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    h ^= bytes[i]!;
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function hashFloat32RowUpdate(hash: number, row: Float32Array): number {
+  const normalized = new Float32Array(row.length);
+  for (let i = 0; i < row.length; i += 1) {
+    const v = row[i]!;
+    normalized[i] = v === 0 ? 0 : v;
+  }
+  return fnv1aUpdateBytes(hash, new Uint8Array(normalized.buffer));
+}
+
+function parsePrimeSieveCheckpoint(
+  rawState: unknown,
+  minStart: number,
+  maxEnd: number,
+): PrimeSieveCheckpointState | null {
+  if (!rawState || typeof rawState !== 'object') {
+    return null;
+  }
+  const s = rawState as Record<string, unknown>;
+  const nextStart = s.nextStart;
+  const count = s.count;
+  const checksum = parseHexUint32(s.checksum);
+  const primesSample = s.primesSample;
+  if (
+    typeof nextStart !== 'number' ||
+    !Number.isInteger(nextStart) ||
+    nextStart < minStart ||
+    nextStart > maxEnd + 1
+  ) {
+    return null;
+  }
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) {
+    return null;
+  }
+  if (checksum === null) {
+    return null;
+  }
+  if (!Array.isArray(primesSample) || !primesSample.every((p) => typeof p === 'number' && Number.isInteger(p))) {
+    return null;
+  }
+  return {
+    nextStart,
+    count,
+    checksum: checksum.toString(16).padStart(8, '0'),
+    primesSample: primesSample.slice(0, 20),
+  };
+}
+
+function parseMatmulCheckpoint(
+  rawState: unknown,
+  size: number,
+): MatmulCheckpointState | null {
+  if (!rawState || typeof rawState !== 'object') {
+    return null;
+  }
+  const s = rawState as Record<string, unknown>;
+  const nextRow = s.nextRow;
+  const partialChecksum = parseHexUint32(s.partialChecksum);
+  if (
+    typeof nextRow !== 'number' ||
+    !Number.isInteger(nextRow) ||
+    nextRow < 0 ||
+    nextRow > size
+  ) {
+    return null;
+  }
+  if (partialChecksum === null) {
+    return null;
+  }
+  return {
+    nextRow,
+    partialChecksum: partialChecksum.toString(16).padStart(8, '0'),
+  };
+}
+
+async function runPrimeSieve(
   payload: Record<string, unknown>,
   ctx: ExecutorContext,
-): PrimeSieveResult {
+): Promise<PrimeSieveResult> {
   const rawStart = payload.start === undefined ? 2 : Number(payload.start);
   const rawEnd = payload.end === undefined ? 10000 : Number(payload.end);
+  const rawChunkSize = payload.chunkSize === undefined ? 50000 : Number(payload.chunkSize);
 
   if (!Number.isInteger(rawStart) || !Number.isInteger(rawEnd)) {
     throw new Error('prime-sieve requires integer "start" and "end" values');
@@ -80,11 +193,32 @@ function runPrimeSieve(
   if (rawEnd < rawStart) {
     throw new Error('prime-sieve requires "end" >= "start"');
   }
+  if (rawEnd > MAX_PRIME_SIEVE_END) {
+    throw new Error(
+      `prime-sieve "end" (${rawEnd}) exceeds maximum (${MAX_PRIME_SIEVE_END})`,
+    );
+  }
+  if (!Number.isInteger(rawChunkSize) || rawChunkSize <= 0) {
+    throw new Error('prime-sieve requires a positive integer "chunkSize"');
+  }
+  if (rawChunkSize > MAX_PRIME_SIEVE_CHUNK_SIZE) {
+    throw new Error(
+      `prime-sieve "chunkSize" (${rawChunkSize}) exceeds maximum (${MAX_PRIME_SIEVE_CHUNK_SIZE})`,
+    );
+  }
 
   const start = Math.max(2, rawStart);
   const end = rawEnd;
   if (end < 2) {
     ctx.reportProgress(1, 'Completed (no primes below 2)');
+    ctx.reportGoal?.({
+      unitsDone: 0,
+      unitsTotal: 0,
+      unitLabel: 'numbers',
+      stage: 'sieving',
+      progress: 1,
+      message: 'Completed (no primes below 2)',
+    });
     return { count: 0, checksum: '811c9dc5', primesSample: [] };
   }
 
@@ -102,19 +236,40 @@ function runPrimeSieve(
   }
 
   const totalSpan = end - start + 1;
-  const segmentSize = 32768;
-  const segmentCount = Math.max(1, Math.ceil(totalSpan / segmentSize));
-
-  let count = 0;
-  let hash = 0x811c9dc5;
-  const primesSample: number[] = [];
+  const chunkSize = rawChunkSize;
   const sampleLimit = 20;
 
-  for (let segIdx = 0; segIdx < segmentCount; segIdx += 1) {
+  let currentStart = start;
+  let count = 0;
+  let hash = 0x811c9dc5;
+  let primesSample: number[] = [];
+
+  const restored = parsePrimeSieveCheckpoint(ctx.checkpoint?.state, start, end);
+  if (restored) {
+    currentStart = restored.nextStart;
+    count = restored.count;
+    hash = Number.parseInt(restored.checksum, 16) >>> 0;
+    primesSample = restored.primesSample.slice(0, sampleLimit);
+  }
+
+  if (currentStart > end) {
+    const checksum = (hash >>> 0).toString(16).padStart(8, '0');
+    ctx.reportProgress(1, `Resumed completed sieve at ${end}`);
+    ctx.reportGoal?.({
+      unitsDone: totalSpan,
+      unitsTotal: totalSpan,
+      unitLabel: 'numbers',
+      stage: 'sieving',
+      progress: 1,
+      message: `Resumed completed sieve at ${end}`,
+    });
+    return { count, checksum, primesSample };
+  }
+
+  for (let low = currentStart; low <= end; low += chunkSize) {
     throwIfAborted(ctx.signal);
 
-    const low = start + segIdx * segmentSize;
-    const high = Math.min(end, low + segmentSize - 1);
+    const high = Math.min(end, low + chunkSize - 1);
     const len = high - low + 1;
     const composite = new Uint8Array(len);
 
@@ -149,10 +304,38 @@ function runPrimeSieve(
       }
     }
 
-    ctx.reportProgress(
-      clampProgress((segIdx + 1) / segmentCount),
-      `Sieved up to ${high}`,
-    );
+    const nextStart = high + 1;
+    const unitsDone = Math.min(totalSpan, nextStart - start);
+    const progress = clampProgress(unitsDone / totalSpan);
+    const checksum = (hash >>> 0).toString(16).padStart(8, '0');
+    const message = `Sieved up to ${high}`;
+
+    ctx.reportProgress(progress, message);
+    ctx.reportGoal?.({
+      unitsDone,
+      unitsTotal: totalSpan,
+      unitLabel: 'numbers',
+      stage: 'sieving',
+      progress,
+      message,
+    });
+    if (ctx.saveCheckpoint) {
+      await ctx.saveCheckpoint(
+        {
+          nextStart,
+          count,
+          checksum,
+          primesSample: primesSample.slice(),
+        } satisfies PrimeSieveCheckpointState,
+        {
+          progress,
+          unitsDone,
+          unitsTotal: totalSpan,
+          stage: 'sieving',
+          message,
+        },
+      );
+    }
   }
 
   return {
@@ -196,6 +379,7 @@ async function tryMatmulWebGpu(
   ctx: ExecutorContext,
 ): Promise<Float32Array | null> {
   const adapter = await gpu.requestAdapter();
+  throwIfAborted(ctx.signal);
   if (!adapter) {
     return null;
   }
@@ -218,6 +402,7 @@ async function tryMatmulWebGpu(
   const READ = g.GPUMapMode?.READ ?? DEFAULT_MAP_READ;
 
   const byteSize = Math.max(4, size * size * 4);
+  const groups = Math.max(1, Math.ceil(size / 8));
   let bufA: GpuBufferLike | undefined;
   let bufB: GpuBufferLike | undefined;
   let bufC: GpuBufferLike | undefined;
@@ -226,51 +411,139 @@ async function tryMatmulWebGpu(
 
   try {
     throwIfAborted(ctx.signal);
-    const shaderModule = device.createShaderModule({ code: MATMUL_WGSL });
 
-    bufA = device.createBuffer({ size: byteSize, usage: STORAGE | COPY_DST });
-    bufB = device.createBuffer({ size: byteSize, usage: STORAGE | COPY_DST });
-    bufC = device.createBuffer({ size: byteSize, usage: STORAGE | COPY_SRC });
-    bufDims = device.createBuffer({ size: 16, usage: UNIFORM | COPY_DST });
-    bufRead = device.createBuffer({ size: byteSize, usage: COPY_DST | MAP_READ });
+    const limits = device.limits;
+    if (limits) {
+      if (
+        typeof limits.maxBufferSize === 'number' &&
+        Number.isFinite(limits.maxBufferSize) &&
+        byteSize > limits.maxBufferSize
+      ) {
+        return null;
+      }
+      if (
+        typeof limits.maxStorageBufferBindingSize === 'number' &&
+        Number.isFinite(limits.maxStorageBufferBindingSize) &&
+        byteSize > limits.maxStorageBufferBindingSize
+      ) {
+        return null;
+      }
+      if (
+        typeof limits.maxComputeWorkgroupsPerDimension === 'number' &&
+        Number.isFinite(limits.maxComputeWorkgroupsPerDimension) &&
+        groups > limits.maxComputeWorkgroupsPerDimension
+      ) {
+        return null;
+      }
+    }
 
-    device.queue.writeBuffer(bufA, 0, a);
-    device.queue.writeBuffer(bufB, 0, b);
-    const dims = new Uint32Array([size, 0, 0, 0]);
-    device.queue.writeBuffer(bufDims, 0, dims);
+    const hasErrorScope =
+      typeof device.pushErrorScope === 'function' &&
+      typeof device.popErrorScope === 'function';
+    let pushedOom = false;
+    let pushedValidation = false;
+    let shaderCompilationFailed = false;
+    let gpuValidationError: { message?: string } | null = null;
+    let gpuOomError: { message?: string } | null = null;
+    let scopePopFailed = false;
+    let primaryErr: unknown;
+    let hasPrimaryErr = false;
 
-    const pipeline = device.createComputePipeline({
-      layout: 'auto',
-      compute: { module: shaderModule, entryPoint: 'main' },
-    });
-    const bindGroup = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: bufA } },
-        { binding: 1, resource: { buffer: bufB } },
-        { binding: 2, resource: { buffer: bufC } },
-        { binding: 3, resource: { buffer: bufDims } },
-      ],
-    });
+    if (hasErrorScope) {
+      try {
+        device.pushErrorScope!('out-of-memory');
+        pushedOom = true;
+      } catch {
+        // Minimal WebGPU backends/mocks may not support 'out-of-memory' scope.
+      }
+      device.pushErrorScope!('validation');
+      pushedValidation = true;
+    }
 
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bindGroup);
-    const groups = Math.max(1, Math.ceil(size / 8));
-    pass.dispatchWorkgroups(groups, groups, 1);
-    pass.end();
-    encoder.copyBufferToBuffer(bufC, 0, bufRead, 0, byteSize);
-    device.queue.submit([encoder.finish()]);
+    try {
+      const shaderModule = device.createShaderModule({ code: MATMUL_WGSL });
+
+      if (typeof shaderModule.getCompilationInfo === 'function') {
+        const info = await shaderModule.getCompilationInfo();
+        throwIfAborted(ctx.signal);
+        if (info.messages.some((m) => m.type === 'error')) {
+          shaderCompilationFailed = true;
+        }
+      }
+
+      if (!shaderCompilationFailed) {
+        bufA = device.createBuffer({ size: byteSize, usage: STORAGE | COPY_DST });
+        bufB = device.createBuffer({ size: byteSize, usage: STORAGE | COPY_DST });
+        bufC = device.createBuffer({ size: byteSize, usage: STORAGE | COPY_SRC });
+        bufDims = device.createBuffer({ size: 16, usage: UNIFORM | COPY_DST });
+        bufRead = device.createBuffer({ size: byteSize, usage: COPY_DST | MAP_READ });
+
+        device.queue.writeBuffer(bufA, 0, a);
+        device.queue.writeBuffer(bufB, 0, b);
+        const dims = new Uint32Array([size, 0, 0, 0]);
+        device.queue.writeBuffer(bufDims, 0, dims);
+
+        const pipeline = device.createComputePipeline({
+          layout: 'auto',
+          compute: { module: shaderModule, entryPoint: 'main' },
+        });
+        const bindGroup = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: bufA } },
+            { binding: 1, resource: { buffer: bufB } },
+            { binding: 2, resource: { buffer: bufC } },
+            { binding: 3, resource: { buffer: bufDims } },
+          ],
+        });
+
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.dispatchWorkgroups(groups, groups, 1);
+        pass.end();
+        encoder.copyBufferToBuffer(bufC, 0, bufRead, 0, byteSize);
+        device.queue.submit([encoder.finish()]);
+      }
+    } catch (err) {
+      primaryErr = err;
+      hasPrimaryErr = true;
+    } finally {
+      if (pushedValidation) {
+        try {
+          gpuValidationError = await device.popErrorScope!();
+        } catch {
+          scopePopFailed = true;
+        }
+      }
+      if (pushedOom) {
+        try {
+          gpuOomError = await device.popErrorScope!();
+        } catch {
+          scopePopFailed = true;
+        }
+      }
+    }
+
+    if (hasPrimaryErr) {
+      throw primaryErr;
+    }
+    if (shaderCompilationFailed || gpuValidationError || gpuOomError || scopePopFailed) {
+      return null;
+    }
+    throwIfAborted(ctx.signal);
 
     if (typeof device.queue.onSubmittedWorkDone === 'function') {
       await device.queue.onSubmittedWorkDone();
+      throwIfAborted(ctx.signal);
     }
 
-    await bufRead.mapAsync(READ, 0, byteSize);
-    const mapped = bufRead.getMappedRange(0, byteSize);
+    await bufRead!.mapAsync(READ, 0, byteSize);
+    throwIfAborted(ctx.signal);
+    const mapped = bufRead!.getMappedRange(0, byteSize);
     const out = new Float32Array(mapped.slice(0));
-    bufRead.unmap();
+    bufRead!.unmap();
     return out;
   } finally {
     bufA?.destroy?.();
@@ -291,13 +564,27 @@ async function runMatmul(
   const seed = payload.seed === undefined ? 1337 : Number(payload.seed);
   const wantWebGpu =
     payload.useWebGpu === true || payload.backend === 'webgpu';
+  const checkpointRows =
+    payload.checkpointRows === undefined ? null : Number(payload.checkpointRows);
 
   if (!Number.isInteger(size) || size <= 0) {
     throw new Error('matmul requires a positive integer "size"');
   }
+  if (size > MAX_MATMUL_SIZE) {
+    throw new Error(`matmul "size" (${size}) exceeds maximum (${MAX_MATMUL_SIZE})`);
+  }
   if (!Number.isFinite(seed)) {
     throw new Error('matmul requires a finite numeric "seed"');
   }
+  if (checkpointRows !== null && (!Number.isInteger(checkpointRows) || checkpointRows <= 0)) {
+    throw new Error('matmul requires a positive integer "checkpointRows"');
+  }
+
+  const restored = parseMatmulCheckpoint(ctx.checkpoint?.state, size);
+  const startRow = restored ? restored.nextRow : 0;
+  let rollingHash = restored
+    ? Number.parseInt(restored.partialChecksum, 16) >>> 0
+    : 0x811c9dc5;
 
   ctx.reportProgress(clampProgress(0.05), `Generating ${size}x${size} matrices`);
   const rng = mulberry32(seed);
@@ -313,7 +600,7 @@ async function runMatmul(
   const flops = 2 * size * size * size;
   const gpu = injectedGpu !== undefined ? injectedGpu : getNavigatorGpu();
 
-  if (wantWebGpu && ctx.capabilities.webgpu && gpu) {
+  if (wantWebGpu && startRow === 0 && ctx.capabilities.webgpu && gpu) {
     ctx.reportProgress(clampProgress(0.25), 'Running matmul on WebGPU');
     const startMs = nowMs();
     try {
@@ -322,6 +609,14 @@ async function runMatmul(
         const elapsedMs = Math.max(nowMs() - startMs, 0.001);
         const gflops = flops / (elapsedMs / 1000) / 1e9;
         ctx.reportProgress(1, 'WebGPU matmul completed');
+        ctx.reportGoal?.({
+          unitsDone: size,
+          unitsTotal: size,
+          unitLabel: 'rows',
+          stage: 'matmul',
+          progress: 1,
+          message: 'WebGPU matmul completed',
+        });
         return {
           size,
           checksum: hashFloat32Matrix(gpuOut),
@@ -330,7 +625,7 @@ async function runMatmul(
         };
       }
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
+      if (ctx.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
         throw err;
       }
       // Fall through cleanly to CPU execution if WebGPU runtime fails.
@@ -338,34 +633,68 @@ async function runMatmul(
   }
 
   ctx.reportProgress(clampProgress(0.15), 'Running matmul on CPU');
-  const c = new Float32Array(total);
+  const rowOut = new Float32Array(size);
   const startMs = nowMs();
   const reportEvery = Math.max(1, Math.floor(size / 20));
 
-  for (let i = 0; i < size; i += 1) {
+  for (let i = startRow; i < size; i += 1) {
     throwIfAborted(ctx.signal);
     const iRow = i * size;
+    rowOut.fill(0);
     for (let k = 0; k < size; k += 1) {
       const aVal = a[iRow + k]!;
       const kRow = k * size;
       for (let j = 0; j < size; j += 1) {
-        c[iRow + j] = c[iRow + j]! + aVal * b[kRow + j]!;
+        rowOut[j] = rowOut[j]! + aVal * b[kRow + j]!;
       }
     }
-    if ((i + 1) % reportEvery === 0 || i + 1 === size) {
-      ctx.reportProgress(
-        clampProgress(0.15 + 0.85 * ((i + 1) / size)),
-        `Multiplied row ${i + 1}/${size}`,
+    rollingHash = hashFloat32RowUpdate(rollingHash, rowOut);
+
+    const rowDone = i + 1;
+    const progress = clampProgress(0.15 + 0.85 * (rowDone / size));
+    const message = `Multiplied row ${rowDone}/${size}`;
+    const shouldReport = rowDone % reportEvery === 0 || rowDone === size;
+    const shouldCheckpoint =
+      checkpointRows !== null &&
+      (rowDone % checkpointRows === 0 || rowDone === size);
+
+    if (shouldReport || shouldCheckpoint) {
+      ctx.reportProgress(progress, message);
+      ctx.reportGoal?.({
+        unitsDone: rowDone,
+        unitsTotal: size,
+        unitLabel: 'rows',
+        stage: 'matmul',
+        progress: clampProgress(rowDone / size),
+        message,
+      });
+    }
+
+    if (shouldCheckpoint && ctx.saveCheckpoint) {
+      await ctx.saveCheckpoint(
+        {
+          nextRow: rowDone,
+          partialChecksum: (rollingHash >>> 0).toString(16).padStart(8, '0'),
+        } satisfies MatmulCheckpointState,
+        {
+          progress: clampProgress(rowDone / size),
+          unitsDone: rowDone,
+          unitsTotal: size,
+          stage: 'matmul',
+          message,
+        },
       );
     }
   }
 
+  const remainingRows = Math.max(0, size - startRow);
+  const cpuFlops = 2 * remainingRows * size * size;
   const elapsedMs = Math.max(nowMs() - startMs, 0.001);
-  const gflops = flops / (elapsedMs / 1000) / 1e9;
+  const gflops = remainingRows === 0 ? 0 : cpuFlops / (elapsedMs / 1000) / 1e9;
 
   return {
     size,
-    checksum: hashFloat32Matrix(c),
+    checksum: (rollingHash >>> 0).toString(16).padStart(8, '0'),
     gflops,
     backend: 'cpu',
   };
@@ -409,6 +738,15 @@ function runMandelbrotTile(
     throw new Error('mandelbrot-tile requires positive integer "width" and "height"');
   }
   if (
+    width > MAX_MANDELBROT_DIM ||
+    height > MAX_MANDELBROT_DIM ||
+    width * height > MAX_MANDELBROT_PIXELS
+  ) {
+    throw new Error(
+      `mandelbrot-tile dimensions (${width}x${height}) exceed maximum (${MAX_MANDELBROT_DIM}x${MAX_MANDELBROT_DIM})`,
+    );
+  }
+  if (
     !Number.isInteger(tilesX) ||
     tilesX <= 0 ||
     !Number.isInteger(tilesY) ||
@@ -428,6 +766,19 @@ function runMandelbrotTile(
   }
   if (!Number.isInteger(maxIter) || maxIter <= 0) {
     throw new Error('mandelbrot-tile requires a positive integer "maxIter"');
+  }
+  if (maxIter > MAX_MANDELBROT_ITER) {
+    throw new Error(
+      `mandelbrot-tile "maxIter" (${maxIter}) exceeds maximum (${MAX_MANDELBROT_ITER})`,
+    );
+  }
+  if (
+    !Number.isFinite(xMin) ||
+    !Number.isFinite(xMax) ||
+    !Number.isFinite(yMin) ||
+    !Number.isFinite(yMax)
+  ) {
+    throw new Error('mandelbrot-tile requires finite numeric "xMin", "xMax", "yMin", and "yMax"');
   }
 
   const totalWidth = width * tilesX;
@@ -474,10 +825,18 @@ function runMandelbrotTile(
     }
 
     if ((py + 1) % reportEvery === 0 || py + 1 === height) {
-      ctx.reportProgress(
-        clampProgress((py + 1) / height),
-        `Rendered tile (${tileX},${tileY}) row ${py + 1}/${height}`,
-      );
+      const rowDone = py + 1;
+      const progress = clampProgress(rowDone / height);
+      const message = `Rendered tile (${tileX},${tileY}) row ${rowDone}/${height}`;
+      ctx.reportProgress(progress, message);
+      ctx.reportGoal?.({
+        unitsDone: rowDone,
+        unitsTotal: height,
+        unitLabel: 'scanlines',
+        stage: 'render',
+        progress,
+        message,
+      });
     }
   }
 

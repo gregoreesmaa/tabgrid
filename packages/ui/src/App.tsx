@@ -12,6 +12,7 @@ import { VolunteerHero } from './components/VolunteerHero';
 import { createGridStore } from './state/gridStore';
 
 type ActiveTab = 'device' | 'fleet' | 'jobs' | 'metrics';
+const TAB_ORDER: ActiveTab[] = ['device', 'fleet', 'jobs', 'metrics'];
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
@@ -58,17 +59,72 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+function isApplePlatform(): boolean {
+  if (typeof navigator === 'undefined') {
+    return false;
+  }
+  const nav = navigator as Navigator & {
+    userAgentData?: { platform?: string };
+  };
+  const platform = nav.userAgentData?.platform || nav.platform || nav.userAgent || '';
+  return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+function DrawerChevron() {
+  return (
+    <svg
+      class="h-4 w-4 shrink-0 text-dim transition-transform duration-150 group-open:rotate-90"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.75"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M6 4l4 4-4 4" />
+    </svg>
+  );
+}
+
 export function App() {
   const store = createGridStore();
   const [activeTab, setActiveTab] = createSignal<ActiveTab>('device');
   const [enqueueOpen, setEnqueueOpen] = createSignal(false);
+  const [enqueueSubmitting, setEnqueueSubmitting] = createSignal(false);
   const [paletteOpen, setPaletteOpen] = createSignal(false);
 
   function selectTab(tab: ActiveTab) {
     setActiveTab(tab);
     if (tab === 'metrics') {
       void store.fetchMetrics();
+      void store.fetchDiagnostics();
     }
+  }
+
+  function handleTabListKeyDown(event: KeyboardEvent) {
+    const currentTarget = event.currentTarget as HTMLElement | null;
+    if (!currentTarget) {
+      return;
+    }
+    const idx = TAB_ORDER.indexOf(activeTab());
+    let nextIdx = -1;
+    if (event.key === 'ArrowRight') {
+      nextIdx = (idx + 1) % TAB_ORDER.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    } else if (event.key === 'Home') {
+      nextIdx = 0;
+    } else if (event.key === 'End') {
+      nextIdx = TAB_ORDER.length - 1;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    const nextTab = TAB_ORDER[nextIdx]!;
+    selectTab(nextTab);
+    const buttons = currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    buttons[nextIdx]?.focus();
   }
 
   onMount(() => {
@@ -98,8 +154,10 @@ export function App() {
           return;
         }
         if (enqueueOpen()) {
-          event.preventDefault();
-          setEnqueueOpen(false);
+          if (!enqueueSubmitting()) {
+            event.preventDefault();
+            setEnqueueOpen(false);
+          }
           return;
         }
       }
@@ -155,6 +213,27 @@ export function App() {
 
   const activeJobCount = () =>
     store.jobs().filter((job) => job.status === 'pending' || job.status === 'running').length;
+
+  const hardwareSummary = createMemo(() => {
+    const caps = store.capabilities();
+    if (store.probing()) {
+      return 'Probing...';
+    }
+    if (!caps) {
+      return 'Probe failed';
+    }
+    const accel = caps.webgpu ? 'WebGPU' : caps.wasmSimd ? 'WASM SIMD' : 'CPU';
+    const parts: string[] = [accel];
+    if (caps.cores > 0) {
+      parts.push(`${caps.cores} ${caps.cores === 1 ? 'core' : 'cores'}`);
+    }
+    return parts.join(' · ');
+  });
+
+  const activitySummary = createMemo(() => {
+    const count = store.activity().length;
+    return `${count} ${count === 1 ? 'event' : 'events'}`;
+  });
 
   async function copyJoinCommand(platform: 'posix' | 'powershell', label: string) {
     const cmd = buildTerminalJoinCommand(platform, store.coordinatorUrl());
@@ -217,22 +296,25 @@ export function App() {
           }
         },
         {
-          id: 'volunteer-drain',
-          label: 'Drain & Stop',
+          id: 'volunteer-stop',
+          label: 'Force Stop',
           group: 'Volunteer Actions',
-          hint: 'Finish any remaining work and disconnect cleanly',
-          keywords: ['drain', 'stop', 'disconnect', 'leave'],
+          hint: 'Abort paused volunteer session and disconnect immediately',
+          keywords: ['stop', 'force', 'abort', 'disconnect', 'leave'],
           run: () => {
-            void store.drain();
+            void store.stop();
           }
         }
       );
-    } else if (status === 'draining') {
+    } else if (status === 'draining' || status === 'reconnecting') {
       volunteerCommands.push({
         id: 'volunteer-stop',
         label: 'Force Stop',
         group: 'Volunteer Actions',
-        hint: 'Abort draining and disconnect immediately',
+        hint:
+          status === 'reconnecting'
+            ? 'Abort reconnection attempts and disconnect'
+            : 'Abort draining and disconnect immediately',
         keywords: ['stop', 'force', 'abort', 'disconnect'],
         run: () => {
           void store.stop();
@@ -240,13 +322,13 @@ export function App() {
       });
     } else {
       volunteerCommands.push({
-        id: 'volunteer-drain',
-        label: 'Drain & Stop',
+        id: 'volunteer-stop',
+        label: 'Force Stop',
         group: 'Volunteer Actions',
         hint: 'Cancel connection and stop volunteer worker',
-        keywords: ['drain', 'stop', 'cancel', 'disconnect'],
+        keywords: ['stop', 'force', 'cancel', 'disconnect'],
         run: () => {
-          void store.drain();
+          void store.stop();
         }
       });
     }
@@ -365,241 +447,394 @@ export function App() {
     ];
   });
 
-  return (
-    <div class="app-shell">
-      <header class="app-header">
-        <div class="brand">
-          <div class="brand-mark" aria-hidden="true">
-            TG
-          </div>
-          <div>
-            <h1 class="brand-title">TabGrid</h1>
-            <p class="brand-subtitle">Browser Volunteer Compute Grid</p>
-          </div>
-        </div>
+  const paletteShortcutLabel = isApplePlatform() ? '⌘K' : 'Ctrl K';
 
-        <div class="header-status">
-          <span
-            class={`badge ${store.sseConnected() ? 'badge-success' : 'badge-warning'}`}
+  const tabClass = (tab: ActiveTab) =>
+    `inline-flex items-center justify-center gap-1 rounded-full px-2 py-1.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer sm:gap-1.5 sm:px-3.5 ${
+      activeTab() === tab
+        ? 'bg-elevated text-ink shadow-sm ring-1 ring-border-strong'
+        : 'text-muted hover:text-ink'
+    }`;
+
+  const renderTabButtons = () => (
+    <>
+      <button
+        id="tab-device"
+        type="button"
+        role="tab"
+        aria-selected={activeTab() === 'device'}
+        aria-controls="panel-device"
+        class={tabClass('device')}
+        onClick={() => selectTab('device')}
+      >
+        <span class="sm:hidden">Device</span>
+        <span class="hidden sm:inline">This Device</span>
+      </button>
+      <button
+        id="tab-fleet"
+        type="button"
+        role="tab"
+        aria-selected={activeTab() === 'fleet'}
+        aria-controls="panel-fleet"
+        class={tabClass('fleet')}
+        onClick={() => selectTab('fleet')}
+      >
+        <span>Fleet</span>
+        <span class="font-mono text-[10px] text-dim">{onlineWorkerCount()}</span>
+      </button>
+      <button
+        id="tab-jobs"
+        type="button"
+        role="tab"
+        aria-selected={activeTab() === 'jobs'}
+        aria-controls="panel-jobs"
+        class={tabClass('jobs')}
+        onClick={() => selectTab('jobs')}
+      >
+        <span>Jobs</span>
+        <span class="font-mono text-[10px] text-dim">{activeJobCount()}</span>
+      </button>
+      <button
+        id="tab-metrics"
+        type="button"
+        role="tab"
+        aria-selected={activeTab() === 'metrics'}
+        aria-controls="panel-metrics"
+        class={tabClass('metrics')}
+        onClick={() => selectTab('metrics')}
+      >
+        <span class="sm:hidden">Metrics</span>
+        <span class="hidden sm:inline">History &amp; Metrics</span>
+      </button>
+    </>
+  );
+
+  return (
+    <div class="min-h-dvh flex flex-col">
+      <header class="sticky top-0 z-30 pt-[env(safe-area-inset-top)]">
+        <div
+          aria-hidden="true"
+          class="pointer-events-none absolute inset-0 -z-10 border-b border-border bg-canvas/80 backdrop-blur-md"
+        />
+        <div class="mx-auto flex h-14 max-w-5xl items-center justify-between gap-3 px-4 sm:px-6">
+          <div class="flex items-center gap-2.5">
+            <h1 class="text-sm font-semibold tracking-tight text-ink">TabGrid</h1>
+            <span
+              class="relative inline-flex h-2 w-2 shrink-0"
+              role="status"
+              title={store.sseConnected() ? 'Coordinator live' : 'Connecting SSE'}
+            >
+              <Show when={store.sseConnected()}>
+                <span class="absolute inline-flex h-full w-full rounded-full bg-ok opacity-60 animate-pulse-ring" />
+              </Show>
+              <span
+                class={`relative inline-flex h-2 w-2 rounded-full ${
+                  store.sseConnected() ? 'bg-ok' : 'bg-warn'
+                }`}
+              />
+              <span class="sr-only">
+                {store.sseConnected() ? 'Coordinator live' : 'Connecting SSE'}
+              </span>
+            </span>
+          </div>
+
+          <nav
+            role="tablist"
+            aria-label="TabGrid Views"
+            class="hidden sm:flex sm:items-center sm:gap-1 sm:rounded-full sm:border sm:border-border sm:bg-surface/70 sm:p-1"
+            onKeyDown={handleTabListKeyDown}
           >
-            <span class="status-dot" />
-            {store.sseConnected() ? 'Coordinator Live' : 'Connecting SSE'}
-          </span>
-          <span
-            class="badge badge-muted mono"
-            style={{
-              'max-width': 'min(260px, 60vw)',
-              overflow: 'hidden',
-              'text-overflow': 'ellipsis'
-            }}
-            title={store.coordinatorUrl()}
-          >
-            {store.coordinatorUrl()}
-          </span>
-          <button
-            type="button"
-            class="btn btn-sm theme-toggle cmd-palette-trigger"
-            aria-label="Open command palette"
-            aria-haspopup="dialog"
-            aria-expanded={paletteOpen()}
-            onClick={() => {
-              setEnqueueOpen(false);
-              setPaletteOpen(true);
-            }}
-          >
-            <span>Commands</span>
-            <kbd
-              class="tg-kbd"
-              style={{
-                display: 'inline-flex',
-                'align-items': 'center',
-                padding: '1px 5px',
-                'border-radius': 'var(--radius-xs)',
-                border: '1px solid var(--border-strong)',
-                background: 'var(--bg-surface)',
-                'font-family': 'var(--font-mono)',
-                'font-size': '0.68rem',
-                'line-height': '1.25',
-                color: 'var(--text-dim)'
+            {renderTabButtons()}
+          </nav>
+
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-transparent px-2 text-xs font-medium text-muted transition-colors hover:border-border hover:bg-surface hover:text-ink cursor-pointer"
+              aria-label="Open command palette"
+              aria-haspopup="dialog"
+              aria-expanded={paletteOpen()}
+              onClick={() => {
+                setEnqueueOpen(false);
+                setPaletteOpen(true);
               }}
             >
-              ⌘K
-            </kbd>
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm theme-toggle"
-            aria-label={`Switch to ${store.theme() === 'dark' ? 'light' : 'dark'} theme`}
-            aria-pressed={store.theme() === 'light'}
-            onClick={() => store.toggleTheme()}
-          >
-            {store.theme() === 'dark' ? 'Light' : 'Dark'}
-          </button>
+              <kbd class="inline-flex items-center rounded border border-border-strong bg-surface px-1.5 py-0.5 font-mono text-[11px] leading-none text-dim">
+                {paletteShortcutLabel}
+              </kbd>
+            </button>
+            <button
+              type="button"
+              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-muted transition-colors hover:border-border hover:bg-surface hover:text-ink cursor-pointer"
+              aria-label={`Switch to ${store.theme() === 'dark' ? 'light' : 'dark'} theme`}
+              aria-pressed={store.theme() === 'light'}
+              onClick={() => store.toggleTheme()}
+            >
+              <Show
+                when={store.theme() === 'dark'}
+                fallback={
+                  <svg
+                    class="h-4 w-4"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                  </svg>
+                }
+              >
+                <svg
+                  class="h-4 w-4"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                </svg>
+              </Show>
+            </button>
+          </div>
         </div>
       </header>
 
-      <nav class="tab-bar" role="tablist" aria-label="TabGrid Views">
+      <main class="flex-1 px-4 pt-6 pb-24 sm:px-6 sm:pt-8 sm:pb-12">
+        <div
+          id="panel-device"
+          role="tabpanel"
+          aria-labelledby="tab-device"
+          hidden={activeTab() !== 'device'}
+          class="mx-auto flex w-full max-w-2xl flex-col gap-5 animate-panel-in"
+        >
+          <VolunteerHero
+            status={store.nodeStatus()}
+            workerId={store.workerId()}
+            deviceName={store.deviceName()}
+            concurrency={store.concurrency()}
+            wakeLockEnabled={store.wakeLockEnabled()}
+            wakeLockSupported={store.wakeLockSupported}
+            wakeLockActive={store.wakeLockActive()}
+            tagsInput={store.tagsInput()}
+            coordinatorUrl={store.coordinatorUrl()}
+            httpsUrl={store.serverHttpsUrl()}
+            activeTasks={store.activeTasks()}
+            recentRuns={store.recentLocalRuns()}
+            completedCount={store.completedCount()}
+            failedCount={store.failedCount()}
+            avgDurationMs={store.avgDurationMs()}
+            errorMessage={store.errorMessage()}
+            capabilities={store.capabilities()}
+            throughputSamples={store.telemetrySamples()}
+            reconnectAttempts={store.reconnectAttempts()}
+            lastTelemetry={store.lastTelemetry()}
+            lastGoal={store.lastGoal()}
+            onDeviceNameChange={store.setDeviceName}
+            onConcurrencyChange={store.setConcurrency}
+            onWakeLockToggle={store.setWakeLockEnabled}
+            onTagsInputChange={store.setTagsInput}
+            onCoordinatorUrlApply={(url) => void store.applyCoordinatorUrl(url)}
+            onSubscribe={() => void store.subscribe()}
+            onPause={store.pause}
+            onResume={() => void store.resume()}
+            onDrain={() => void store.drain()}
+            onStop={() => void store.stop()}
+          />
+
+          <div class="flex flex-col gap-2.5">
+            <details class="group overflow-hidden rounded-xl border border-border bg-surface/60 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/80">
+              <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
+                <span class="flex items-center gap-2.5">
+                  <DrawerChevron />
+                  <span>Device Hardware</span>
+                </span>
+                <span class="rounded-full border border-border bg-elevated px-2.5 py-0.5 font-mono text-[11px] font-normal text-muted">
+                  {hardwareSummary()}
+                </span>
+              </summary>
+              <div class="border-t border-border p-4">
+                <HardwareGrid
+                  capabilities={store.capabilities()}
+                  probing={store.probing()}
+                  benchmarking={store.benchmarking()}
+                  httpsUrl={store.serverHttpsUrl()}
+                  onRebenchmark={() => void store.reprobeCapabilities(true)}
+                />
+              </div>
+            </details>
+
+            <details class="group overflow-hidden rounded-xl border border-border bg-surface/60 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/80">
+              <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
+                <span class="flex items-center gap-2.5">
+                  <DrawerChevron />
+                  <span>Join via Terminal</span>
+                </span>
+                <span class="rounded-full border border-border bg-elevated px-2.5 py-0.5 font-mono text-[11px] font-normal text-muted">
+                  No clone
+                </span>
+              </summary>
+              <div class="border-t border-border p-4">
+                <TerminalJoinCard
+                  coordinatorUrl={store.coordinatorUrl()}
+                  onCopied={() =>
+                    store.pushToast('info', 'Copied terminal join command to clipboard')
+                  }
+                />
+              </div>
+            </details>
+
+            <details class="group overflow-hidden rounded-xl border border-border bg-surface/60 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/80">
+              <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
+                <span class="flex items-center gap-2.5">
+                  <DrawerChevron />
+                  <span>Activity Log</span>
+                </span>
+                <span class="rounded-full border border-border bg-elevated px-2.5 py-0.5 font-mono text-[11px] font-normal text-muted">
+                  {activitySummary()}
+                </span>
+              </summary>
+              <div class="border-t border-border p-4">
+                <ActivityFeed entries={store.activity()} onClear={store.clearActivity} />
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <div
+          id="panel-fleet"
+          role="tabpanel"
+          aria-labelledby="tab-fleet"
+          hidden={activeTab() !== 'fleet'}
+          class="mx-auto flex w-full max-w-5xl flex-col gap-5 animate-panel-in"
+        >
+          <FleetPanel
+            workers={store.workers()}
+            localWorkerId={store.workerId()}
+            connected={store.sseConnected()}
+          />
+
+          <details class="group overflow-hidden rounded-xl border border-border bg-surface/60 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/80">
+            <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
+              <span class="flex items-center gap-2.5">
+                <DrawerChevron />
+                <span>Join via Terminal</span>
+              </span>
+              <span class="rounded-full border border-border bg-elevated px-2.5 py-0.5 font-mono text-[11px] font-normal text-muted">
+                No clone
+              </span>
+            </summary>
+            <div class="border-t border-border p-4">
+              <TerminalJoinCard
+                coordinatorUrl={store.coordinatorUrl()}
+                onCopied={() =>
+                  store.pushToast('info', 'Copied terminal join command to clipboard')
+                }
+              />
+            </div>
+          </details>
+        </div>
+
+        <div
+          id="panel-jobs"
+          role="tabpanel"
+          aria-labelledby="tab-jobs"
+          hidden={activeTab() !== 'jobs'}
+          class="mx-auto flex w-full max-w-5xl flex-col gap-5 animate-panel-in"
+        >
+          <JobsPanel
+            jobs={store.jobs()}
+            busyAction={store.jobActionBusy()}
+            onLaunchDemo={(kind) => void store.launchDemoJob(kind)}
+            onOpenEnqueueModal={() => setEnqueueOpen(true)}
+            onCancelJob={(jobId) => void store.cancelJob(jobId)}
+            onFetchJobResults={store.fetchJobResults}
+          />
+        </div>
+
+        <div
+          id="panel-metrics"
+          role="tabpanel"
+          aria-labelledby="tab-metrics"
+          hidden={activeTab() !== 'metrics'}
+          class="mx-auto flex w-full max-w-5xl flex-col gap-5 animate-panel-in"
+        >
+          <ObservabilityPanel
+            metrics={store.metrics()}
+            loading={store.metricsLoading()}
+            error={store.metricsError()}
+            range={store.metricsRange()}
+            selectedWorkerId={store.selectedMetricsWorkerId() ?? ''}
+            onRangeChange={store.setMetricsRange}
+            onSelectWorker={(id) => store.setSelectedMetricsWorkerId(id || null)}
+            onRefresh={() => {
+              void store.fetchMetrics();
+              void store.fetchDiagnostics();
+            }}
+            diagnostics={store.diagnostics()}
+          />
+        </div>
+      </main>
+
+      <nav
+        role="tablist"
+        aria-label="TabGrid Mobile Views"
+        class="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 gap-1 border-t border-border bg-surface/95 px-2 pt-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] backdrop-blur-md sm:hidden"
+        onKeyDown={handleTabListKeyDown}
+      >
         <button
-          id="tab-device"
+          id="tab-device-mobile"
           type="button"
           role="tab"
           aria-selected={activeTab() === 'device'}
           aria-controls="panel-device"
-          class={`tab-btn ${activeTab() === 'device' ? 'active' : ''}`}
+          class={tabClass('device')}
           onClick={() => selectTab('device')}
         >
-          This Device
+          Device
         </button>
         <button
-          id="tab-fleet"
+          id="tab-fleet-mobile"
           type="button"
           role="tab"
           aria-selected={activeTab() === 'fleet'}
           aria-controls="panel-fleet"
-          class={`tab-btn ${activeTab() === 'fleet' ? 'active' : ''}`}
+          class={tabClass('fleet')}
           onClick={() => selectTab('fleet')}
         >
-          Fleet ({onlineWorkerCount()})
+          <span>Fleet</span>
+          <span class="font-mono text-[10px] text-dim">{onlineWorkerCount()}</span>
         </button>
         <button
-          id="tab-jobs"
+          id="tab-jobs-mobile"
           type="button"
           role="tab"
           aria-selected={activeTab() === 'jobs'}
           aria-controls="panel-jobs"
-          class={`tab-btn ${activeTab() === 'jobs' ? 'active' : ''}`}
+          class={tabClass('jobs')}
           onClick={() => selectTab('jobs')}
         >
-          Jobs ({activeJobCount()})
+          <span>Jobs</span>
+          <span class="font-mono text-[10px] text-dim">{activeJobCount()}</span>
         </button>
         <button
-          id="tab-metrics"
+          id="tab-metrics-mobile"
           type="button"
           role="tab"
           aria-selected={activeTab() === 'metrics'}
           aria-controls="panel-metrics"
-          class={`tab-btn ${activeTab() === 'metrics' ? 'active' : ''}`}
+          class={tabClass('metrics')}
           onClick={() => selectTab('metrics')}
         >
-          History &amp; Metrics
+          Metrics
         </button>
       </nav>
-
-      <main class="stack-lg">
-        <Show when={activeTab() === 'device'}>
-          <div
-            id="panel-device"
-            role="tabpanel"
-            aria-labelledby="tab-device"
-            class="stack-lg"
-          >
-            <VolunteerHero
-              status={store.nodeStatus()}
-              workerId={store.workerId()}
-              deviceName={store.deviceName()}
-              concurrency={store.concurrency()}
-              wakeLockEnabled={store.wakeLockEnabled()}
-              wakeLockSupported={store.wakeLockSupported}
-              wakeLockActive={store.wakeLockActive()}
-              tagsInput={store.tagsInput()}
-              coordinatorUrl={store.coordinatorUrl()}
-              activeTasks={store.activeTasks()}
-              completedCount={store.completedCount()}
-              failedCount={store.failedCount()}
-              avgDurationMs={store.avgDurationMs()}
-              errorMessage={store.errorMessage()}
-              capabilities={store.capabilities()}
-              throughputSamples={store.telemetrySamples()}
-              onDeviceNameChange={store.setDeviceName}
-              onConcurrencyChange={store.setConcurrency}
-              onWakeLockToggle={store.setWakeLockEnabled}
-              onTagsInputChange={store.setTagsInput}
-              onCoordinatorUrlApply={(url) => void store.applyCoordinatorUrl(url)}
-              onSubscribe={() => void store.subscribe()}
-              onPause={store.pause}
-              onResume={() => void store.resume()}
-              onDrain={() => void store.drain()}
-              onStop={() => void store.stop()}
-            />
-
-            <HardwareGrid
-              capabilities={store.capabilities()}
-              probing={store.probing()}
-              benchmarking={store.benchmarking()}
-              onRebenchmark={() => void store.reprobeCapabilities(true)}
-            />
-
-            <TerminalJoinCard
-              coordinatorUrl={store.coordinatorUrl()}
-              onCopied={() =>
-                store.pushToast('info', 'Copied terminal join command to clipboard')
-              }
-            />
-
-            <ActivityFeed entries={store.activity()} onClear={store.clearActivity} />
-          </div>
-        </Show>
-
-        <Show when={activeTab() === 'fleet'}>
-          <div
-            id="panel-fleet"
-            role="tabpanel"
-            aria-labelledby="tab-fleet"
-            class="stack-lg"
-          >
-            <TerminalJoinCard
-              coordinatorUrl={store.coordinatorUrl()}
-              onCopied={() =>
-                store.pushToast('info', 'Copied terminal join command to clipboard')
-              }
-            />
-
-            <FleetPanel
-              workers={store.workers()}
-              localWorkerId={store.workerId()}
-              connected={store.sseConnected()}
-            />
-          </div>
-        </Show>
-
-        <Show when={activeTab() === 'jobs'}>
-          <div
-            id="panel-jobs"
-            role="tabpanel"
-            aria-labelledby="tab-jobs"
-            class="stack-lg"
-          >
-            <JobsPanel
-              jobs={store.jobs()}
-              busyAction={store.jobActionBusy()}
-              onLaunchDemo={(kind) => void store.launchDemoJob(kind)}
-              onOpenEnqueueModal={() => setEnqueueOpen(true)}
-              onCancelJob={(jobId) => void store.cancelJob(jobId)}
-              onFetchJobResults={store.fetchJobResults}
-            />
-          </div>
-        </Show>
-
-        <Show when={activeTab() === 'metrics'}>
-          <div
-            id="panel-metrics"
-            role="tabpanel"
-            aria-labelledby="tab-metrics"
-            class="stack-lg"
-          >
-            <ObservabilityPanel
-              metrics={store.metrics()}
-              loading={store.metricsLoading()}
-              error={store.metricsError()}
-              range={store.metricsRange()}
-              selectedWorkerId={store.selectedMetricsWorkerId() ?? ''}
-              onRangeChange={store.setMetricsRange}
-              onSelectWorker={(id) => store.setSelectedMetricsWorkerId(id || null)}
-              onRefresh={() => void store.fetchMetrics()}
-            />
-          </div>
-        </Show>
-      </main>
 
       <CommandPalette
         open={paletteOpen()}
@@ -611,6 +846,7 @@ export function App() {
         open={enqueueOpen()}
         onClose={() => setEnqueueOpen(false)}
         onSubmit={store.enqueueJob}
+        onSubmittingChange={setEnqueueSubmitting}
       />
 
       <ToastHost toasts={store.toasts()} onDismiss={store.dismissToast} />

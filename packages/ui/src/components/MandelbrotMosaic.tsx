@@ -129,12 +129,16 @@ export function MandelbrotMosaic(props: MandelbrotMosaicProps) {
     return Math.max(0, Math.min(1, renderedCount() / total));
   });
 
-  const badgeClass = createMemo(() => {
+  const badgeToneClass = createMemo(() => {
     const count = renderedCount();
     const total = gridDims().totalTiles;
-    if (count === 0) return 'badge-muted';
-    if (count >= total && total > 0) return 'badge-success';
-    return 'badge-accent';
+    if (count === 0) {
+      return 'border-border bg-subtle text-muted';
+    }
+    if (count >= total && total > 0) {
+      return 'border-ok/35 bg-ok/10 text-ok';
+    }
+    return 'border-accent/35 bg-accent/10 text-accent';
   });
 
   createEffect(() => {
@@ -160,13 +164,13 @@ export function MandelbrotMosaic(props: MandelbrotMosaicProps) {
       return;
     }
 
-    // Background placeholder for pending tiles.
+    // Dark observatory viewport for crisp fractal tile contrast across themes.
     ctx.fillStyle = '#0a1222';
     ctx.fillRect(0, 0, canvasW, canvasH);
 
     // Subtle dashed grid for pending tile slots.
     ctx.save();
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
     ctx.lineWidth = 1;
     if (typeof ctx.setLineDash === 'function') {
       ctx.setLineDash([4, 4]);
@@ -175,7 +179,12 @@ export function MandelbrotMosaic(props: MandelbrotMosaicProps) {
       for (let ty = 0; ty < dims.tilesY; ty += 1) {
         const x = tx * dims.tileW;
         const y = ty * dims.tileH;
-        ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, dims.tileW - 1), Math.max(0, dims.tileH - 1));
+        ctx.strokeRect(
+          x + 0.5,
+          y + 0.5,
+          Math.max(0, dims.tileW - 1),
+          Math.max(0, dims.tileH - 1)
+        );
       }
     }
     ctx.restore();
@@ -212,130 +221,55 @@ export function MandelbrotMosaic(props: MandelbrotMosaicProps) {
 
   return (
     <div
-      class="tg-mosaic"
+      class="tg-mosaic flex flex-col gap-2.5 rounded-xl border border-border bg-elevated/60 p-3"
       data-rendered-tiles={renderedCount()}
       data-total-tiles={gridDims().totalTiles}
-      style={{
-        display: 'flex',
-        'flex-direction': 'column',
-        gap: '10px'
-      }}
     >
-      <div
-        class="tg-mosaic-header"
-        style={{
-          display: 'flex',
-          'align-items': 'center',
-          'justify-content': 'space-between',
-          gap: '10px',
-          'flex-wrap': 'wrap'
-        }}
-      >
-        <div
-          class="tg-mosaic-title"
-          style={{
-            'font-size': '0.86rem',
-            'font-weight': 700,
-            color: 'var(--text)'
-          }}
-        >
+      <div class="tg-mosaic-header flex flex-wrap items-center justify-between gap-2">
+        <div class="tg-mosaic-title text-sm font-semibold text-ink">
           Mandelbrot Mosaic Preview
-          <span
-            style={{
-              'margin-left': '8px',
-              'font-weight': 500,
-              'font-size': '0.78rem',
-              color: 'var(--text-muted)'
-            }}
-          >
+          <span class="ml-2 font-mono text-xs font-medium text-muted">
             ({gridDims().tilesX}x{gridDims().tilesY} grid)
           </span>
         </div>
         <span
-          class={`badge tg-mosaic-badge ${badgeClass()}`}
-          style={{ 'font-variant-numeric': 'tabular-nums' }}
+          class={`tg-mosaic-badge inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${badgeToneClass()}`}
         >
           {renderedCount()} / {gridDims().totalTiles} tiles rendered
         </span>
       </div>
 
-      <div
-        class="tg-mosaic-frame"
-        style={{
-          position: 'relative',
-          width: '100%',
-          'max-width': '560px',
-          'border-radius': 'var(--radius-sm)',
-          overflow: 'hidden',
-          border: '1px solid var(--border-strong)',
-          background: '#070b14'
-        }}
-      >
+      <div class="tg-mosaic-frame relative w-full max-w-[560px] overflow-hidden rounded-lg border border-border-strong bg-subtle">
         <canvas
           ref={canvasRef}
-          class="tg-mosaic-canvas"
+          class="tg-mosaic-canvas block h-auto w-full [image-rendering:pixelated]"
           width={gridDims().tilesX * gridDims().tileW}
           height={gridDims().tilesY * gridDims().tileH}
           role="img"
           aria-label={`Mandelbrot mosaic canvas: ${renderedCount()} of ${gridDims().totalTiles} tiles rendered`}
-          style={{
-            display: 'block',
-            width: '100%',
-            height: 'auto',
-            'image-rendering': 'pixelated'
-          }}
         />
         <Show when={renderedCount() === 0}>
-          <div
-            class="tg-mosaic-empty"
-            style={{
-              position: 'absolute',
-              inset: 0,
-              display: 'flex',
-              'align-items': 'center',
-              'justify-content': 'center',
-              'font-size': '0.8rem',
-              color: 'var(--text-dim)',
-              'pointer-events': 'none',
-              padding: '12px',
-              'text-align': 'center'
-            }}
-          >
+          <div class="tg-mosaic-empty pointer-events-none absolute inset-0 flex items-center justify-center bg-canvas/30 p-3 text-center text-xs font-medium text-muted">
             Awaiting completed Mandelbrot tiles from volunteer devices
           </div>
         </Show>
       </div>
 
-      <div
-        class="tg-mosaic-footer"
-        style={{
-          display: 'flex',
-          'align-items': 'center',
-          gap: '10px'
-        }}
-      >
+      <div class="tg-mosaic-footer flex items-center gap-2.5">
         <div
-          class="progress-track tg-mosaic-progress"
+          class="tg-mosaic-progress h-1.5 flex-1 overflow-hidden rounded-full border border-border bg-subtle"
           role="progressbar"
           aria-label="Mandelbrot mosaic tile completion"
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={Math.round(progress() * 100)}
-          style={{ flex: 1, height: '6px' }}
         >
           <div
-            class="progress-fill"
+            class="h-full rounded-full bg-gradient-to-r from-accent to-ok transition-[width] duration-300"
             style={{ width: `${Math.round(progress() * 100)}%` }}
           />
         </div>
-        <span
-          class="mono"
-          style={{
-            'font-size': '0.76rem',
-            'font-variant-numeric': 'tabular-nums',
-            color: 'var(--text-muted)'
-          }}
-        >
+        <span class="font-mono text-xs tabular-nums text-muted">
           {formatPercent(progress())}
         </span>
       </div>

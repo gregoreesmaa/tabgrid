@@ -9,6 +9,8 @@ export interface OpfsCacheStats {
 export interface OpfsAssetCacheOptions {
   directoryName?: string;
   fetchImpl?: typeof fetch;
+  maxMemoryBytes?: number;
+  maxAssetBytes?: number;
 }
 
 export interface GetOrFetchOptions {
@@ -19,6 +21,7 @@ export interface GetOrFetchOptions {
 interface WritableStreamLike {
   write(data: ArrayBuffer | Uint8Array): Promise<void>;
   close(): Promise<void>;
+  abort?(): Promise<void>;
 }
 
 interface FileHandleLike {
@@ -34,6 +37,83 @@ interface DirectoryHandleLike {
   removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
   entries?(): AsyncIterable<[string, FileHandleLike | DirectoryHandleLike]>;
   keys?(): AsyncIterable<string>;
+}
+
+const DEFAULT_MAX_MEMORY_BYTES = 256 * 1024 * 1024;
+const DEFAULT_MAX_ASSET_BYTES = 512 * 1024 * 1024;
+const ASSET_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+function validateAssetUrl(rawUrl: string): string {
+  if (typeof rawUrl !== 'string') {
+    throw new Error('Asset URL must be a string');
+  }
+  const url = rawUrl.trim();
+  if (url.length === 0) {
+    throw new Error('Asset URL cannot be empty');
+  }
+  if (CONTROL_CHAR_RE.test(url)) {
+    throw new Error('Asset URL contains invalid control characters');
+  }
+  if (url.startsWith('//')) {
+    throw new Error(`Asset URL "${url}" cannot be protocol-relative`);
+  }
+  const schemeMatch = ASSET_SCHEME_RE.exec(url);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') {
+      throw new Error(
+        `Unsupported asset URL scheme "${scheme}:". Expected http:, https:, or a relative URL.`
+      );
+    }
+    try {
+      new URL(url);
+    } catch {
+      throw new Error(`Invalid asset URL: "${url}"`);
+    }
+  }
+  return url;
+}
+
+function createAbortError(reason: unknown): Error {
+  if (reason instanceof Error) {
+    return reason;
+  }
+  const message =
+    typeof reason === 'string' && reason.length > 0
+      ? reason
+      : 'Asset fetch aborted';
+  if (typeof DOMException === 'function') {
+    return new DOMException(message, 'AbortError');
+  }
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(createAbortError(signal.reason));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
 function resolveKey(asset: AssetRef): string {
@@ -84,9 +164,20 @@ async function computeSha256Hex(buffer: ArrayBuffer): Promise<string> {
 async function readResponseWithProgress(
   response: Response,
   fallbackTotal: number,
+  maxAssetBytes: number,
   onProgress?: (loaded: number, total: number) => void
 ): Promise<ArrayBuffer> {
   const headerLen = Number(response.headers?.get?.('content-length') ?? '0');
+  if (Number.isFinite(headerLen) && headerLen > maxAssetBytes) {
+    try {
+      await response.body?.cancel?.();
+    } catch {
+      // Ignore cancel errors.
+    }
+    throw new Error(
+      `Asset size (${headerLen} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`
+    );
+  }
   const total =
     Number.isFinite(headerLen) && headerLen > 0
       ? headerLen
@@ -96,6 +187,11 @@ async function readResponseWithProgress(
 
   if (!response.body || typeof response.body.getReader !== 'function') {
     const buf = await response.arrayBuffer();
+    if (buf.byteLength > maxAssetBytes) {
+      throw new Error(
+        `Asset size (${buf.byteLength} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`
+      );
+    }
     onProgress?.(buf.byteLength, total || buf.byteLength);
     return buf;
   }
@@ -104,15 +200,33 @@ async function readResponseWithProgress(
   const chunks: Uint8Array[] = [];
   let loaded = 0;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        loaded += value.byteLength;
+        if (loaded > maxAssetBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancel errors.
+          }
+          throw new Error(
+            `Asset size exceeds maxAssetBytes (${maxAssetBytes} bytes)`
+          );
+        }
+        chunks.push(value);
+        onProgress?.(loaded, total);
+      }
     }
-    if (value && value.byteLength > 0) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      onProgress?.(loaded, total);
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors.
     }
   }
 
@@ -128,21 +242,82 @@ async function readResponseWithProgress(
   return merged.buffer;
 }
 
+interface InFlightEntry {
+  promise: Promise<ArrayBuffer>;
+  controller: AbortController;
+  waiters: number;
+  totalCallers: number;
+  settled: boolean;
+  expectedHash?: string;
+  progressListeners: Set<(loaded: number, total: number) => void>;
+}
+
 /**
- * OPFS-backed asset cache with optional SHA-256 verification and automatic
- * fallback to an in-memory Map when OPFS is unavailable (e.g. Node/jsdom tests
- * or restricted private browsing contexts).
+ * OPFS-backed asset cache with optional SHA-256 verification, single-flight
+ * per-key deduplication, and automatic fallback to a bounded LRU in-memory Map
+ * when OPFS is unavailable (e.g. Node/jsdom tests or restricted private browsing).
  */
 export class OpfsAssetCache {
   private readonly directoryName: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly maxMemoryBytes: number;
+  private readonly maxAssetBytes: number;
   private readonly memory = new Map<string, ArrayBuffer>();
+  private readonly inFlight = new Map<string, InFlightEntry>();
+  private memoryBytes = 0;
   private opfsDir: DirectoryHandleLike | null = null;
   private opfsDisabled = false;
 
   constructor(opts: OpfsAssetCacheOptions = {}) {
     this.directoryName = opts.directoryName ?? 'tabgrid-assets';
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.maxMemoryBytes =
+      typeof opts.maxMemoryBytes === 'number' &&
+      Number.isFinite(opts.maxMemoryBytes) &&
+      opts.maxMemoryBytes >= 0
+        ? Math.floor(opts.maxMemoryBytes)
+        : DEFAULT_MAX_MEMORY_BYTES;
+    this.maxAssetBytes =
+      typeof opts.maxAssetBytes === 'number' &&
+      Number.isFinite(opts.maxAssetBytes) &&
+      opts.maxAssetBytes >= 0
+        ? Math.floor(opts.maxAssetBytes)
+        : DEFAULT_MAX_ASSET_BYTES;
+  }
+
+  private setMemory(key: string, buffer: ArrayBuffer): void {
+    const existing = this.memory.get(key);
+    if (existing !== undefined) {
+      this.memory.delete(key);
+      this.memoryBytes -= existing.byteLength;
+    }
+    if (this.maxMemoryBytes <= 0 || buffer.byteLength > this.maxMemoryBytes) {
+      return;
+    }
+    while (
+      this.memoryBytes + buffer.byteLength > this.maxMemoryBytes &&
+      this.memory.size > 0
+    ) {
+      const oldestKey = this.memory.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      const oldestBuf = this.memory.get(oldestKey);
+      this.memory.delete(oldestKey);
+      if (oldestBuf !== undefined) {
+        this.memoryBytes -= oldestBuf.byteLength;
+      }
+    }
+    this.memory.set(key, buffer);
+    this.memoryBytes += buffer.byteLength;
+  }
+
+  private deleteMemory(key: string): void {
+    const existing = this.memory.get(key);
+    if (existing !== undefined) {
+      this.memory.delete(key);
+      this.memoryBytes -= existing.byteLength;
+    }
   }
 
   private async getOpfsDirectory(): Promise<DirectoryHandleLike | null> {
@@ -166,7 +341,7 @@ export class OpfsAssetCache {
       this.opfsDir = dir;
       return dir;
     } catch {
-      this.opfsDisabled = true;
+      // Do not permanently disable OPFS on transient lock/quota/context errors.
       return null;
     }
   }
@@ -174,37 +349,81 @@ export class OpfsAssetCache {
   private async readFromCache(key: string): Promise<ArrayBuffer | null> {
     const dir = await this.getOpfsDirectory();
     if (dir) {
+      const fileName = toSafeFileName(key);
       try {
-        const handle = await dir.getFileHandle(toSafeFileName(key));
+        const handle = await dir.getFileHandle(fileName);
         const file = await handle.getFile();
-        return await file.arrayBuffer();
+        if (file.size > this.maxAssetBytes) {
+          try {
+            await dir.removeEntry(fileName);
+          } catch {
+            // Ignore removal failures for oversized cached entry.
+          }
+          return null;
+        }
+        const buffer = await file.arrayBuffer();
+        if (buffer.byteLength > this.maxAssetBytes) {
+          try {
+            await dir.removeEntry(fileName);
+          } catch {
+            // Ignore removal failures for oversized cached entry.
+          }
+          return null;
+        }
+        return buffer;
       } catch {
-        return null;
+        // Fall through to in-memory cache fallback on OPFS miss.
       }
     }
     const cached = this.memory.get(key);
-    return cached ? cached.slice(0) : null;
+    if (cached === undefined) {
+      return null;
+    }
+    if (cached.byteLength > this.maxAssetBytes) {
+      this.deleteMemory(key);
+      return null;
+    }
+    // Refresh LRU recency.
+    this.memory.delete(key);
+    this.memory.set(key, cached);
+    return cached.slice(0);
   }
 
   private async writeToCache(key: string, buffer: ArrayBuffer): Promise<void> {
     const dir = await this.getOpfsDirectory();
     if (dir) {
+      const fileName = toSafeFileName(key);
+      let writable: WritableStreamLike | undefined;
+      let closed = false;
       try {
-        const handle = await dir.getFileHandle(toSafeFileName(key), { create: true });
-        const writable = await handle.createWritable();
+        const handle = await dir.getFileHandle(fileName, { create: true });
+        writable = await handle.createWritable();
         await writable.write(buffer);
         await writable.close();
+        closed = true;
+        this.deleteMemory(key);
         return;
       } catch {
-        // Fall through to in-memory cache if OPFS writes fail (e.g. quota/private mode).
-        this.opfsDisabled = true;
-        this.opfsDir = null;
+        if (!closed && writable) {
+          try {
+            await writable.abort?.();
+          } catch {
+            // Ignore abort failures during cleanup.
+          }
+        }
+        try {
+          await dir.removeEntry(fileName);
+        } catch {
+          // Ignore removal failures if partial file was not created.
+        }
+        // Fall through to in-memory cache without permanently disabling OPFS.
       }
     }
-    this.memory.set(key, buffer.slice(0));
+    this.setMemory(key, buffer.slice(0));
   }
 
   private async deleteFromCache(key: string): Promise<void> {
+    this.deleteMemory(key);
     const dir = await this.getOpfsDirectory();
     if (dir) {
       try {
@@ -212,16 +431,26 @@ export class OpfsAssetCache {
       } catch {
         // Entry may already be absent.
       }
-      return;
     }
-    this.memory.delete(key);
   }
 
   async getOrFetch(asset: AssetRef, opts: GetOrFetchOptions = {}): Promise<ArrayBuffer> {
-    const key = resolveKey(asset);
-    const expectedHash = asset.sha256 ? normalizeSha256(asset.sha256) : undefined;
+    if (opts.signal?.aborted) {
+      throw createAbortError(opts.signal.reason);
+    }
 
-    // Try cache first
+    const validatedUrl = validateAssetUrl(asset.url);
+    const key = resolveKey(asset);
+    let expectedHash: string | undefined;
+    if (asset.sha256 !== undefined) {
+      const normalized = normalizeSha256(asset.sha256);
+      if (normalized.length === 0) {
+        throw new Error(`Invalid empty sha256 digest for asset "${asset.id}"`);
+      }
+      expectedHash = normalized;
+    }
+
+    // Try cache first (already returns an isolated ArrayBuffer copy).
     const cached = await this.readFromCache(key);
     if (cached !== null) {
       if (expectedHash) {
@@ -230,33 +459,108 @@ export class OpfsAssetCache {
           await this.deleteFromCache(key);
         } else {
           opts.onProgress?.(cached.byteLength, cached.byteLength);
-          return cached.slice(0);
+          return cached;
         }
       } else {
         opts.onProgress?.(cached.byteLength, cached.byteLength);
-        return cached.slice(0);
+        return cached;
       }
     }
 
-    // Fetch from network
-    const response = await this.fetchImpl(asset.url, { signal: opts.signal });
-    if (!response.ok) {
-      throw new Error(`Failed to fetch asset "${asset.id}" (${asset.url}): HTTP ${response.status}`);
+    if (opts.signal?.aborted) {
+      throw createAbortError(opts.signal.reason);
     }
 
-    const buffer = await readResponseWithProgress(response, asset.sizeBytes ?? 0, opts.onProgress);
+    const inFlightKey = `${key}\0${validatedUrl}\0${expectedHash ?? ''}`;
+    let entry = this.inFlight.get(inFlightKey);
+    if (!entry) {
+      const controller = new AbortController();
+      const progressListeners = new Set<(loaded: number, total: number) => void>();
+      const promise = (async (): Promise<ArrayBuffer> => {
+        const response = await this.fetchImpl(validatedUrl, { signal: controller.signal });
+        if (!response.ok) {
+          throw new Error(
+            `Failed to fetch asset "${asset.id}" (${validatedUrl}): HTTP ${response.status}`
+          );
+        }
 
-    if (expectedHash) {
-      const actualHash = await computeSha256Hex(buffer);
-      if (actualHash !== expectedHash) {
-        throw new Error(
-          `SHA-256 mismatch for asset "${asset.id}": expected ${expectedHash}, got ${actualHash}`
+        const buffer = await readResponseWithProgress(
+          response,
+          asset.sizeBytes ?? 0,
+          this.maxAssetBytes,
+          (loaded, total) => {
+            for (const listener of progressListeners) {
+              try {
+                listener(loaded, total);
+              } catch {
+                // Isolate waiter progress callbacks from shared fetch.
+              }
+            }
+          }
         );
-      }
+
+        if (expectedHash) {
+          const actualHash = await computeSha256Hex(buffer);
+          if (actualHash !== expectedHash) {
+            throw new Error(
+              `SHA-256 mismatch for asset "${asset.id}": expected ${expectedHash}, got ${actualHash}`
+            );
+          }
+        }
+
+        await this.writeToCache(key, buffer);
+        return buffer;
+      })().finally(() => {
+        if (entry) {
+          entry.settled = true;
+        }
+        if (this.inFlight.get(inFlightKey) === entry) {
+          this.inFlight.delete(inFlightKey);
+        }
+      });
+
+      entry = {
+        promise,
+        controller,
+        waiters: 0,
+        totalCallers: 0,
+        settled: false,
+        expectedHash,
+        progressListeners
+      };
+      // Prevent unhandled rejection if every waiter aborts independently.
+      promise.catch(() => {});
+      this.inFlight.set(inFlightKey, entry);
     }
 
-    await this.writeToCache(key, buffer);
-    return buffer.slice(0);
+    entry.waiters += 1;
+    entry.totalCallers += 1;
+    if (opts.onProgress) {
+      entry.progressListeners.add(opts.onProgress);
+    }
+
+    try {
+      const shared = await raceWithSignal(entry.promise, opts.signal);
+      const result = entry.totalCallers === 1 ? shared : shared.slice(0);
+      if (expectedHash && expectedHash !== entry.expectedHash) {
+        const actualHash = await computeSha256Hex(result);
+        if (actualHash !== expectedHash) {
+          await this.deleteFromCache(key);
+          throw new Error(
+            `SHA-256 mismatch for asset "${asset.id}": expected ${expectedHash}, got ${actualHash}`
+          );
+        }
+      }
+      return result;
+    } finally {
+      if (opts.onProgress) {
+        entry.progressListeners.delete(opts.onProgress);
+      }
+      entry.waiters -= 1;
+      if (entry.waiters === 0 && !entry.settled && this.inFlight.get(inFlightKey) === entry) {
+        entry.controller.abort(opts.signal?.reason);
+      }
+    }
   }
 
   async has(key: string): Promise<boolean> {
@@ -266,7 +570,7 @@ export class OpfsAssetCache {
         await dir.getFileHandle(toSafeFileName(key));
         return true;
       } catch {
-        return false;
+        // Fall through to in-memory cache fallback.
       }
     }
     return this.memory.has(key);
@@ -274,6 +578,7 @@ export class OpfsAssetCache {
 
   async evictAll(): Promise<void> {
     this.memory.clear();
+    this.memoryBytes = 0;
     const dir = await this.getOpfsDirectory();
     if (!dir) {
       return;
@@ -304,13 +609,15 @@ export class OpfsAssetCache {
     if (dir) {
       let entries = 0;
       let totalBytes = 0;
+      const opfsNames = new Set<string>();
       if (typeof dir.entries === 'function') {
-        for await (const [, handle] of dir.entries()) {
+        for await (const [name, handle] of dir.entries()) {
           if (handle.kind === 'file' || typeof (handle as FileHandleLike).getFile === 'function') {
             try {
               const file = await (handle as FileHandleLike).getFile();
               entries++;
               totalBytes += file.size;
+              opfsNames.add(name);
             } catch {
               // Skip unreadable entries.
             }
@@ -323,9 +630,16 @@ export class OpfsAssetCache {
             const file = await handle.getFile();
             entries++;
             totalBytes += file.size;
+            opfsNames.add(name);
           } catch {
             // Skip unreadable entries.
           }
+        }
+      }
+      for (const [key, buf] of this.memory.entries()) {
+        if (!opfsNames.has(toSafeFileName(key))) {
+          entries++;
+          totalBytes += buf.byteLength;
         }
       }
       return { entries, totalBytes, backend: 'opfs' };

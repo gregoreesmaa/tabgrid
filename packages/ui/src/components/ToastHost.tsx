@@ -1,4 +1,4 @@
-import { For, Show, onCleanup, onMount } from 'solid-js';
+import { For, Show } from 'solid-js';
 
 export type ToastLevel = 'info' | 'success' | 'warn' | 'error';
 
@@ -16,17 +16,31 @@ export interface ToastHostProps {
   onDismiss: (id: string) => void;
 }
 
-function toastAccentVar(level: ToastLevel): string {
+function toastBorderClass(level: ToastLevel): string {
   switch (level) {
     case 'success':
-      return 'var(--success)';
+      return 'border-l-ok';
     case 'warn':
-      return 'var(--warning)';
+      return 'border-l-warn';
     case 'error':
-      return 'var(--danger)';
+      return 'border-l-err';
     case 'info':
     default:
-      return 'var(--accent)';
+      return 'border-l-accent';
+  }
+}
+
+function toastLabelColorClass(level: ToastLevel): string {
+  switch (level) {
+    case 'success':
+      return 'text-ok';
+    case 'warn':
+      return 'text-warn';
+    case 'error':
+      return 'text-err';
+    case 'info':
+    default:
+      return 'text-accent';
   }
 }
 
@@ -50,93 +64,41 @@ interface ToastCardProps {
 }
 
 function ToastCard(props: ToastCardProps) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  onMount(() => {
-    const duration =
-      props.toast.durationMs !== undefined
-        ? props.toast.durationMs
-        : props.toast.level === 'error'
-          ? 6500
-          : 4500;
-    if (duration > 0) {
-      timer = setTimeout(() => {
-        props.onDismiss(props.toast.id);
-      }, duration);
-    }
-  });
-
-  onCleanup(() => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-  });
-
-  const accent = () => toastAccentVar(props.toast.level);
-
   return (
     <div
-      class={`toast-item toast-${props.toast.level}`}
+      class={`pointer-events-auto flex max-w-full items-start gap-2.5 rounded-xl border border-border-strong border-l-2 bg-elevated/95 px-3.5 py-3 text-sm leading-snug text-ink shadow-xl backdrop-blur-md animate-panel-in ${toastBorderClass(props.toast.level)}`}
       role={props.toast.level === 'error' ? 'alert' : 'status'}
-      style={{
-        'pointer-events': 'auto',
-        display: 'flex',
-        'align-items': 'flex-start',
-        gap: '10px',
-        padding: '11px 13px',
-        'border-radius': 'var(--radius-sm, 8px)',
-        background: 'var(--surface-elevated, #1a2540)',
-        color: 'var(--text, #e2e8f0)',
-        border: '1px solid var(--border-strong, #374b78)',
-        'border-left': `3px solid ${accent()}`,
-        'box-shadow': 'var(--shadow, 0 12px 32px rgba(2, 6, 23, 0.35))',
-        'font-size': '0.86rem',
-        'line-height': '1.4',
-        'max-width': '100%'
-      }}
     >
       <span
-        class="mono"
-        style={{
-          'font-size': '0.7rem',
-          'font-weight': 700,
-          'letter-spacing': '0.05em',
-          color: accent(),
-          'margin-top': '2px',
-          'flex-shrink': 0
-        }}
+        class={`mt-0.5 shrink-0 font-mono text-[10px] font-semibold tracking-wider ${toastLabelColorClass(props.toast.level)}`}
       >
         {toastLevelLabel(props.toast.level)}
       </span>
 
-      <div style={{ flex: 1, 'min-width': 0 }}>
+      <div class="min-w-0 flex-1">
         <Show when={props.toast.title}>
-          <div style={{ 'font-weight': 700, 'margin-bottom': '2px' }}>
-            {props.toast.title}
-          </div>
+          <div class="mb-0.5 text-xs font-semibold text-ink">{props.toast.title}</div>
         </Show>
-        <div style={{ 'word-break': 'break-word' }}>{props.toast.message}</div>
+        <div class="break-words text-xs text-muted">{props.toast.message}</div>
       </div>
 
       <button
         type="button"
-        class="toast-close"
+        class="shrink-0 rounded-md p-0.5 text-dim transition-colors hover:bg-surface hover:text-ink cursor-pointer"
         aria-label="Dismiss notification"
         onClick={() => props.onDismiss(props.toast.id)}
-        style={{
-          appearance: 'none',
-          background: 'transparent',
-          border: 'none',
-          color: 'var(--text-muted, #94a3b8)',
-          cursor: 'pointer',
-          padding: '0 4px',
-          'font-size': '1rem',
-          'line-height': '1.2',
-          'flex-shrink': 0
-        }}
       >
-        x
+        <svg
+          class="h-3.5 w-3.5"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.75"
+          stroke-linecap="round"
+          aria-hidden="true"
+        >
+          <path d="M4 4l8 8M12 4l-8 8" />
+        </svg>
       </button>
     </div>
   );
@@ -146,22 +108,11 @@ export function ToastHost(props: ToastHostProps) {
   return (
     <Show when={props.toasts.length > 0}>
       <div
-        class="toast-host"
+        class="pointer-events-none fixed right-4 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-50 flex w-[calc(100vw-2rem)] max-w-sm flex-col gap-2 sm:bottom-5"
         role="region"
         aria-label="Notifications"
         aria-live="polite"
         aria-relevant="additions text"
-        style={{
-          position: 'fixed',
-          right: '16px',
-          bottom: '16px',
-          'z-index': 1200,
-          display: 'flex',
-          'flex-direction': 'column',
-          gap: '8px',
-          width: 'min(360px, calc(100vw - 32px))',
-          'pointer-events': 'none'
-        }}
       >
         <For each={props.toasts}>
           {(toast) => <ToastCard toast={toast} onDismiss={props.onDismiss} />}

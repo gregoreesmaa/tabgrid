@@ -164,59 +164,17 @@ export function ThroughputSparkline(props: ThroughputSparklineProps) {
   });
 
   return (
-    <div
-      class="tg-sparkline"
-      style={{
-        display: 'flex',
-        'flex-direction': 'column',
-        gap: '6px',
-        width: '100%'
-      }}
-    >
-      <div
-        class="tg-sparkline-header"
-        style={{
-          display: 'flex',
-          'align-items': 'baseline',
-          'justify-content': 'space-between',
-          gap: '8px',
-          'flex-wrap': 'wrap'
-        }}
-      >
-        <span
-          class="tg-sparkline-label"
-          style={{
-            'font-size': '0.75rem',
-            'font-weight': 600,
-            'text-transform': 'uppercase',
-            'letter-spacing': '0.05em',
-            color: 'var(--text-muted)'
-          }}
-        >
+    <div class="tg-sparkline flex w-full flex-col gap-2 rounded-xl border border-border bg-elevated/60 p-3">
+      <div class="tg-sparkline-header flex flex-wrap items-baseline justify-between gap-2">
+        <span class="tg-sparkline-label text-[11px] font-semibold uppercase tracking-wider text-muted">
           {label()}
         </span>
-        <span
-          class="tg-sparkline-value mono"
-          style={{
-            'font-size': '1rem',
-            'font-weight': 700,
-            'font-variant-numeric': 'tabular-nums',
-            color: 'var(--text)'
-          }}
-        >
-          <Show when={activeSample()} fallback={<span>-</span>}>
+        <span class="tg-sparkline-value font-mono text-base font-bold tabular-nums text-ink">
+          <Show when={activeSample()} fallback={<span class="text-dim">-</span>}>
             {(sample) => (
               <>
                 {formatRate(sample().tasksPerMin)}{' '}
-                <span
-                  style={{
-                    'font-size': '0.75rem',
-                    'font-weight': 500,
-                    color: 'var(--text-muted)'
-                  }}
-                >
-                  /min
-                </span>
+                <span class="text-xs font-medium text-muted">/min</span>
               </>
             )}
           </Show>
@@ -224,36 +182,23 @@ export function ThroughputSparkline(props: ThroughputSparklineProps) {
       </div>
 
       <div
-        class="tg-sparkline-stage"
+        class="tg-sparkline-stage relative w-full overflow-hidden rounded-lg border border-border bg-subtle/80"
         role="img"
         aria-label={ariaLabel()}
-        style={{
-          position: 'relative',
-          width: '100%',
-          height: `${height()}px`,
-          'border-radius': 'var(--radius-sm)',
-          background: 'rgba(15, 23, 42, 0.55)',
-          border: '1px solid var(--border)',
-          overflow: 'hidden'
-        }}
+        style={{ height: `${height()}px` }}
         onPointerMove={handlePointerMove}
         onPointerLeave={handlePointerLeave}
       >
         <svg
-          class="tg-sparkline-svg"
+          class="tg-sparkline-svg block h-full w-full"
           viewBox={`0 0 ${VIEWBOX_WIDTH} ${height()}`}
           preserveAspectRatio="none"
           aria-hidden="true"
-          style={{
-            display: 'block',
-            width: '100%',
-            height: '100%'
-          }}
         >
           <defs>
             <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.38" />
-              <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02" />
+              <stop offset="0%" stop-color="var(--color-accent)" stop-opacity="0.34" />
+              <stop offset="100%" stop-color="var(--color-accent)" stop-opacity="0.02" />
             </linearGradient>
           </defs>
 
@@ -263,7 +208,7 @@ export function ThroughputSparkline(props: ThroughputSparklineProps) {
             y1={geometry().baselineY}
             x2={VIEWBOX_WIDTH}
             y2={geometry().baselineY}
-            stroke="var(--border-strong)"
+            stroke="var(--color-border-strong)"
             stroke-width="1"
             stroke-dasharray={hasTrend() ? '2 4' : '4 4'}
             vector-effect="non-scaling-stroke"
@@ -279,7 +224,7 @@ export function ThroughputSparkline(props: ThroughputSparklineProps) {
               class="tg-sparkline-line"
               d={geometry().linePath}
               fill="none"
-              stroke="var(--accent)"
+              stroke="var(--color-accent)"
               stroke-width="2"
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -291,68 +236,32 @@ export function ThroughputSparkline(props: ThroughputSparklineProps) {
         <Show when={focusedPoint()}>
           {(pt) => (
             <span
-              class="tg-sparkline-dot"
+              class="tg-sparkline-dot pointer-events-none absolute size-2 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-surface bg-accent shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-accent)_28%,transparent)]"
               aria-hidden="true"
               style={{
-                position: 'absolute',
                 left: `${pt().xPct}%`,
-                top: `${pt().yPct}%`,
-                width: '8px',
-                height: '8px',
-                transform: 'translate(-50%, -50%)',
-                'border-radius': '50%',
-                background: 'var(--accent)',
-                border: '2px solid var(--bg)',
-                'box-shadow': '0 0 0 3px rgba(56, 189, 248, 0.25)',
-                'pointer-events': 'none'
+                top: `${pt().yPct}%`
               }}
             />
           )}
         </Show>
 
         <Show when={!hasTrend()}>
-          <span
-            class="tg-sparkline-empty"
-            style={{
-              position: 'absolute',
-              inset: 0,
-              display: 'flex',
-              'align-items': 'center',
-              'justify-content': 'center',
-              'font-size': '0.72rem',
-              color: 'var(--text-dim)',
-              'pointer-events': 'none'
-            }}
-          >
+          <span class="tg-sparkline-empty pointer-events-none absolute inset-0 flex items-center justify-center text-[11px] font-medium text-dim">
             {props.samples.length === 1 ? 'Collecting baseline...' : 'Waiting for telemetry'}
           </span>
         </Show>
       </div>
 
-      <div
-        class="tg-sparkline-meta mono"
-        style={{
-          display: 'flex',
-          'align-items': 'center',
-          'justify-content': 'space-between',
-          gap: '8px',
-          'font-size': '0.72rem',
-          'font-variant-numeric': 'tabular-nums',
-          color: 'var(--text-muted)',
-          'flex-wrap': 'wrap'
-        }}
-      >
-        <Show
-          when={activeSample()}
-          fallback={<span>Avg -  |  0 lanes</span>}
-        >
+      <div class="tg-sparkline-meta flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-muted">
+        <Show when={activeSample()} fallback={<span>Avg - | 0 lanes</span>}>
           {(sample) => (
             <>
               <span>
                 Avg {formatDuration(sample().avgMs)} | {sample().activeLanes}{' '}
                 {sample().activeLanes === 1 ? 'lane' : 'lanes'}
               </span>
-              <span>
+              <span class="text-dim">
                 {hoverIndex() !== null
                   ? formatTimestamp(sample().timestamp)
                   : `Peak ${formatRate(stats().maxRate)} /min`}

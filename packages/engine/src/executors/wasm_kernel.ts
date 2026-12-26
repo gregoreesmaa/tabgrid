@@ -8,6 +8,8 @@ import {
 export interface WasmKernelExecutorOptions {
   /** Optional custom import object passed to WebAssembly.instantiate. */
   imports?: WebAssembly.Imports;
+  /** Maximum number of compiled WebAssembly.Module instances cached in memory. */
+  maxCachedModules?: number;
 }
 
 export interface WasmKernelResult {
@@ -20,18 +22,49 @@ type WasmAllocFn = (byteLength: number) => number;
 type WasmDeallocFn = (ptr: number, byteLength: number) => void;
 type WasmLenFn = () => number;
 
+const DEFAULT_MAX_CACHED_MODULES = 16;
+
 function isNumericArg(value: unknown): value is number | bigint {
   return typeof value === 'number' || typeof value === 'bigint';
 }
 
+function isRangeInBounds(memory: WebAssembly.Memory, ptr: number, len: number): boolean {
+  if (!Number.isSafeInteger(ptr) || ptr < 0 || !Number.isSafeInteger(len) || len < 0) {
+    return false;
+  }
+  const byteLength = memory.buffer.byteLength;
+  return ptr <= byteLength && len <= byteLength - ptr;
+}
+
+function assertMemoryRange(
+  memory: WebAssembly.Memory,
+  ptr: number,
+  len: number,
+  label: string,
+): void {
+  if (!Number.isSafeInteger(ptr) || ptr < 0 || !Number.isSafeInteger(len) || len < 0) {
+    throw new Error(
+      `WASM ${label} pointer/length must be non-negative safe integers (got ptr=${String(ptr)}, len=${String(len)})`,
+    );
+  }
+  const byteLength = memory.buffer.byteLength;
+  if (ptr > byteLength || len > byteLength - ptr) {
+    throw new Error(
+      `WASM ${label} range [${ptr}, ${ptr + len}) exceeds linear memory size (${byteLength} bytes)`,
+    );
+  }
+}
+
 function readUtf8(memory: WebAssembly.Memory, ptr: number, len: number): string {
-  const view = new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0);
+  assertMemoryRange(memory, ptr, len, 'output');
+  const view = new Uint8Array(memory.buffer, ptr, len);
   const decoder = new TextDecoder('utf-8');
   return decoder.decode(view);
 }
 
 function writeUtf8(memory: WebAssembly.Memory, ptr: number, bytes: Uint8Array): void {
-  const target = new Uint8Array(memory.buffer, ptr >>> 0, bytes.byteLength);
+  assertMemoryRange(memory, ptr, bytes.byteLength, 'input');
+  const target = new Uint8Array(memory.buffer, ptr, bytes.byteLength);
   target.set(bytes);
 }
 
@@ -55,17 +88,75 @@ function shouldUseJsonBridge(
   return !isNumericArg(args);
 }
 
+async function computeModuleCacheKey(
+  bytes: ArrayBuffer,
+  sha256?: string,
+): Promise<string | undefined> {
+  if (sha256) {
+    return `sha256:${sha256.trim().toLowerCase().replace(/^sha256:/, '')}`;
+  }
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle && typeof subtle.digest === 'function') {
+    const digest = await subtle.digest('SHA-256', bytes);
+    const view = new Uint8Array(digest);
+    let hex = '';
+    for (let i = 0; i < view.length; i += 1) {
+      hex += view[i]!.toString(16).padStart(2, '0');
+    }
+    return `sha256:${hex}`;
+  }
+  return undefined;
+}
+
 /**
  * Executes a WebAssembly module fetched through `ctx.fetchAsset`.
- * Supports both direct numeric exports and a WASI-free linear-memory JSON bridge
- * when `memory`, `alloc`, and `dealloc` exports are present.
+ * Caches compiled WebAssembly.Module instances and supports both direct numeric
+ * exports and a WASI-free linear-memory JSON bridge when `memory`, `alloc`, and
+ * `dealloc` exports are present.
  */
 export class WasmKernelExecutor implements TaskExecutor {
   readonly kind = 'wasm-kernel' as const;
   private readonly imports: WebAssembly.Imports;
+  private readonly maxCachedModules: number;
+  private readonly moduleCache = new Map<string, WebAssembly.Module>();
 
   constructor(options: WasmKernelExecutorOptions = {}) {
     this.imports = options.imports ?? {};
+    this.maxCachedModules =
+      typeof options.maxCachedModules === 'number' &&
+      Number.isFinite(options.maxCachedModules) &&
+      options.maxCachedModules >= 0
+        ? Math.floor(options.maxCachedModules)
+        : DEFAULT_MAX_CACHED_MODULES;
+  }
+
+  private async compileOrGetCached(
+    bytes: ArrayBuffer,
+    sha256?: string,
+  ): Promise<WebAssembly.Module> {
+    const cacheKey =
+      this.maxCachedModules > 0 ? await computeModuleCacheKey(bytes, sha256) : undefined;
+    if (cacheKey) {
+      const cached = this.moduleCache.get(cacheKey);
+      if (cached) {
+        this.moduleCache.delete(cacheKey);
+        this.moduleCache.set(cacheKey, cached);
+        return cached;
+      }
+    }
+
+    const compiled = await WebAssembly.compile(bytes);
+    if (cacheKey && this.maxCachedModules > 0) {
+      while (this.moduleCache.size >= this.maxCachedModules) {
+        const oldest = this.moduleCache.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        this.moduleCache.delete(oldest);
+      }
+      this.moduleCache.set(cacheKey, compiled);
+    }
+    return compiled;
   }
 
   async execute(ctx: ExecutorContext): Promise<WasmKernelResult> {
@@ -86,11 +177,15 @@ export class WasmKernelExecutor implements TaskExecutor {
       throw new Error(`WASM asset "${assetRef}" is empty or invalid`);
     }
 
+    const matchedAsset = ctx.task.assets.find((item) => item.id === assetRef);
+
     ctx.reportProgress(clampProgress(0.35), 'Instantiating WebAssembly module');
-    const instantiated = await WebAssembly.instantiate(bytes, this.imports);
+    const module = await this.compileOrGetCached(bytes, matchedAsset?.sha256);
+    throwIfAborted(ctx.signal);
+    const instance = await WebAssembly.instantiate(module, this.imports);
     throwIfAborted(ctx.signal);
 
-    const exportsMap = instantiated.instance.exports;
+    const exportsMap = instance.exports;
     const targetExport = exportsMap[fnName];
     if (typeof targetExport !== 'function') {
       throw new Error(
@@ -134,58 +229,76 @@ export class WasmKernelExecutor implements TaskExecutor {
       if (inPtr === 0 && encoded.byteLength > 0) {
         throw new Error('WASM alloc returned null pointer for JSON payload');
       }
+      assertMemoryRange(memory, inPtr, encoded.byteLength, 'input');
 
       try {
         writeUtf8(memory, inPtr, encoded);
         const rawReturn = fn(inPtr, encoded.byteLength);
-        throwIfAborted(ctx.signal);
 
         if (typeof rawReturn === 'bigint') {
           // Packed return convention: high 32 bits = pointer, low 32 bits = byte length.
           const outPtr = Number((rawReturn >> 32n) & 0xffffffffn);
           const outLen = Number(rawReturn & 0xffffffffn);
+          let text: string;
           try {
-            const text = readUtf8(memory, outPtr, outLen);
-            result = text.length > 0 ? JSON.parse(text) : null;
+            text = readUtf8(memory, outPtr, outLen);
           } finally {
-            if (outLen > 0) {
+            if (outLen > 0 && outPtr !== inPtr && isRangeInBounds(memory, outPtr, outLen)) {
               dealloc(outPtr, outLen);
             }
           }
+          result = text.length > 0 ? JSON.parse(text) : null;
         } else if (typeof rawReturn === 'number' && resultLenFn) {
-          const outPtr = rawReturn >>> 0;
-          const outLen = Number(resultLenFn()) >>> 0;
+          const outPtr = rawReturn;
+          const outLen = resultLenFn();
+          if (typeof outLen !== 'number' || !Number.isSafeInteger(outLen) || outLen < 0) {
+            throw new Error(
+              `WASM result length must be a non-negative integer, got ${String(outLen)}`,
+            );
+          }
+          let text: string;
           try {
-            const text = readUtf8(memory, outPtr, outLen);
-            result = text.length > 0 ? JSON.parse(text) : null;
+            text = readUtf8(memory, outPtr, outLen);
           } finally {
-            if (outLen > 0 && outPtr !== inPtr) {
+            if (outLen > 0 && outPtr !== inPtr && isRangeInBounds(memory, outPtr, outLen)) {
               dealloc(outPtr, outLen);
             }
           }
-        } else if (
-          typeof rawReturn === 'number' &&
-          typeof payload.outLen === 'number' &&
-          payload.outLen > 0
-        ) {
-          const outPtr = rawReturn >>> 0;
-          const outLen = payload.outLen >>> 0;
+          result = text.length > 0 ? JSON.parse(text) : null;
+        } else if (typeof rawReturn === 'number' && payload.outLen !== undefined) {
+          if (
+            typeof payload.outLen !== 'number' ||
+            !Number.isSafeInteger(payload.outLen) ||
+            payload.outLen < 0
+          ) {
+            throw new Error(
+              `WASM payload.outLen must be a non-negative integer, got ${String(payload.outLen)}`,
+            );
+          }
+          const outPtr = rawReturn;
+          const outLen = payload.outLen;
+          let text: string;
           try {
-            const text = readUtf8(memory, outPtr, outLen);
-            result = text.length > 0 ? JSON.parse(text) : null;
+            text = readUtf8(memory, outPtr, outLen);
           } finally {
-            if (outPtr !== inPtr) {
+            if (outLen > 0 && outPtr !== inPtr && isRangeInBounds(memory, outPtr, outLen)) {
               dealloc(outPtr, outLen);
             }
           }
+          result = text.length > 0 ? JSON.parse(text) : null;
+        } else if (typeof rawReturn === 'number') {
+          throw new Error(
+            `WASM JSON-bridge function "${fnName}" returned pointer ${rawReturn} without length metadata (export "get_result_len"/"result_len" or provide payload.outLen)`,
+          );
         } else {
           result = rawReturn;
         }
       } finally {
-        if (encoded.byteLength > 0) {
+        if (encoded.byteLength > 0 && isRangeInBounds(memory, inPtr, encoded.byteLength)) {
           dealloc(inPtr, encoded.byteLength);
         }
       }
+      throwIfAborted(ctx.signal);
     } else {
       const rawArgs = payload.args;
       let callArgs: unknown[] = [];

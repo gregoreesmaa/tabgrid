@@ -12,9 +12,12 @@ COPY packages/ui/package.json ./packages/ui/
 
 RUN npm ci
 
-# Copy full workspace sources and build protocol, coordinator, engine, and ui.
+# Copy full workspace sources and build protocol, engine, coordinator, and ui.
 COPY packages ./packages
-RUN npm run build
+RUN npm run build --workspace=@tabgrid/protocol && \
+    npm run build --workspace=@tabgrid/engine && \
+    npm run build --workspace=@tabgrid/coordinator && \
+    npm run build --workspace=@tabgrid/ui
 
 FROM node:24-alpine AS runtime
 WORKDIR /app
@@ -26,15 +29,21 @@ ENV NODE_ENV=production \
     TABGRID_ASSETS=/data/assets \
     TABGRID_UI=/app/packages/ui/dist
 
-COPY package.json ./
-COPY packages/protocol/package.json ./packages/protocol/package.json
-COPY --from=build /app/packages/protocol/dist ./packages/protocol/dist
-COPY packages/coordinator/package.json ./packages/coordinator/package.json
-COPY --from=build /app/packages/coordinator/dist ./packages/coordinator/dist
-COPY --from=build /app/packages/ui/dist ./packages/ui/dist
+COPY --chown=node:node package.json ./
+COPY --chown=node:node packages/protocol/package.json ./packages/protocol/package.json
+COPY --chown=node:node --from=build /app/packages/protocol/dist ./packages/protocol/dist
+COPY --chown=node:node packages/engine/package.json ./packages/engine/package.json
+COPY --chown=node:node --from=build /app/packages/engine/dist ./packages/engine/dist
+COPY --chown=node:node packages/coordinator/package.json ./packages/coordinator/package.json
+COPY --chown=node:node --from=build /app/packages/coordinator/dist ./packages/coordinator/dist
+COPY --chown=node:node --from=build /app/packages/ui/dist ./packages/ui/dist
 
-RUN mkdir -p /data/assets && \
-    chown -R node:node /app /data
+RUN mkdir -p /data/assets /app/node_modules/@tabgrid && \
+    ln -s ../../packages/protocol /app/node_modules/@tabgrid/protocol && \
+    ln -s ../../packages/engine /app/node_modules/@tabgrid/engine && \
+    chown node:node /app && \
+    chown -hR node:node /app/node_modules && \
+    chown -R node:node /data
 
 USER node
 

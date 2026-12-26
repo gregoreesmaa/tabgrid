@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,11 +10,13 @@ import {
   type JobSpec,
   type TaskRecord,
   type TaskRequirements,
-  type WorkerRecord
+  type WorkerRecord,
+  type WorkerReloadResponse,
+  type WorkerTelemetryRecord
 } from '@tabgrid/protocol';
 import { runTerminalWorker } from './node_worker.js';
 import { createCoordinatorServer } from './server.js';
-import { GridStore } from './store.js';
+import { GridStore, type DiagnosticEventRecord } from './store.js';
 
 export interface ParsedCliArgs {
   command: string;
@@ -29,7 +32,8 @@ const BOOLEAN_FLAGS = new Set([
   'require-wasm-simd',
   'require-npu',
   'coop-coep',
-  'no-benchmark'
+  'no-benchmark',
+  'trust-proxy'
 ]);
 
 const REPEATABLE_FLAGS = new Set(['tag']);
@@ -86,7 +90,16 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       }
 
       if (BOOLEAN_FLAGS.has(key)) {
-        flags[key] = value === 'true' || value === '1';
+        const normalized = value.trim().toLowerCase();
+        if (normalized === 'true' || normalized === '1') {
+          flags[key] = true;
+        } else if (normalized === 'false' || normalized === '0') {
+          flags[key] = false;
+        } else {
+          throw new Error(
+            `Flag --${key} must be a valid boolean ("true", "false", "1", or "0") (got "${value}")`
+          );
+        }
       } else if (REPEATABLE_FLAGS.has(key)) {
         const existing = flags[key];
         const parts = value
@@ -206,6 +219,9 @@ export function formatNodesTable(workers: WorkerRecord[]): string {
     'DISK',
     'NPU',
     'CPU/GPU GFLOPS',
+    'RTT',
+    'RATE',
+    'GOAL',
     'DONE/FAIL',
     'TAGS'
   ];
@@ -225,6 +241,23 @@ export function formatNodesTable(workers: WorkerRecord[]): string {
     const cpuG = c.cpuGflops !== undefined ? c.cpuGflops.toFixed(1) : '-';
     const gpuG = c.gpuGflops !== undefined ? c.gpuGflops.toFixed(1) : '-';
     const ramLabel = c.memoryGb > 0 ? `${c.memoryGb}GB` : '-';
+    const rttLabel =
+      w.telemetry?.networkRttMs !== undefined
+        ? `${Math.round(w.telemetry.networkRttMs)}ms`
+        : '-';
+    const rateLabel = w.telemetry
+      ? `${w.telemetry.tasksPerMin.toFixed(1)}/m (${w.telemetry.activeLanes}/${w.telemetry.maxLanes})`
+      : '-';
+    let goalLabel = '-';
+    if (w.goal) {
+      const pct = `${Math.round(w.goal.progress * 100)}%`;
+      const units =
+        w.goal.unitsDone !== undefined && w.goal.unitsTotal !== undefined
+          ? ` ${w.goal.unitsDone}/${w.goal.unitsTotal}${w.goal.unitLabel ? ` ${w.goal.unitLabel}` : ''}`
+          : '';
+      const stage = w.goal.stage ? ` ${w.goal.stage}` : '';
+      goalLabel = `${pct}${units}${stage}`;
+    }
     return [
       w.id,
       w.name ?? '-',
@@ -235,12 +268,85 @@ export function formatNodesTable(workers: WorkerRecord[]): string {
       diskLabel,
       npuLabel,
       `${cpuG}/${gpuG}`,
+      rttLabel,
+      rateLabel,
+      goalLabel,
       `${w.completedTasks}/${w.failedTasks}`,
       c.tags.length > 0 ? c.tags.join(',') : '-'
     ];
   });
 
   return formatTable(headers, rows);
+}
+
+/**
+ * Formats worker telemetry samples as a readable terminal table.
+ */
+export function formatTelemetryTable(
+  workerId: string,
+  samples: WorkerTelemetryRecord[]
+): string {
+  if (samples.length === 0) {
+    return `No telemetry samples recorded for worker ${workerId}.`;
+  }
+
+  const headers = [
+    'Timestamp',
+    'Conn',
+    'Lanes',
+    'CPU%',
+    'Heap MB',
+    'Tasks/min',
+    'Avg ms',
+    'P95 ms',
+    'RTT ms',
+    'Battery',
+    'Goal'
+  ];
+
+  const rows = samples.map((s) => {
+    const t = s.telemetry;
+    const tsLabel = new Date(s.sampledAt).toISOString().replace('T', ' ').slice(0, 19);
+    const cpuLabel = t.cpuLoadPct !== undefined ? `${t.cpuLoadPct.toFixed(1)}%` : '-';
+    const heapLabel =
+      t.heapUsedMb !== undefined
+        ? t.heapTotalMb !== undefined
+          ? `${t.heapUsedMb.toFixed(0)}/${t.heapTotalMb.toFixed(0)}`
+          : t.heapUsedMb.toFixed(0)
+        : '-';
+    const p95Label = t.p95TaskMs !== undefined ? t.p95TaskMs.toFixed(1) : '-';
+    const rttLabel = t.networkRttMs !== undefined ? t.networkRttMs.toFixed(1) : '-';
+    const batteryLabel =
+      t.batteryLevel !== undefined
+        ? `${Math.round(t.batteryLevel * 100)}%${t.batteryCharging ? '+' : ''}`
+        : '-';
+    let goalLabel = '-';
+    if (s.goal) {
+      const pct = `${Math.round(s.goal.progress * 100)}%`;
+      const units =
+        s.goal.unitsDone !== undefined && s.goal.unitsTotal !== undefined
+          ? ` ${s.goal.unitsDone}/${s.goal.unitsTotal}${s.goal.unitLabel ? ` ${s.goal.unitLabel}` : ''}`
+          : '';
+      const stage = s.goal.stage ? ` ${s.goal.stage}` : '';
+      const eta = s.goal.etaMs !== undefined ? ` eta=${formatDurationMs(s.goal.etaMs)}` : '';
+      goalLabel = `${pct}${units}${stage}${eta}`;
+    }
+    return [
+      tsLabel,
+      t.connectionState,
+      `${t.activeLanes}/${t.maxLanes}`,
+      cpuLabel,
+      heapLabel,
+      t.tasksPerMin.toFixed(2),
+      t.avgTaskMs.toFixed(1),
+      p95Label,
+      rttLabel,
+      batteryLabel,
+      goalLabel
+    ];
+  });
+
+  return `Telemetry for ${workerId} (${samples.length} sample(s))\n${formatTable(headers, rows)}`;
 }
 
 export interface MetricsSummary {
@@ -514,6 +620,41 @@ export function formatHistoryTable(entries: TaskHistoryEntry[]): string {
 }
 
 /**
+ * Formats recorded diagnostic events as a readable terminal table.
+ */
+export function formatDiagnosticsTable(events: DiagnosticEventRecord[]): string {
+  if (events.length === 0) {
+    return 'No diagnostic events recorded.';
+  }
+
+  const headers = [
+    'Timestamp',
+    'Level',
+    'Source',
+    'Category',
+    'Worker',
+    'Message'
+  ];
+
+  const rows = events.map((ev) => {
+    const tsLabel = Number.isFinite(ev.timestamp)
+      ? new Date(ev.timestamp).toISOString().replace('T', ' ').slice(0, 19)
+      : '-';
+    const message = ev.message.replace(/\s+/g, ' ').trim();
+    return [
+      tsLabel,
+      ev.level,
+      ev.source,
+      ev.category,
+      ev.workerId ?? '-',
+      message
+    ];
+  });
+
+  return formatTable(headers, rows);
+}
+
+/**
  * Formats jobs as a readable terminal table.
  */
 export function formatJobsTable(jobs: JobRecord[]): string {
@@ -639,20 +780,31 @@ Global Options:
   -h, --help         Show this help text
 
 Commands:
-  serve              Start the coordinator HTTP/SSE server
+  serve              Start the coordinator HTTP/HTTPS/SSE server
                      [--port 8765] [--host 0.0.0.0] [--db ./tabgrid.db]
                      [--assets ./assets] [--ui ./packages/ui/dist] [--coop-coep]
+                     [--cors-origin *] [--reaper-interval-ms 5000]
+                     [--trust-proxy] [--tls-cert <path> --tls-key <path>] [--https-port 8443]
   join               Subscribe this terminal machine as a worker node
                      (alias: subscribe)
                      [--url http://127.0.0.1:8765] [--name <host>]
                      [--concurrency 1] [--tag <t>] [--no-benchmark] [--json]
   nodes              List connected/registered worker nodes and capabilities
+  telemetry <id>     Show recent runner performance & goal telemetry for a worker
+                     [--since 1h|24h|7d|<ms>] [--limit 50] [--json]
   metrics            Show historical cluster summary and per-device leaderboard
                      [--since 1h|24h|7d|<ms>] [--worker <id>] [--job <id>]
                      [--limit 20] [--json]
   history            Show chronological task execution history ledger
                      [--limit 50] [--worker <id>] [--job <id>]
                      [--since 24h] [--json]
+  errors             Show unified diagnostic and error events
+                     (alias: diagnostics)
+                     [--source ui|cli|engine|executor|coordinator]
+                     [--level info|warn|error] [--worker <id>]
+                     [--since 24h] [--limit 50] [--json]
+  reload             Broadcast a remote reload event to connected clients
+                     [--worker <id>] [--reason "..."] [--json]
   enqueue <file|->   Submit a JobSpec JSON file (or stdin with '-')
                      Or quick single-task flags:
                      --name <str> --executor <js-module|wasm-kernel|webgpu-compute|builtin-demo>
@@ -739,12 +891,22 @@ export async function runCli(
   const env = io.env ?? process.env;
   const fetchFn = io.fetchFn ?? fetch;
 
+  const ddIdx = argv.indexOf('--');
+  const flagSlice = ddIdx === -1 ? argv : argv.slice(0, ddIdx);
+  const rawJsonMode = flagSlice.some(
+    (token) => token === '--json' || token === '--json=true' || token === '--json=1'
+  );
+
   let parsed: ParsedCliArgs;
   try {
     parsed = parseCliArgs(argv);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    io.stderr(message);
+    if (rawJsonMode) {
+      io.stdout(JSON.stringify({ ok: false, error: message }));
+    } else {
+      io.stderr(message);
+    }
     return 1;
   }
 
@@ -759,13 +921,17 @@ export async function runCli(
     if (jsonMode) {
       io.stdout(
         JSON.stringify({
-          commands: [
+        commands: [
           'serve',
           'join',
           'subscribe',
           'nodes',
+          'telemetry',
           'metrics',
           'history',
+          'errors',
+          'diagnostics',
+          'reload',
           'enqueue',
           'jobs',
           'status',
@@ -785,7 +951,15 @@ export async function runCli(
   try {
     switch (parsed.command) {
       case 'serve': {
-        const port = getNumberFlag(parsed.flags, 'port') ?? Number(env.TABGRID_PORT ?? 8765);
+        const rawEnvPort = env.TABGRID_PORT?.trim();
+        const port =
+          getNumberFlag(parsed.flags, 'port') ??
+          (rawEnvPort !== undefined && rawEnvPort.length > 0 ? Number(rawEnvPort) : 8765);
+        if (!Number.isInteger(port) || port < 0 || port > 65535) {
+          throw new Error(
+            `Invalid port (${String(port)}). Must be an integer between 0 and 65535.`
+          );
+        }
         const host = getStringFlag(parsed.flags, 'host') ?? env.TABGRID_HOST ?? '0.0.0.0';
         const dbPath = getStringFlag(parsed.flags, 'db') ?? env.TABGRID_DB ?? './tabgrid.db';
         const assetsDir =
@@ -793,45 +967,100 @@ export async function runCli(
         const uiDistDir =
           getStringFlag(parsed.flags, 'ui') ?? env.TABGRID_UI ?? './packages/ui/dist';
         const crossOriginIsolation = getBoolFlag(parsed.flags, 'coop-coep');
+        const rawEnvTrustProxy = env.TABGRID_TRUST_PROXY?.trim().toLowerCase();
+        const trustProxy =
+          parsed.flags['trust-proxy'] !== undefined
+            ? getBoolFlag(parsed.flags, 'trust-proxy')
+            : rawEnvTrustProxy === 'true' || rawEnvTrustProxy === '1';
         const corsOrigin = getStringFlag(parsed.flags, 'cors-origin') ?? '*';
         const reaperIntervalMs = getNumberFlag(parsed.flags, 'reaper-interval-ms');
+        const tlsCert = getStringFlag(parsed.flags, 'tls-cert') ?? env.TABGRID_TLS_CERT;
+        const tlsKey = getStringFlag(parsed.flags, 'tls-key') ?? env.TABGRID_TLS_KEY;
+        const rawEnvHttpsPort = env.TABGRID_HTTPS_PORT?.trim();
+        const httpsPortFlag =
+          getNumberFlag(parsed.flags, 'https-port') ??
+          (rawEnvHttpsPort !== undefined && rawEnvHttpsPort.length > 0
+            ? Number(rawEnvHttpsPort)
+            : undefined);
+
+        if ((tlsCert && !tlsKey) || (!tlsCert && tlsKey)) {
+          throw new Error('--tls-cert and --tls-key must be provided together');
+        }
+        if (
+          httpsPortFlag !== undefined &&
+          (!Number.isInteger(httpsPortFlag) || httpsPortFlag < 0 || httpsPortFlag > 65535)
+        ) {
+          throw new Error('--https-port must be an integer between 0 and 65535');
+        }
+
+        const tls =
+          tlsCert && tlsKey
+            ? {
+                certPath: path.resolve(tlsCert),
+                keyPath: path.resolve(tlsKey),
+                ...(httpsPortFlag !== undefined ? { httpsPort: httpsPortFlag } : {})
+              }
+            : undefined;
 
         const store = new GridStore(dbPath);
-        const coord = createCoordinatorServer({
-          store,
-          assetsDir: path.resolve(assetsDir),
-          uiDistDir: path.resolve(uiDistDir),
-          corsOrigin,
-          crossOriginIsolation,
-          reaperIntervalMs
-        });
+        let coord: ReturnType<typeof createCoordinatorServer>;
+        let url: string;
+        try {
+          coord = createCoordinatorServer({
+            store,
+            assetsDir: path.resolve(assetsDir),
+            uiDistDir: path.resolve(uiDistDir),
+            corsOrigin,
+            crossOriginIsolation,
+            trustProxy,
+            reaperIntervalMs,
+            ...(tls ? { tls } : {})
+          });
 
-        const url = await coord.start(port, host);
+          url = await coord.start(port, host);
+        } catch (err) {
+          store.close();
+          throw err;
+        }
+        const httpsUrl = coord.httpsUrl;
         if (jsonMode) {
           io.stdout(
             JSON.stringify({
               ok: true,
               url,
+              ...(httpsUrl ? { httpsUrl } : {}),
               host,
               port,
+              ...(httpsUrl && httpsPortFlag !== undefined ? { httpsPort: httpsPortFlag } : {}),
               db: path.resolve(dbPath),
               assetsDir: path.resolve(assetsDir),
               uiDistDir: path.resolve(uiDistDir)
             })
+          );
+        } else if (httpsUrl) {
+          io.stdout(
+            `TabGrid coordinator listening on ${url} and ${httpsUrl} (db: ${path.resolve(dbPath)})`
           );
         } else {
           io.stdout(`TabGrid coordinator listening on ${url} (db: ${path.resolve(dbPath)})`);
         }
 
         await new Promise<void>((resolve) => {
+          let stopping = false;
           const shutdown = (): void => {
+            if (stopping) {
+              return;
+            }
+            stopping = true;
+            process.removeListener('SIGINT', shutdown);
+            process.removeListener('SIGTERM', shutdown);
             void coord.stop().finally(() => {
               store.close();
               resolve();
             });
           };
-          process.once('SIGINT', shutdown);
-          process.once('SIGTERM', shutdown);
+          process.on('SIGINT', shutdown);
+          process.on('SIGTERM', shutdown);
         });
         return 0;
       }
@@ -869,6 +1098,32 @@ export async function runCli(
           io.stdout(JSON.stringify(data));
         } else {
           io.stdout(formatNodesTable(data.workers));
+        }
+        return 0;
+      }
+
+      case 'telemetry': {
+        const workerId = parsed.positionals[0];
+        if (!workerId) {
+          throw new Error('telemetry requires <workerId>');
+        }
+        const params = new URLSearchParams();
+        const sinceRaw = getStringFlag(parsed.flags, 'since');
+        if (sinceRaw !== undefined) {
+          params.set('since', String(parseDurationSince(sinceRaw)));
+        }
+        const limit = getNumberFlag(parsed.flags, 'limit') ?? 50;
+        params.set('limit', String(Math.max(1, Math.floor(limit))));
+
+        const query = params.toString();
+        const data = await fetchJson<{ workerId: string; samples: WorkerTelemetryRecord[] }>(
+          fetchFn,
+          `${baseUrl}/api/workers/${encodeURIComponent(workerId)}/telemetry${query ? `?${query}` : ''}`
+        );
+        if (jsonMode) {
+          io.stdout(JSON.stringify(data));
+        } else {
+          io.stdout(formatTelemetryTable(data.workerId, data.samples));
         }
         return 0;
       }
@@ -929,6 +1184,72 @@ export async function runCli(
           io.stdout(JSON.stringify(data));
         } else {
           io.stdout(formatHistoryTable(data.recent ?? data.history ?? data.tasks ?? []));
+        }
+        return 0;
+      }
+
+      case 'errors':
+      case 'diagnostics': {
+        const params = new URLSearchParams();
+        const source = getStringFlag(parsed.flags, 'source');
+        if (source !== undefined) {
+          params.set('source', source.trim().toLowerCase());
+        }
+        const level = getStringFlag(parsed.flags, 'level');
+        if (level !== undefined) {
+          params.set('level', level.trim().toLowerCase());
+        }
+        const workerId = getStringFlag(parsed.flags, 'worker');
+        if (workerId !== undefined) {
+          params.set('workerId', workerId);
+        }
+        const sinceRaw = getStringFlag(parsed.flags, 'since');
+        if (sinceRaw !== undefined) {
+          params.set('since', String(parseDurationSince(sinceRaw)));
+        }
+        const limit = getNumberFlag(parsed.flags, 'limit') ?? 50;
+        params.set('limit', String(Math.max(0, Math.min(500, Math.floor(limit)))));
+
+        const query = params.toString();
+        const data = await fetchJson<{ events: DiagnosticEventRecord[] }>(
+          fetchFn,
+          `${baseUrl}/api/diagnostics${query ? `?${query}` : ''}`
+        );
+        if (jsonMode) {
+          io.stdout(JSON.stringify(data));
+        } else {
+          io.stdout(formatDiagnosticsTable(data.events));
+        }
+        return 0;
+      }
+
+      case 'reload': {
+        const workerId = getStringFlag(parsed.flags, 'worker');
+        const reason = getStringFlag(parsed.flags, 'reason');
+        const payload: Record<string, string> = {};
+        if (workerId !== undefined) {
+          payload.workerId = workerId;
+        }
+        if (reason !== undefined) {
+          payload.reason = reason;
+        }
+        const data = await fetchJson<WorkerReloadResponse>(
+          fetchFn,
+          `${baseUrl}/api/workers/reload`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          }
+        );
+        if (jsonMode) {
+          io.stdout(JSON.stringify(data));
+        } else {
+          const target = data.workerId ? `worker ${data.workerId}` : 'all connected clients';
+          const reasonSuffix = data.reason ? ` (${data.reason})` : '';
+          io.stdout(
+            `Reload requested for ${target} – buildVersion=${data.buildVersion}${reasonSuffix}.`
+          );
         }
         return 0;
       }
@@ -1005,6 +1326,35 @@ export async function runCli(
           io.stdout(
             `${j.id}  ${j.name}  [${j.status}]  total=${j.totalTasks} pending=${j.pendingTasks} leased=${j.leasedTasks} done=${j.completedTasks} failed=${j.failedTasks} cancelled=${j.cancelledTasks}`
           );
+          for (const t of data.tasks) {
+            if (!t.checkpoint && !t.goal && t.status !== 'leased') {
+              continue;
+            }
+            const parts: string[] = [`  task=${t.key}`, `[${t.status}]`];
+            if (t.workerId) {
+              parts.push(`worker=${t.workerId}`);
+            }
+            parts.push(`progress=${Math.round(t.progress * 100)}%`);
+            if (t.checkpoint) {
+              parts.push(`ckpt #${t.checkpoint.seq}`);
+              if (
+                t.checkpoint.unitsDone !== undefined &&
+                t.checkpoint.unitsTotal !== undefined
+              ) {
+                parts.push(`units=${t.checkpoint.unitsDone}/${t.checkpoint.unitsTotal}`);
+              }
+              if (t.checkpoint.stage) {
+                parts.push(`stage=${t.checkpoint.stage}`);
+              }
+            }
+            if (t.resumedFromCheckpoint) {
+              parts.push('(resumed)');
+            }
+            if (t.goal?.etaMs !== undefined) {
+              parts.push(`eta=${formatDurationMs(t.goal.etaMs)}`);
+            }
+            io.stdout(parts.join('  '));
+          }
         }
         return 0;
       }
@@ -1016,6 +1366,9 @@ export async function runCli(
         }
         const timeoutSec = getNumberFlag(parsed.flags, 'timeout') ?? 300;
         const pollMs = getNumberFlag(parsed.flags, 'poll') ?? 1000;
+        if (!Number.isFinite(pollMs) || pollMs < 10) {
+          throw new Error('--poll must be a finite number >= 10');
+        }
         const deadline = Date.now() + timeoutSec * 1000;
 
         while (true) {
@@ -1128,9 +1481,24 @@ export async function runCli(
   }
 }
 
-const isMain =
-  typeof process.argv[1] === 'string' &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+function isMainModule(): boolean {
+  if (typeof process.argv[1] !== 'string') {
+    return false;
+  }
+  try {
+    return (
+      realpathSync(path.resolve(process.argv[1])) ===
+      realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return (
+      path.resolve(process.argv[1]) ===
+      path.resolve(fileURLToPath(import.meta.url))
+    );
+  }
+}
+
+const isMain = isMainModule();
 
 if (isMain) {
   runCli(process.argv.slice(2)).then(

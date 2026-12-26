@@ -3,18 +3,28 @@ import type {
   DeviceCapabilities,
   GridEvent,
   LeaseGrant,
+  RunnerPerformanceTelemetry,
+  TaskCheckpointSubmission,
+  TaskGoalTelemetry,
   TaskRecord,
   WorkerRecord
 } from '@tabgrid/protocol';
 import { probeCapabilities } from './capabilities.js';
-import type { GridClient } from './client.js';
+import {
+  GridClientError,
+  type ClaimTaskOptions,
+  type GridClient,
+  type HeartbeatBody,
+  type SaveCheckpointResponse
+} from './client.js';
 import {
   createDefaultRegistry,
   type ExecutorContext,
   type ExecutorRegistry
 } from './executors/index.js';
+import type { ReportGoalInput, SaveCheckpointOptions } from './executors/types.js';
 import { OpfsAssetCache } from './opfs_cache.js';
-import { TelemetryTracker } from './telemetry.js';
+import { GoalProgressTracker, TelemetryTracker } from './telemetry.js';
 import { WakeLockManager } from './wake_lock.js';
 import {
   runTaskWithTimeout,
@@ -27,9 +37,12 @@ export type VolunteerState =
   | 'idle'
   | 'subscribing'
   | 'running'
+  | 'reconnecting'
   | 'draining'
   | 'paused'
   | 'error';
+
+export type ConnectionState = 'connected' | 'reconnecting' | 'disconnected';
 
 export type ActivityLevel = 'info' | 'success' | 'warn' | 'error';
 
@@ -46,6 +59,7 @@ export interface ActivityEntry {
 
 export interface VolunteerNodeSnapshot {
   state: VolunteerState;
+  connectionState: ConnectionState;
   worker: WorkerRecord | null;
   capabilities: DeviceCapabilities | null;
   activeTasks: TaskRecord[];
@@ -56,6 +70,10 @@ export interface VolunteerNodeSnapshot {
   sseConnected: boolean;
   wakeLockActive: boolean;
   lastError: string | null;
+  lastGoal?: TaskGoalTelemetry;
+  lastTelemetry?: RunnerPerformanceTelemetry;
+  reconnectAttempts: number;
+  lastTaskId?: string;
   activity: ActivityEntry[];
   telemetry: ReturnType<TelemetryTracker['getSnapshot']>;
 }
@@ -80,7 +98,12 @@ export interface VolunteerNodeOptions {
   tags?: string[];
   maxConcurrency?: number;
   useWakeLock?: boolean;
+  externalEvents?: boolean;
   heartbeatIntervalMs?: number;
+  busyHeartbeatMs?: number;
+  maxMissedHeartbeats?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
   pollMinBackoffMs?: number;
   pollMaxBackoffMs?: number;
   defaultTaskTimeoutMs?: number;
@@ -88,6 +111,11 @@ export interface VolunteerNodeOptions {
   runBenchmarkOnProbe?: boolean;
   probeFn?: (opts?: CapabilityProbeOptions) => Promise<DeviceCapabilities>;
   onActivity?: (entry: ActivityEntry) => void;
+  onReloadRequest?: (data: {
+    workerId?: string;
+    reason?: string;
+    buildVersion?: string;
+  }) => void;
   now?: () => number;
 }
 
@@ -98,16 +126,33 @@ interface ActiveLane {
   abortController: AbortController;
   progress: number;
   progressMessage?: string;
+  goalTracker: GoalProgressTracker;
+  lastGoal?: TaskGoalTelemetry;
+  nextCheckpointSeq: number;
+  abortedForDisconnect: boolean;
+  abortedForCancel: boolean;
   startedAt: number;
   isGpu: boolean;
   done: Promise<void>;
 }
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+const DEFAULT_BUSY_HEARTBEAT_MS = 5_000;
+const DEFAULT_MAX_MISSED_HEARTBEATS = 2;
+const DEFAULT_RECONNECT_BASE_MS = 1_000;
+const DEFAULT_RECONNECT_MAX_MS = 15_000;
 const DEFAULT_POLL_MIN_BACKOFF_MS = 500;
 const DEFAULT_POLL_MAX_BACKOFF_MS = 3_000;
 const DEFAULT_TASK_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_ACTIVITY_ENTRIES = 200;
+const DISCONNECT_ABORT_REASON = 'connection-lost';
+
+function isNetworkError(err: unknown): boolean {
+  if (err instanceof GridClientError) {
+    return err.status === 0 || err.status === 404 || err.status === 408 || err.status >= 500;
+  }
+  return true;
+}
 
 function normalizeTags(tags: string[]): string[] {
   const seen = new Set<string>();
@@ -169,9 +214,14 @@ export class VolunteerNode {
   private readonly cache: OpfsAssetCache;
   private readonly wakeLock: WakeLockManager;
   private readonly telemetry: TelemetryTracker;
-  private readonly workerName?: string;
-  private readonly useWakeLock: boolean;
+  private workerName?: string;
+  private useWakeLock: boolean;
+  private readonly externalEvents: boolean;
   private readonly heartbeatIntervalMs: number;
+  private readonly busyHeartbeatMs: number;
+  private readonly maxMissedHeartbeats: number;
+  private readonly reconnectBaseMs: number;
+  private readonly reconnectMaxMs: number;
   private readonly pollMinBackoffMs: number;
   private readonly pollMaxBackoffMs: number;
   private readonly defaultTaskTimeoutMs: number;
@@ -179,9 +229,15 @@ export class VolunteerNode {
   private readonly runBenchmarkOnProbe: boolean;
   private readonly probeFn: (opts?: CapabilityProbeOptions) => Promise<DeviceCapabilities>;
   private readonly onActivityCallback?: (entry: ActivityEntry) => void;
+  private readonly onReloadRequest?: (data: {
+    workerId?: string;
+    reason?: string;
+    buildVersion?: string;
+  }) => void;
   private readonly now: () => number;
 
   private state: VolunteerState = 'idle';
+  private connectionState: ConnectionState = 'disconnected';
   private worker: WorkerRecord | null = null;
   private workerId?: string;
   private capabilities: DeviceCapabilities | null = null;
@@ -190,6 +246,12 @@ export class VolunteerNode {
   private maxConcurrency: number;
   private sseConnected = false;
   private lastError: string | null = null;
+  private lastGoal: TaskGoalTelemetry | undefined;
+  private lastTelemetry: RunnerPerformanceTelemetry | undefined;
+  private reconnectAttempts = 0;
+  private lastTaskId: string | undefined;
+  private preferredResumeTaskId: string | undefined;
+  private consecutiveNetworkFailures = 0;
 
   private readonly activeLanes = new Map<string, ActiveLane>();
   private readonly listeners = new Set<VolunteerStateListener>();
@@ -197,21 +259,47 @@ export class VolunteerNode {
   private activitySeq = 0;
 
   private unsubscribeSse: (() => void) | null = null;
-  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatInFlight = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectInFlight = false;
+  private reconnectRequestedAfterInFlight = false;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private currentBackoffMs: number;
   private isClaiming = false;
   private pumpPending = false;
-  private beforeUnloadAttached = false;
+  private windowListenersAttached = false;
 
   private subscribePromise: Promise<WorkerRecord> | null = null;
+  private subscribeEpoch = 0;
+  private claimLoopSeq = 0;
+  private shutdownPromise: Promise<void> | null = null;
   private drainPromise: Promise<void> | null = null;
   private resolveDrain: (() => void) | null = null;
   private stopRequested = false;
+  private forceStopping = false;
+  private pausedIntent = false;
+  private drainingDisconnect = false;
 
   private readonly handleBeforeUnload = (): void => {
     this.sendOfflineBeacon();
+  };
+
+  private readonly handleOffline = (): void => {
+    if (
+      this.state === 'running' ||
+      this.state === 'draining' ||
+      this.state === 'paused'
+    ) {
+      this.enterReconnectingState('browser-offline');
+    }
+  };
+
+  private readonly handleOnline = (): void => {
+    if (this.state === 'reconnecting') {
+      this.clearReconnectTimer();
+      void this.attemptReconnect();
+    }
   };
 
   constructor(opts: VolunteerNodeOptions) {
@@ -219,13 +307,24 @@ export class VolunteerNode {
     this.registry = opts.registry ?? createDefaultRegistry();
     this.cache = opts.cache ?? new OpfsAssetCache();
     this.wakeLock = opts.wakeLock ?? new WakeLockManager();
-    this.telemetry = opts.telemetry ?? new TelemetryTracker();
+    this.telemetry = opts.telemetry ?? new TelemetryTracker({ now: opts.now });
     this.workerId = opts.workerId;
     this.workerName = opts.workerName;
     this.initialTags = normalizeTags(opts.tags ?? []);
     this.maxConcurrency = Math.max(1, Math.floor(opts.maxConcurrency ?? 1));
     this.useWakeLock = opts.useWakeLock ?? true;
+    this.externalEvents = opts.externalEvents ?? false;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.busyHeartbeatMs = opts.busyHeartbeatMs ?? DEFAULT_BUSY_HEARTBEAT_MS;
+    this.maxMissedHeartbeats = Math.max(
+      1,
+      Math.floor(opts.maxMissedHeartbeats ?? DEFAULT_MAX_MISSED_HEARTBEATS)
+    );
+    this.reconnectBaseMs = Math.max(1, opts.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
+    this.reconnectMaxMs = Math.max(
+      this.reconnectBaseMs,
+      opts.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS
+    );
     this.pollMinBackoffMs = opts.pollMinBackoffMs ?? DEFAULT_POLL_MIN_BACKOFF_MS;
     this.pollMaxBackoffMs = Math.max(
       this.pollMinBackoffMs,
@@ -236,6 +335,7 @@ export class VolunteerNode {
     this.runBenchmarkOnProbe = opts.runBenchmarkOnProbe ?? true;
     this.probeFn = opts.probeFn ?? ((probeOpts) => probeCapabilities(probeOpts));
     this.onActivityCallback = opts.onActivity;
+    this.onReloadRequest = opts.onReloadRequest;
     this.now = opts.now ?? (() => Date.now());
     this.currentBackoffMs = this.pollMinBackoffMs;
   }
@@ -291,8 +391,9 @@ export class VolunteerNode {
       }
     }
 
-    return {
+    const snapshot: VolunteerNodeSnapshot = {
       state: this.state,
+      connectionState: this.connectionState,
       worker: this.worker,
       capabilities: this.capabilities,
       activeTasks,
@@ -303,9 +404,20 @@ export class VolunteerNode {
       sseConnected: this.sseConnected,
       wakeLockActive: this.wakeLock.isActive(),
       lastError: this.lastError,
+      reconnectAttempts: this.reconnectAttempts,
       activity: [...this.activity],
       telemetry: this.telemetry.getSnapshot()
     };
+    if (this.lastGoal !== undefined) {
+      snapshot.lastGoal = this.lastGoal;
+    }
+    if (this.lastTelemetry !== undefined) {
+      snapshot.lastTelemetry = this.lastTelemetry;
+    }
+    if (this.lastTaskId !== undefined) {
+      snapshot.lastTaskId = this.lastTaskId;
+    }
+    return snapshot;
   }
 
   onStateChange(listener: VolunteerStateListener): () => void {
@@ -328,11 +440,16 @@ export class VolunteerNode {
     }
 
     this.stopRequested = false;
+    this.forceStopping = false;
+    this.pausedIntent = false;
+    this.drainingDisconnect = false;
     this.lastError = null;
     this.setState('subscribing');
 
     const promise = this.performSubscribe().finally(() => {
-      this.subscribePromise = null;
+      if (this.subscribePromise === promise) {
+        this.subscribePromise = null;
+      }
     });
     this.subscribePromise = promise;
     return promise;
@@ -342,8 +459,10 @@ export class VolunteerNode {
     if (this.state === 'idle' || this.state === 'paused') {
       return;
     }
+    this.pausedIntent = true;
     this.clearPollTimer();
-    if (this.useWakeLock) {
+    this.clearReconnectTimer();
+    if (this.useWakeLock || this.wakeLock.isActive()) {
       void this.wakeLock.disable().catch(() => {});
     }
     this.setState('paused');
@@ -352,20 +471,49 @@ export class VolunteerNode {
 
   async resume(): Promise<void> {
     if (this.state === 'running') {
+      this.pausedIntent = false;
       return;
     }
     if (this.state === 'idle' || this.state === 'error' || !this.worker) {
       await this.subscribe();
       return;
     }
+    if (this.state === 'reconnecting') {
+      this.pausedIntent = false;
+      this.clearReconnectTimer();
+      if (this.reconnectInFlight) {
+        this.reconnectRequestedAfterInFlight = true;
+      } else {
+        void this.attemptReconnect();
+      }
+      return;
+    }
     if (this.state !== 'paused') {
+      return;
+    }
+
+    this.pausedIntent = false;
+    if (this.connectionState !== 'connected') {
+      this.enterReconnectingState('resume-disconnected');
+      this.clearReconnectTimer();
+      void this.attemptReconnect();
       return;
     }
 
     if (this.useWakeLock) {
       await this.tryEnableWakeLock();
     }
+    if (
+      this.stopRequested ||
+      this.state !== 'paused' ||
+      this.connectionState !== 'connected'
+    ) {
+      return;
+    }
     this.currentBackoffMs = this.pollMinBackoffMs;
+    if (this.heartbeatTimer === null && this.connectionState === 'connected') {
+      this.startHeartbeat();
+    }
     this.setState('running');
     this.recordActivity('info', 'Volunteer resumed');
     this.schedulePump(0);
@@ -379,7 +527,12 @@ export class VolunteerNode {
       return this.drainPromise;
     }
 
+    this.stopRequested = true;
+    this.subscribeEpoch += 1;
+    this.subscribePromise = null;
+    this.pausedIntent = false;
     this.clearPollTimer();
+    this.clearReconnectTimer();
     this.setState('draining');
     this.recordActivity(
       'info',
@@ -389,7 +542,7 @@ export class VolunteerNode {
     );
 
     if (this.activeLanes.size === 0 && !this.isClaiming) {
-      await this.finalizeShutdown(true);
+      await this.finalizeShutdown(this.connectionState === 'connected');
       return;
     }
 
@@ -401,6 +554,10 @@ export class VolunteerNode {
 
   async stopNow(): Promise<void> {
     this.stopRequested = true;
+    this.subscribeEpoch += 1;
+    this.subscribePromise = null;
+    this.forceStopping = true;
+    this.pausedIntent = false;
     this.clearPollTimer();
 
     const lanes = Array.from(this.activeLanes.values());
@@ -412,7 +569,38 @@ export class VolunteerNode {
       await Promise.allSettled(lanes.map((lane) => lane.done));
     }
 
-    await this.finalizeShutdown(true);
+    await this.finalizeShutdown(this.connectionState === 'connected');
+  }
+
+  setUseWakeLock(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (next === this.useWakeLock) {
+      return;
+    }
+    this.useWakeLock = next;
+    if (next && (this.state === 'running' || this.state === 'draining')) {
+      void this.tryEnableWakeLock();
+    } else if (!next) {
+      void this.wakeLock.disable().catch(() => {});
+    }
+    this.emitState();
+  }
+
+  setWorkerName(name: string): void {
+    const trimmed = name.trim();
+    const next = trimmed.length > 0 ? trimmed : undefined;
+    if (next === this.workerName) {
+      return;
+    }
+    this.workerName = next;
+    if (this.worker) {
+      this.worker = { ...this.worker, name: next };
+    }
+    this.emitState();
+  }
+
+  handleExternalEvent(event: GridEvent): void {
+    this.handleGridEvent(event);
   }
 
   setMaxConcurrency(n: number): void {
@@ -441,7 +629,12 @@ export class VolunteerNode {
     this.recordActivity('info', `Tags updated: ${normalized.join(', ') || '(none)'}`);
     this.emitState();
 
-    if (this.worker && this.capabilities && this.state !== 'idle') {
+    if (
+      this.worker &&
+      this.capabilities &&
+      this.state !== 'idle' &&
+      this.state !== 'reconnecting'
+    ) {
       void this.client
         .heartbeat(this.worker.id, { capabilities: this.capabilities })
         .catch((err: unknown) => {
@@ -455,6 +648,7 @@ export class VolunteerNode {
   }
 
   async refreshCapabilities(runBenchmark = false): Promise<DeviceCapabilities> {
+    const startWorkerId = this.worker?.id;
     const probed = await this.probeFn({ runBenchmark });
     const mergedTags =
       this.customTags !== null
@@ -465,6 +659,15 @@ export class VolunteerNode {
       ...probed,
       tags: mergedTags
     };
+    if (
+      startWorkerId !== undefined &&
+      (this.stopRequested ||
+        this.state === 'idle' ||
+        this.state === 'reconnecting' ||
+        this.worker?.id !== startWorkerId)
+    ) {
+      return nextCaps;
+    }
     this.capabilities = nextCaps;
     this.recordActivity(
       'info',
@@ -473,13 +676,32 @@ export class VolunteerNode {
         : 'Capabilities refreshed'
     );
 
-    if (this.worker && this.state !== 'idle') {
+    if (this.worker && this.state !== 'idle' && this.state !== 'reconnecting') {
+      const workerId = this.worker.id;
       try {
-        const res = await this.client.heartbeat(this.worker.id, {
+        const res = await this.client.heartbeat(workerId, {
           capabilities: nextCaps
         });
+        const postState = this.getState();
+        if (
+          this.stopRequested ||
+          postState === 'idle' ||
+          postState === 'reconnecting' ||
+          this.worker?.id !== workerId
+        ) {
+          return nextCaps;
+        }
         this.worker = res.worker;
       } catch (err) {
+        const postState = this.getState();
+        if (
+          this.stopRequested ||
+          postState === 'idle' ||
+          postState === 'reconnecting' ||
+          this.worker?.id !== workerId
+        ) {
+          return nextCaps;
+        }
         this.recordActivity(
           'warn',
           'Failed to report refreshed capabilities to coordinator',
@@ -493,15 +715,25 @@ export class VolunteerNode {
   }
 
   private async performSubscribe(): Promise<WorkerRecord> {
+    const epoch = ++this.subscribeEpoch;
+    const isStale = (): boolean =>
+      this.stopRequested || this.subscribeEpoch !== epoch;
+
     let probed: DeviceCapabilities;
     try {
       probed = await this.probeFn({ runBenchmark: this.runBenchmarkOnProbe });
     } catch (err) {
-      const msg = errorToString(err);
-      this.lastError = msg;
-      this.setState('error');
-      this.recordActivity('error', `Capability probe failed: ${msg}`, { error: msg });
+      if (!isStale()) {
+        const msg = errorToString(err);
+        this.lastError = msg;
+        this.setState('error');
+        this.recordActivity('error', `Capability probe failed: ${msg}`, { error: msg });
+      }
       throw err;
+    }
+
+    if (isStale()) {
+      throw new Error('Subscription cancelled');
     }
 
     const mergedTags =
@@ -523,32 +755,57 @@ export class VolunteerNode {
         capabilities
       });
     } catch (err) {
-      const msg = errorToString(err);
-      this.lastError = msg;
-      this.setState('error');
-      this.recordActivity('error', `Worker registration failed: ${msg}`, { error: msg });
+      if (!isStale()) {
+        const msg = errorToString(err);
+        this.lastError = msg;
+        this.setState('error');
+        this.recordActivity('error', `Worker registration failed: ${msg}`, { error: msg });
+      }
       throw err;
+    }
+
+    if (isStale()) {
+      await this.safeSetOffline(worker.id);
+      if (this.subscribeEpoch === epoch && this.state !== 'idle') {
+        this.worker = null;
+        this.setState('idle');
+      }
+      return worker;
+    }
+
+    if (this.useWakeLock && !this.pausedIntent) {
+      await this.tryEnableWakeLock();
+    }
+
+    if (isStale()) {
+      await this.safeSetOffline(worker.id);
+      if (this.stopRequested || this.state === 'idle') {
+        await this.wakeLock.disable().catch(() => {});
+      }
+      return worker;
     }
 
     this.worker = worker;
     this.workerId = worker.id;
 
-    if (this.stopRequested) {
-      await this.safeSetOffline(worker.id);
-      this.setState('idle');
-      return worker;
-    }
+    this.attachWindowListeners();
 
-    this.attachBeforeUnload();
-
-    if (this.useWakeLock) {
-      await this.tryEnableWakeLock();
-    }
-
+    this.connectionState = 'connected';
+    this.consecutiveNetworkFailures = 0;
+    this.reconnectAttempts = 0;
     this.startSse();
     this.startHeartbeat();
 
     this.currentBackoffMs = this.pollMinBackoffMs;
+    if (this.pausedIntent) {
+      if (this.wakeLock.isActive()) {
+        await this.wakeLock.disable().catch(() => {});
+      }
+      this.setState('paused');
+      this.recordActivity('info', `Subscribed as worker "${worker.id}" (paused)`);
+      return worker;
+    }
+
     this.setState('running');
     this.recordActivity('info', `Subscribed as worker "${worker.id}"`);
     this.schedulePump(0);
@@ -571,6 +828,10 @@ export class VolunteerNode {
       this.unsubscribeSse = null;
     }
 
+    if (this.externalEvents) {
+      return;
+    }
+
     this.unsubscribeSse = this.client.subscribeEvents(
       (ev) => this.handleGridEvent(ev),
       (connected) => {
@@ -584,14 +845,24 @@ export class VolunteerNode {
 
   private handleGridEvent(ev: GridEvent): void {
     const eventType = (ev as { type: string }).type;
-    if (
-      eventType === 'job.created' ||
-      eventType === 'task.queued' ||
-      eventType === 'task.requeued'
-    ) {
+    if (eventType === 'job.created' || eventType === 'task.requeued') {
       if (this.state === 'running') {
         this.currentBackoffMs = this.pollMinBackoffMs;
         this.schedulePump(0);
+      }
+      return;
+    }
+
+    if (eventType === 'worker.reload') {
+      const data = (ev.data ?? {}) as {
+        workerId?: string;
+        reason?: string;
+        buildVersion?: string;
+      };
+      if (!data.workerId || data.workerId === this.worker?.id) {
+        const reasonPart = data.reason ? ` (${data.reason})` : '';
+        this.recordActivity('info', `Reload requested by coordinator${reasonPart}`);
+        this.onReloadRequest?.(data);
       }
       return;
     }
@@ -601,6 +872,7 @@ export class VolunteerNode {
       if (data?.taskId) {
         const lane = this.activeLanes.get(data.taskId);
         if (lane) {
+          lane.abortedForCancel = true;
           this.recordActivity('warn', `Task "${lane.task.key}" cancelled by coordinator`, {
             taskId: lane.task.id,
             jobId: lane.task.jobId
@@ -611,22 +883,89 @@ export class VolunteerNode {
     }
   }
 
+  private getCurrentHeartbeatIntervalMs(): number {
+    return this.activeLanes.size > 0
+      ? this.busyHeartbeatMs
+      : this.heartbeatIntervalMs;
+  }
+
   private startHeartbeat(): void {
+    this.scheduleNextHeartbeat(this.getCurrentHeartbeatIntervalMs());
+  }
+
+  private scheduleNextHeartbeat(delayMs?: number): void {
     this.stopHeartbeat();
-    this.heartbeatTimer = setInterval(() => {
-      void this.sendHeartbeat();
-    }, this.heartbeatIntervalMs);
+    if (
+      this.forceStopping ||
+      (this.stopRequested && this.state !== 'draining') ||
+      this.state === 'idle' ||
+      this.state === 'reconnecting' ||
+      this.state === 'error' ||
+      !this.worker
+    ) {
+      return;
+    }
+    const waitMs = delayMs ?? this.getCurrentHeartbeatIntervalMs();
+    this.heartbeatTimer = setTimeout(() => {
+      this.heartbeatTimer = null;
+      void this.sendHeartbeat().finally(() => {
+        const curState = this.getState();
+        if (
+          !this.forceStopping &&
+          (!this.stopRequested || curState === 'draining') &&
+          curState !== 'idle' &&
+          curState !== 'reconnecting' &&
+          curState !== 'error' &&
+          this.worker &&
+          this.heartbeatTimer === null
+        ) {
+          this.scheduleNextHeartbeat();
+        }
+      });
+    }, waitMs);
   }
 
   private stopHeartbeat(): void {
     if (this.heartbeatTimer !== null) {
-      clearInterval(this.heartbeatTimer);
+      clearTimeout(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
   }
 
+  private recordHeartbeatRtt(rttMs: unknown): void {
+    if (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0) {
+      this.telemetry.recordRtt(rttMs);
+    }
+  }
+
+  private buildTelemetry(): RunnerPerformanceTelemetry {
+    const telemetry = this.telemetry.buildRunnerTelemetry({
+      maxLanes: this.maxConcurrency,
+      connectionState: this.connectionState
+    });
+    this.lastTelemetry = telemetry;
+    return telemetry;
+  }
+
+  private shouldAbortInFlight(workerId: string): boolean {
+    return (
+      this.forceStopping ||
+      (this.stopRequested && this.state !== 'draining') ||
+      this.state === 'idle' ||
+      this.state === 'reconnecting' ||
+      this.worker?.id !== workerId
+    );
+  }
+
   private async sendHeartbeat(): Promise<void> {
-    if (!this.worker || this.heartbeatInFlight || this.state === 'idle') {
+    if (
+      !this.worker ||
+      this.heartbeatInFlight ||
+      this.state === 'idle' ||
+      this.state === 'reconnecting' ||
+      this.forceStopping ||
+      (this.stopRequested && this.state !== 'draining')
+    ) {
       return;
     }
 
@@ -636,41 +975,306 @@ export class VolunteerNode {
     try {
       const lanes = Array.from(this.activeLanes.values());
       if (lanes.length === 0) {
-        const res = await this.client.heartbeat(
-          workerId,
-          this.capabilities ? { capabilities: this.capabilities } : undefined
-        );
+        const telemetry = this.buildTelemetry();
+        const body: HeartbeatBody = { telemetry };
+        if (this.capabilities) {
+          body.capabilities = this.capabilities;
+        }
+        const res = await this.client.heartbeat(workerId, body);
+        if (this.shouldAbortInFlight(workerId)) {
+          return;
+        }
         this.worker = res.worker;
+        this.recordHeartbeatRtt(res.rttMs);
+        this.consecutiveNetworkFailures = 0;
+        this.emitState();
         return;
       }
 
       for (const lane of lanes) {
-        const body: {
-          capabilities?: DeviceCapabilities;
-          leaseToken: string;
-          progress: number;
-          progressMessage?: string;
-        } = {
+        if (this.shouldAbortInFlight(workerId)) {
+          break;
+        }
+        if (this.activeLanes.get(lane.task.id) !== lane) {
+          continue;
+        }
+        const telemetry = this.buildTelemetry();
+        const body: HeartbeatBody = {
           leaseToken: lane.leaseToken,
-          progress: lane.progress
+          progress: lane.progress,
+          telemetry
         };
         if (lane.progressMessage !== undefined) {
           body.progressMessage = lane.progressMessage;
+        }
+        if (lane.lastGoal !== undefined) {
+          body.goal = lane.lastGoal;
         }
         if (this.capabilities) {
           body.capabilities = this.capabilities;
         }
 
         const res = await this.client.heartbeat(workerId, body);
+        if (this.shouldAbortInFlight(workerId)) {
+          return;
+        }
         this.worker = res.worker;
-        if (res.leaseExpiresAt !== undefined) {
-          lane.leaseExpiresAt = res.leaseExpiresAt;
+        this.recordHeartbeatRtt(res.rttMs);
+        this.consecutiveNetworkFailures = 0;
+        if (this.activeLanes.get(lane.task.id) === lane) {
+          if (res.leaseExpiresAt !== undefined) {
+            lane.leaseExpiresAt = res.leaseExpiresAt;
+          } else {
+            lane.abortedForCancel = true;
+            this.client.releaseLeaseTracking?.(lane.leaseToken);
+            this.recordActivity(
+              'warn',
+              `Lease for task "${lane.task.key}" is no longer recognized by coordinator; aborting`,
+              { taskId: lane.task.id, jobId: lane.task.jobId }
+            );
+            lane.abortController.abort(new Error('Lease no longer recognized by coordinator'));
+          }
         }
       }
+      if (this.shouldAbortInFlight(workerId)) {
+        return;
+      }
+      this.emitState();
     } catch (err) {
+      if (this.shouldAbortInFlight(workerId)) {
+        return;
+      }
       this.recordActivity('warn', 'Heartbeat failed', { error: errorToString(err) });
+      if (isNetworkError(err)) {
+        this.recordNetworkFailure('heartbeat-failure');
+      }
     } finally {
       this.heartbeatInFlight = false;
+    }
+  }
+
+  private recordNetworkFailure(reason: string): void {
+    if (
+      this.state === 'idle' ||
+      this.state === 'reconnecting' ||
+      this.forceStopping ||
+      (this.stopRequested && this.state !== 'draining')
+    ) {
+      return;
+    }
+    this.consecutiveNetworkFailures += 1;
+    if (this.consecutiveNetworkFailures >= this.maxMissedHeartbeats) {
+      this.enterReconnectingState(reason);
+    }
+  }
+
+  private enterReconnectingState(_reason: string): void {
+    if (this.state === 'idle' || this.state === 'reconnecting') {
+      return;
+    }
+    if (this.state === 'draining') {
+      if (this.drainingDisconnect) {
+        return;
+      }
+      this.drainingDisconnect = true;
+      this.connectionState = 'disconnected';
+      const lanes = Array.from(this.activeLanes.values());
+      for (const lane of lanes) {
+        lane.abortedForDisconnect = true;
+        lane.abortController.abort(DISCONNECT_ABORT_REASON);
+      }
+      this.recordActivity(
+        'warn',
+        'Connection lost while draining – aborting active tasks and stopping'
+      );
+      void this.finalizeShutdown(false);
+      return;
+    }
+    if (this.stopRequested) {
+      return;
+    }
+
+    this.clearPollTimer();
+    this.stopHeartbeat();
+    this.clearReconnectTimer();
+    this.claimLoopSeq += 1;
+    this.isClaiming = false;
+
+    if (this.unsubscribeSse) {
+      this.unsubscribeSse();
+      this.unsubscribeSse = null;
+    }
+    this.sseConnected = false;
+
+    const lanes = Array.from(this.activeLanes.values());
+    if (lanes.length > 0) {
+      const lastActiveLane = lanes[lanes.length - 1]!;
+      this.preferredResumeTaskId = lastActiveLane.task.id;
+      this.lastTaskId = lastActiveLane.task.id;
+    }
+
+    this.connectionState = 'reconnecting';
+    this.reconnectAttempts = 0;
+    this.state = 'reconnecting';
+
+    this.recordActivity(
+      'warn',
+      'Connection lost – ceased in-flight work; waiting to reconnect...',
+      this.preferredResumeTaskId ? { taskId: this.preferredResumeTaskId } : {}
+    );
+
+    // Abort every active lane immediately without reporting failTask.
+    for (const lane of lanes) {
+      lane.abortedForDisconnect = true;
+      lane.abortController.abort(DISCONNECT_ABORT_REASON);
+    }
+
+    this.emitState();
+    this.scheduleReconnect(this.reconnectBaseMs);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(delayMs: number): void {
+    if (this.state !== 'reconnecting' || this.stopRequested) {
+      return;
+    }
+    this.clearReconnectTimer();
+    const jitteredDelay = delayMs * (0.5 + Math.random() * 0.5);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.attemptReconnect();
+    }, jitteredDelay);
+  }
+
+  private async attemptReconnect(): Promise<void> {
+    if (
+      this.state !== 'reconnecting' ||
+      this.stopRequested ||
+      this.reconnectInFlight
+    ) {
+      return;
+    }
+
+    this.reconnectInFlight = true;
+    this.reconnectAttempts += 1;
+    this.emitState();
+
+    let healthOk = false;
+    let healthRttMs: number | undefined;
+    try {
+      const health = await this.client.pingHealth();
+      healthOk = health.ok;
+      healthRttMs = health.rttMs;
+    } catch {
+      healthOk = false;
+    }
+
+    if (this.stopRequested || this.getState() !== 'reconnecting') {
+      this.reconnectInFlight = false;
+      this.reconnectRequestedAfterInFlight = false;
+      return;
+    }
+
+    if (!healthOk) {
+      this.reconnectInFlight = false;
+      if (this.reconnectRequestedAfterInFlight) {
+        this.reconnectRequestedAfterInFlight = false;
+        void this.attemptReconnect();
+        return;
+      }
+      const nextDelay = Math.min(
+        this.reconnectBaseMs * 2 ** this.reconnectAttempts,
+        this.reconnectMaxMs
+      );
+      this.scheduleReconnect(nextDelay);
+      return;
+    }
+
+    this.recordHeartbeatRtt(healthRttMs);
+
+    try {
+      const capabilities =
+        this.capabilities ??
+        (await this.probeFn({ runBenchmark: this.runBenchmarkOnProbe }));
+      this.capabilities = capabilities;
+
+      const worker = await this.client.register({
+        id: this.workerId,
+        name: this.workerName,
+        capabilities
+      });
+
+      if (this.stopRequested || this.getState() !== 'reconnecting') {
+        await this.safeSetOffline(worker.id);
+        this.reconnectInFlight = false;
+        if (
+          !this.stopRequested &&
+          this.getState() === 'reconnecting' &&
+          this.reconnectRequestedAfterInFlight
+        ) {
+          this.reconnectRequestedAfterInFlight = false;
+          void this.attemptReconnect();
+        } else {
+          this.reconnectRequestedAfterInFlight = false;
+        }
+        return;
+      }
+
+      this.worker = worker;
+      this.workerId = worker.id;
+      this.consecutiveNetworkFailures = 0;
+      this.connectionState = 'connected';
+      this.reconnectAttempts = 0;
+      this.lastError = null;
+      this.currentBackoffMs = this.pollMinBackoffMs;
+      this.reconnectInFlight = false;
+      this.reconnectRequestedAfterInFlight = false;
+
+      this.startSse();
+      if (this.pausedIntent) {
+        this.setState('paused');
+        this.startHeartbeat();
+        this.recordActivity('info', `Reconnected as worker "${worker.id}" (paused)`);
+      } else {
+        this.setState('running');
+        if (this.useWakeLock) {
+          void this.tryEnableWakeLock();
+        }
+        this.startHeartbeat();
+        this.recordActivity(
+          'info',
+          this.preferredResumeTaskId
+            ? `Reconnected as worker "${worker.id}"; attempting to resume task "${this.preferredResumeTaskId}"`
+            : `Reconnected as worker "${worker.id}"`,
+          this.preferredResumeTaskId ? { taskId: this.preferredResumeTaskId } : {}
+        );
+        this.schedulePump(0);
+      }
+    } catch (err) {
+      this.reconnectInFlight = false;
+      if (this.stopRequested || this.getState() !== 'reconnecting') {
+        this.reconnectRequestedAfterInFlight = false;
+        return;
+      }
+      if (this.reconnectRequestedAfterInFlight) {
+        this.reconnectRequestedAfterInFlight = false;
+        void this.attemptReconnect();
+        return;
+      }
+      this.recordActivity('warn', 'Reconnect registration failed; retrying', {
+        error: errorToString(err)
+      });
+      const nextDelay = Math.min(
+        this.reconnectBaseMs * 2 ** this.reconnectAttempts,
+        this.reconnectMaxMs
+      );
+      this.scheduleReconnect(nextDelay);
     }
   }
 
@@ -712,23 +1316,57 @@ export class VolunteerNode {
     }
 
     this.isClaiming = true;
+    const loopSeq = ++this.claimLoopSeq;
     const workerId = this.worker.id;
     let claimedAny = false;
     let shouldBackoff = false;
 
     try {
       while (
+        this.claimLoopSeq === loopSeq &&
         this.state === 'running' &&
         !this.stopRequested &&
         this.activeLanes.size < this.maxConcurrency
       ) {
         let grant: LeaseGrant | null;
+        const preferredTaskId = this.preferredResumeTaskId;
+        if (preferredTaskId !== undefined) {
+          this.preferredResumeTaskId = undefined;
+        }
+        const claimOpts: ClaimTaskOptions = {};
+        if (preferredTaskId !== undefined) {
+          claimOpts.preferredTaskId = preferredTaskId;
+        }
+        if (this.activeLanes.size > 0) {
+          claimOpts.allowConcurrent = true;
+        }
+        const hasClaimOpts =
+          claimOpts.preferredTaskId !== undefined ||
+          claimOpts.allowConcurrent !== undefined;
+
         try {
-          grant = await this.client.claimTask(workerId);
+          grant = hasClaimOpts
+            ? await this.client.claimTask(workerId, claimOpts)
+            : await this.client.claimTask(workerId);
+          if (this.claimLoopSeq === loopSeq) {
+            this.consecutiveNetworkFailures = 0;
+          }
         } catch (err) {
+          if (this.claimLoopSeq !== loopSeq) {
+            break;
+          }
+          if (preferredTaskId !== undefined && isNetworkError(err)) {
+            this.preferredResumeTaskId = preferredTaskId;
+          }
           this.recordActivity('warn', 'Task claim failed; backing off', {
             error: errorToString(err)
           });
+          if (isNetworkError(err)) {
+            this.recordNetworkFailure('claim-failure');
+          }
+          if (this.getState() === 'reconnecting') {
+            break;
+          }
           shouldBackoff = true;
           break;
         }
@@ -738,15 +1376,37 @@ export class VolunteerNode {
           break;
         }
 
-        // If state changed while claim HTTP request was in flight, release the lease immediately.
-        if (this.state !== 'running' || this.stopRequested) {
+        // If state changed while claim HTTP request was in flight, release the lease immediately
+        // unless the connection was just lost (coordinator will reap the lease).
+        if (this.getState() === 'reconnecting') {
+          if (this.worker?.id === workerId) {
+            this.preferredResumeTaskId = grant.task.id;
+          }
+          this.client.releaseLeaseTracking?.(grant.leaseToken);
+          break;
+        }
+        if (this.getState() !== 'running' || this.stopRequested) {
           await this.safeFailTask(
             workerId,
             grant.leaseToken,
             'Worker stopped accepting tasks before execution started',
             true,
-            0
+            0,
+            grant.task.id
           );
+          this.client.releaseLeaseTracking?.(grant.leaseToken);
+          break;
+        }
+        if (this.claimLoopSeq !== loopSeq) {
+          await this.safeFailTask(
+            workerId,
+            grant.leaseToken,
+            'Claim loop superseded before execution started',
+            true,
+            0,
+            grant.task.id
+          );
+          this.client.releaseLeaseTracking?.(grant.leaseToken);
           break;
         }
 
@@ -755,12 +1415,18 @@ export class VolunteerNode {
         this.launchLane(grant);
       }
     } finally {
-      this.isClaiming = false;
+      if (this.claimLoopSeq === loopSeq) {
+        this.isClaiming = false;
+      }
+    }
+
+    if (this.claimLoopSeq !== loopSeq) {
+      return;
     }
 
     const postState = this.getState();
     if (postState === 'draining' && this.activeLanes.size === 0) {
-      await this.finalizeShutdown(true);
+      await this.finalizeShutdown(this.connectionState === 'connected');
       return;
     }
 
@@ -787,8 +1453,36 @@ export class VolunteerNode {
   private launchLane(grant: LeaseGrant): void {
     const workerId = this.worker?.id;
     if (!workerId) {
+      this.client.releaseLeaseTracking?.(grant.leaseToken);
       return;
     }
+
+    const wasIdle = this.activeLanes.size === 0;
+    const startedAt = this.now();
+    const initialCheckpoint = grant.task.checkpoint;
+    const initialProgress = initialCheckpoint
+      ? clampProgress(initialCheckpoint.progress)
+      : clampProgress(grant.task.progress);
+    const goalTracker = new GoalProgressTracker({
+      now: this.now,
+      startedAt,
+      baselineUnitsDone: initialCheckpoint?.unitsDone
+    });
+    const initialGoal = goalTracker.update({
+      progress: initialProgress,
+      ...(initialCheckpoint?.unitsDone !== undefined
+        ? { unitsDone: initialCheckpoint.unitsDone }
+        : {}),
+      ...(initialCheckpoint?.unitsTotal !== undefined
+        ? { unitsTotal: initialCheckpoint.unitsTotal }
+        : {}),
+      ...(initialCheckpoint?.stage !== undefined
+        ? { stage: initialCheckpoint.stage }
+        : {}),
+      ...(initialCheckpoint?.message !== undefined
+        ? { message: initialCheckpoint.message }
+        : {})
+    });
 
     const abortController = new AbortController();
     const lane: ActiveLane = {
@@ -796,14 +1490,27 @@ export class VolunteerNode {
       leaseToken: grant.leaseToken,
       leaseExpiresAt: grant.leaseExpiresAt,
       abortController,
-      progress: 0,
-      startedAt: this.now(),
+      progress: initialProgress,
+      ...(initialCheckpoint?.message !== undefined
+        ? { progressMessage: initialCheckpoint.message }
+        : {}),
+      goalTracker,
+      lastGoal: initialGoal,
+      nextCheckpointSeq: (initialCheckpoint?.seq ?? 0) + 1,
+      abortedForDisconnect: false,
+      abortedForCancel: false,
+      startedAt,
       isGpu: isGpuTask(grant.task),
       done: Promise.resolve()
     };
 
+    this.lastTaskId = grant.task.id;
+    this.lastGoal = initialGoal;
     this.activeLanes.set(grant.task.id, lane);
     this.telemetry.setActiveLanes(this.activeLanes.size);
+    if (wasIdle && this.state === 'running') {
+      this.scheduleNextHeartbeat(this.busyHeartbeatMs);
+    }
     this.recordActivity('info', `Claimed task "${grant.task.key}"`, {
       taskId: grant.task.id,
       jobId: grant.task.jobId
@@ -815,6 +1522,7 @@ export class VolunteerNode {
 
   private async executeLane(workerId: string, lane: ActiveLane): Promise<void> {
     const { task, leaseToken } = lane;
+    let laneAbortReason: unknown;
 
     try {
       const executor = getExecutorFromRegistry(this.registry, task);
@@ -831,14 +1539,22 @@ export class VolunteerNode {
         if (!asset) {
           throw new Error(`Asset "${String(assetOrId)}" not found on task "${task.id}"`);
         }
-        return this.cache.getOrFetch(asset);
+        const buf = await this.cache.getOrFetch(asset, {
+          signal: lane.abortController.signal
+        });
+        this.telemetry.recordBytesFetched(buf.byteLength);
+        return buf;
       };
 
       const ctx: ExecutorContext = {
         task,
         capabilities,
         fetchAsset,
+        checkpoint: task.checkpoint,
         reportProgress: (progress: number, message?: string) => {
+          if (lane.abortController.signal.aborted) {
+            return;
+          }
           lane.progress = clampProgress(progress);
           if (message !== undefined) {
             lane.progressMessage = message;
@@ -847,7 +1563,101 @@ export class VolunteerNode {
           if (message !== undefined) {
             task.progressMessage = message;
           }
+          const updatedGoal = lane.goalTracker.update({
+            progress: lane.progress,
+            ...(message !== undefined ? { message } : {})
+          });
+          lane.lastGoal = updatedGoal;
+          this.lastGoal = updatedGoal;
           this.emitState();
+        },
+        reportGoal: (goal: ReportGoalInput) => {
+          if (lane.abortController.signal.aborted) {
+            return;
+          }
+          const updatedGoal = lane.goalTracker.update(goal);
+          lane.lastGoal = updatedGoal;
+          this.lastGoal = updatedGoal;
+          lane.progress = updatedGoal.progress;
+          task.progress = updatedGoal.progress;
+          if (updatedGoal.message !== undefined) {
+            lane.progressMessage = updatedGoal.message;
+            task.progressMessage = updatedGoal.message;
+          }
+          this.emitState();
+        },
+        saveCheckpoint: async (state: unknown, opts?: SaveCheckpointOptions): Promise<void> => {
+          if (lane.abortController.signal.aborted) {
+            return;
+          }
+          const seq = lane.nextCheckpointSeq;
+          lane.nextCheckpointSeq += 1;
+          const progress =
+            opts?.progress !== undefined
+              ? clampProgress(opts.progress)
+              : opts?.unitsDone !== undefined &&
+                  opts?.unitsTotal !== undefined &&
+                  opts.unitsTotal > 0
+                ? clampProgress(opts.unitsDone / opts.unitsTotal)
+                : lane.progress;
+
+          const sub: TaskCheckpointSubmission = {
+            workerId,
+            leaseToken,
+            seq,
+            progress,
+            state
+          };
+          if (opts?.unitsDone !== undefined) {
+            sub.unitsDone = opts.unitsDone;
+          }
+          if (opts?.unitsTotal !== undefined) {
+            sub.unitsTotal = opts.unitsTotal;
+          }
+          if (opts?.stage !== undefined) {
+            sub.stage = opts.stage;
+          }
+          if (opts?.message !== undefined) {
+            sub.message = opts.message;
+          }
+
+          let res: SaveCheckpointResponse;
+          try {
+            res = await this.client.saveCheckpoint(task.id, sub);
+          } catch (err) {
+            if (!lane.abortController.signal.aborted && isNetworkError(err)) {
+              this.recordNetworkFailure('checkpoint-failure');
+            }
+            throw err;
+          }
+          if (lane.abortController.signal.aborted) {
+            return;
+          }
+          this.consecutiveNetworkFailures = 0;
+          if (res.leaseExpiresAt !== undefined) {
+            lane.leaseExpiresAt = res.leaseExpiresAt;
+          }
+          lane.nextCheckpointSeq = Math.max(lane.nextCheckpointSeq, res.checkpoint.seq + 1);
+          const currentSeq = task.checkpoint?.seq ?? 0;
+          if (res.checkpoint.seq > currentSeq) {
+            task.checkpoint = res.checkpoint;
+            lane.progress = progress;
+            task.progress = progress;
+            if (opts?.message !== undefined) {
+              lane.progressMessage = opts.message;
+              task.progressMessage = opts.message;
+            }
+            const updatedGoal = lane.goalTracker.update({
+              progress,
+              ...(opts?.unitsDone !== undefined ? { unitsDone: opts.unitsDone } : {}),
+              ...(opts?.unitsTotal !== undefined ? { unitsTotal: opts.unitsTotal } : {}),
+              ...(opts?.stage !== undefined ? { stage: opts.stage } : {}),
+              ...(opts?.message !== undefined ? { message: opts.message } : {})
+            });
+            lane.lastGoal = updatedGoal;
+            this.lastGoal = updatedGoal;
+            this.emitState();
+          }
         },
         signal: lane.abortController.signal
       };
@@ -858,16 +1668,19 @@ export class VolunteerNode {
       const result = await runTaskWithTimeout(executor, task, ctx, timeoutMs);
       const durationMs = Math.max(0, this.now() - lane.startedAt);
 
-      this.telemetry.recordTaskCompleted(durationMs);
-      this.telemetry.sample();
-
       try {
-        await this.client.completeTask({
-          workerId,
-          leaseToken,
-          result,
-          durationMs
-        });
+        await this.client.completeTask(
+          {
+            workerId,
+            leaseToken,
+            result,
+            durationMs
+          },
+          task.id
+        );
+        this.telemetry.recordTaskCompleted(durationMs);
+        this.telemetry.sample();
+        this.consecutiveNetworkFailures = 0;
         this.recordActivity(
           'success',
           `Completed task "${task.key}" in ${Math.round(durationMs)}ms`,
@@ -888,17 +1701,36 @@ export class VolunteerNode {
             error: errorToString(submitErr)
           }
         );
+        if (isNetworkError(submitErr)) {
+          this.recordNetworkFailure('complete-failure');
+        }
       }
     } catch (err) {
+      laneAbortReason = err;
       const durationMs = Math.max(0, this.now() - lane.startedAt);
       const message = errorToString(err);
       const isAbort = err instanceof TaskAbortedError;
       const isTimeout = err instanceof TaskTimeoutError;
+      if (isTimeout && !lane.abortController.signal.aborted) {
+        lane.abortController.abort(err);
+      }
+      const isDisconnectAbort =
+        lane.abortedForDisconnect ||
+        (isAbort && err.reason === DISCONNECT_ABORT_REASON) ||
+        lane.abortController.signal.reason === DISCONNECT_ABORT_REASON;
+
+      if (isDisconnectAbort || lane.abortedForCancel) {
+        // Do not call failTask or count a task failure when aborted for lost connection
+        // or coordinator cancellation; coordinator manages the lease state.
+        this.client.releaseLeaseTracking?.(leaseToken);
+        return;
+      }
+
       const retryable = isAbort || isTimeout || !isNonRetryableError(err);
 
       this.telemetry.recordTaskFailed(durationMs);
       this.telemetry.sample();
-      await this.safeFailTask(workerId, leaseToken, message, retryable, durationMs);
+      await this.safeFailTask(workerId, leaseToken, message, retryable, durationMs, task.id);
 
       this.recordActivity(
         isAbort ? 'warn' : 'error',
@@ -915,12 +1747,26 @@ export class VolunteerNode {
         }
       );
     } finally {
+      this.client.releaseLeaseTracking?.(leaseToken);
+      if (!lane.abortController.signal.aborted) {
+        lane.abortController.abort(laneAbortReason ?? new Error('Task lane finished'));
+      }
       this.activeLanes.delete(task.id);
       this.telemetry.setActiveLanes(this.activeLanes.size);
+      if (this.activeLanes.size === 0 && this.state === 'running') {
+        this.scheduleNextHeartbeat(this.heartbeatIntervalMs);
+      }
       this.emitState();
 
-      if (this.state === 'draining' && this.activeLanes.size === 0 && !this.isClaiming) {
-        await this.finalizeShutdown(true);
+      if (
+        this.state === 'draining' &&
+        this.activeLanes.size === 0 &&
+        !this.isClaiming &&
+        !this.shutdownPromise &&
+        !this.drainingDisconnect &&
+        !this.forceStopping
+      ) {
+        await this.finalizeShutdown(this.connectionState === 'connected');
       } else if (this.state === 'running' && !this.isClaiming) {
         this.schedulePump(0);
       }
@@ -932,16 +1778,20 @@ export class VolunteerNode {
     leaseToken: string,
     error: string,
     retryable: boolean,
-    durationMs: number
+    durationMs: number,
+    taskId?: string
   ): Promise<void> {
     try {
-      await this.client.failTask({
-        workerId,
-        leaseToken,
-        error,
-        retryable,
-        durationMs
-      });
+      await this.client.failTask(
+        {
+          workerId,
+          leaseToken,
+          error,
+          retryable,
+          durationMs
+        },
+        taskId
+      );
     } catch (err) {
       this.recordActivity('warn', 'Failed to report task failure to coordinator', {
         error: errorToString(err)
@@ -959,9 +1809,25 @@ export class VolunteerNode {
     }
   }
 
-  private async finalizeShutdown(notifyCoordinator: boolean): Promise<void> {
+  private finalizeShutdown(notifyCoordinator: boolean): Promise<void> {
+    if (this.shutdownPromise) {
+      return this.shutdownPromise;
+    }
+    const promise = this.performFinalizeShutdown(notifyCoordinator).finally(() => {
+      if (this.shutdownPromise === promise) {
+        this.shutdownPromise = null;
+      }
+    });
+    this.shutdownPromise = promise;
+    return promise;
+  }
+
+  private async performFinalizeShutdown(notifyCoordinator: boolean): Promise<void> {
     this.clearPollTimer();
     this.stopHeartbeat();
+    this.clearReconnectTimer();
+    this.claimLoopSeq += 1;
+    this.isClaiming = false;
 
     if (this.unsubscribeSse) {
       this.unsubscribeSse();
@@ -969,9 +1835,14 @@ export class VolunteerNode {
     }
     this.sseConnected = false;
 
-    this.detachBeforeUnload();
+    this.detachWindowListeners();
 
-    if (this.useWakeLock) {
+    const lanes = Array.from(this.activeLanes.values());
+    if (lanes.length > 0) {
+      await Promise.allSettled(lanes.map((lane) => lane.done));
+    }
+
+    if (this.useWakeLock || this.wakeLock.isActive()) {
       await this.wakeLock.disable().catch(() => {});
     }
 
@@ -981,6 +1852,13 @@ export class VolunteerNode {
     }
 
     this.worker = null;
+    this.connectionState = 'disconnected';
+    this.reconnectAttempts = 0;
+    this.reconnectRequestedAfterInFlight = false;
+    this.consecutiveNetworkFailures = 0;
+    this.preferredResumeTaskId = undefined;
+    this.pausedIntent = false;
+    this.drainingDisconnect = false;
     this.setState('idle');
 
     if (this.resolveDrain) {
@@ -991,28 +1869,32 @@ export class VolunteerNode {
     }
   }
 
-  private attachBeforeUnload(): void {
+  private attachWindowListeners(): void {
     if (
-      this.beforeUnloadAttached ||
+      this.windowListenersAttached ||
       typeof window === 'undefined' ||
       typeof window.addEventListener !== 'function'
     ) {
       return;
     }
     window.addEventListener('beforeunload', this.handleBeforeUnload);
-    this.beforeUnloadAttached = true;
+    window.addEventListener('offline', this.handleOffline);
+    window.addEventListener('online', this.handleOnline);
+    this.windowListenersAttached = true;
   }
 
-  private detachBeforeUnload(): void {
+  private detachWindowListeners(): void {
     if (
-      !this.beforeUnloadAttached ||
+      !this.windowListenersAttached ||
       typeof window === 'undefined' ||
       typeof window.removeEventListener !== 'function'
     ) {
       return;
     }
     window.removeEventListener('beforeunload', this.handleBeforeUnload);
-    this.beforeUnloadAttached = false;
+    window.removeEventListener('offline', this.handleOffline);
+    window.removeEventListener('online', this.handleOnline);
+    this.windowListenersAttached = false;
   }
 
   private sendOfflineBeacon(): void {
@@ -1025,12 +1907,8 @@ export class VolunteerNode {
     }
 
     const url = this.client.getOfflineUrl(workerId);
-    const payload =
-      typeof Blob === 'function'
-        ? new Blob([JSON.stringify({ workerId })], { type: 'application/json' })
-        : JSON.stringify({ workerId });
     try {
-      navigator.sendBeacon(url, payload);
+      navigator.sendBeacon(url, '');
     } catch {
       // Ignore beacon errors during unload.
     }

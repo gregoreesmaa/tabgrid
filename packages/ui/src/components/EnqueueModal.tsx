@@ -7,6 +7,7 @@ export interface EnqueueModalProps {
   open: boolean;
   onClose: () => void;
   onSubmit: (spec: JobSpec) => Promise<void>;
+  onSubmittingChange?: (submitting: boolean) => void;
 }
 
 const PRIME_SIEVE_TEMPLATE: JobSpec = {
@@ -67,6 +68,17 @@ const WEBGPU_TEMPLATE: JobSpec = {
   ]
 };
 
+const MAX_JSON_FILE_BYTES = 5 * 1024 * 1024; // 5 MiB
+
+const CHIP_BTN =
+  'cursor-pointer rounded-full border border-border bg-elevated/70 px-2.5 py-1 text-[11px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink';
+
+const GHOST_BTN =
+  'inline-flex cursor-pointer items-center justify-center rounded-lg border border-border bg-transparent px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50';
+
+const PRIMARY_BTN =
+  'inline-flex cursor-pointer items-center justify-center rounded-lg bg-accent-strong px-4 py-1.5 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-accent light:text-white disabled:cursor-not-allowed disabled:opacity-50';
+
 export function EnqueueModal(props: EnqueueModalProps) {
   const [rawJson, setRawJson] = createSignal(
     JSON.stringify(buildDemoJobSpec('mandelbrot', 4), null, 2)
@@ -77,12 +89,20 @@ export function EnqueueModal(props: EnqueueModalProps) {
   const [loadedFileName, setLoadedFileName] = createSignal<string | null>(null);
 
   let textareaRef: HTMLTextAreaElement | undefined;
+  let dialogRef: HTMLDivElement | undefined;
   let dragDepth = 0;
 
   createEffect(() => {
+    props.onSubmittingChange?.(submitting());
+  });
+
+  createEffect(() => {
     if (!props.open) {
+      props.onSubmittingChange?.(false);
       return;
     }
+
+    setSubmitError(null);
 
     const previousFocus =
       typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
@@ -93,22 +113,52 @@ export function EnqueueModal(props: EnqueueModalProps) {
       textareaRef?.focus();
     });
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        props.onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
     onCleanup(() => {
-      window.removeEventListener('keydown', onKeyDown);
+      props.onSubmittingChange?.(false);
       setDragOver(false);
       dragDepth = 0;
-      if (previousFocus && typeof previousFocus.focus === 'function') {
+      if (
+        previousFocus &&
+        previousFocus.isConnected &&
+        typeof previousFocus.focus === 'function'
+      ) {
         previousFocus.focus();
       }
     });
   });
+
+  function trapTabFocus(event: KeyboardEvent) {
+    if (!dialogRef) {
+      return;
+    }
+    const focusables = Array.from(
+      dialogRef.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter(
+      (el) =>
+        !el.hasAttribute('disabled') &&
+        !el.closest('[hidden]') &&
+        el.getAttribute('aria-hidden') !== 'true' &&
+        el.style.display !== 'none'
+    );
+    if (focusables.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = focusables[0]!;
+    const last = focusables[focusables.length - 1]!;
+    const active = document.activeElement as HTMLElement | null;
+    if (event.shiftKey) {
+      if (!active || !dialogRef.contains(active) || active === first) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (!active || !dialogRef.contains(active) || active === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
 
   const parsed = createMemo(() => {
     try {
@@ -130,6 +180,12 @@ export function EnqueueModal(props: EnqueueModalProps) {
 
   async function handleFileUpload(file: File | undefined) {
     if (!file) {
+      return;
+    }
+    if (file.size > MAX_JSON_FILE_BYTES) {
+      setSubmitError(
+        `File exceeds maximum size of 5 MiB (${(file.size / (1024 * 1024)).toFixed(1)} MiB).`
+      );
       return;
     }
     try {
@@ -203,66 +259,89 @@ export function EnqueueModal(props: EnqueueModalProps) {
   return (
     <Show when={props.open}>
       <div
-        class="modal-backdrop"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-canvas/75 p-4 backdrop-blur-md"
         onClick={(e) => {
-          if (e.target === e.currentTarget) {
+          if (e.target === e.currentTarget && !submitting()) {
             props.onClose();
           }
         }}
       >
         <div
-          class="modal-card"
+          ref={dialogRef}
+          class="flex max-h-[90dvh] w-full max-w-2xl flex-col gap-4 overflow-y-auto rounded-2xl border border-border-strong bg-surface p-5 shadow-2xl animate-panel-in"
           role="dialog"
           aria-modal="true"
           aria-labelledby="enqueue-modal-title"
+          onKeyDown={(e) => {
+            if (e.key === 'Tab') {
+              trapTabFocus(e);
+              return;
+            }
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!submitting()) {
+                props.onClose();
+              }
+            }
+          }}
         >
-          <div class="modal-header">
-            <div>
-              <h2 id="enqueue-modal-title" class="panel-title">
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0">
+              <h2 id="enqueue-modal-title" class="text-base font-semibold tracking-tight text-ink">
                 Enqueue JSON Job
               </h2>
-              <p class="panel-subtitle">
-                Paste, pick a preset, or drop a <span class="mono">.json</span> TabGrid{' '}
-                <span class="mono">JobSpec</span> file.
+              <p class="mt-0.5 text-xs text-muted">
+                Paste, pick a preset, or drop a <span class="font-mono">.json</span> TabGrid{' '}
+                <span class="font-mono">JobSpec</span> file.
               </p>
             </div>
-            <button type="button" class="btn btn-sm" onClick={() => props.onClose()}>
+            <button
+              type="button"
+              class={GHOST_BTN}
+              disabled={submitting()}
+              onClick={() => {
+                if (!submitting()) {
+                  props.onClose();
+                }
+              }}
+            >
               Close
             </button>
           </div>
 
-          <div class="preset-row">
+          <div class="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              class="btn btn-sm"
+              class={CHIP_BTN}
               onClick={() => applyPreset(buildDemoJobSpec('mandelbrot', 8))}
             >
               Mandelbrot Preset
             </button>
             <button
               type="button"
-              class="btn btn-sm"
+              class={CHIP_BTN}
               onClick={() => applyPreset(buildDemoJobSpec('matmul', 8))}
             >
               MatMul Preset
             </button>
             <button
               type="button"
-              class="btn btn-sm"
+              class={CHIP_BTN}
               onClick={() => applyPreset(PRIME_SIEVE_TEMPLATE)}
             >
               Prime Sieve Preset
             </button>
             <button
               type="button"
-              class="btn btn-sm"
+              class={CHIP_BTN}
               onClick={() => applyPreset(JS_MODULE_TEMPLATE)}
             >
               JS Module Template
             </button>
             <button
               type="button"
-              class="btn btn-sm"
+              class={CHIP_BTN}
               onClick={() => applyPreset(WEBGPU_TEMPLATE)}
             >
               WebGPU Template
@@ -270,55 +349,45 @@ export function EnqueueModal(props: EnqueueModalProps) {
           </div>
 
           <div
-            class={`drop-zone ${dragOver() ? 'drag-over' : ''}`}
+            class={`drop-zone flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 transition-colors ${
+              dragOver()
+                ? 'drag-over border-2 border-dashed border-accent bg-accent/10'
+                : 'border border-dashed border-border-strong bg-subtle/70'
+            }`}
             data-testid="json-drop-zone"
             onDragEnter={handleDragEnter}
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
-            style={{
-              display: 'flex',
-              'flex-wrap': 'wrap',
-              'align-items': 'center',
-              'justify-content': 'space-between',
-              gap: '10px',
-              padding: '12px 14px',
-              'border-radius': 'var(--radius-sm, 8px)',
-              border: dragOver()
-                ? '2px dashed var(--accent)'
-                : '1px dashed var(--border-strong)',
-              background: dragOver() ? 'var(--accent-soft)' : 'var(--surface-muted)',
-              transition: 'border-color 140ms ease, background 140ms ease'
-            }}
           >
-            <div style={{ 'font-size': '0.84rem', color: 'var(--text-muted)' }}>
+            <div class="text-xs text-muted">
               <Show
                 when={dragOver()}
                 fallback={
                   <span>
-                    Drop a <span class="mono">.json</span> job spec here
+                    Drop a <span class="font-mono">.json</span> job spec here
                     <Show when={loadedFileName()}>
                       {(name) => (
                         <>
                           {' '}
-                          (loaded <strong class="mono" style={{ color: 'var(--text)' }}>{name()}</strong>)
+                          (loaded <strong class="font-mono text-ink">{name()}</strong>)
                         </>
                       )}
                     </Show>
                   </span>
                 }
               >
-                <strong style={{ color: 'var(--accent)' }}>
+                <strong class="font-medium text-accent">
                   Release to load JSON job spec
                 </strong>
               </Show>
             </div>
-            <label class="btn btn-sm" style={{ cursor: 'pointer' }}>
+            <label class={GHOST_BTN}>
               Load .json File
               <input
                 type="file"
                 accept=".json,application/json"
-                style={{ display: 'none' }}
+                class="sr-only"
                 onChange={(e) => {
                   void handleFileUpload(e.currentTarget.files?.[0]);
                   e.currentTarget.value = '';
@@ -327,12 +396,12 @@ export function EnqueueModal(props: EnqueueModalProps) {
             </label>
           </div>
 
-          <form class="stack-md" onSubmit={(e) => void handleSubmit(e)}>
-            <label class="field">
-              <span class="field-label">JobSpec JSON</span>
+          <form class="flex flex-col gap-3" onSubmit={(e) => void handleSubmit(e)}>
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-muted">JobSpec JSON</span>
               <textarea
                 ref={textareaRef}
-                class="textarea"
+                class="min-h-64 w-full resize-y rounded-xl border border-border bg-subtle p-3 font-mono text-base sm:text-xs leading-relaxed text-ink transition-colors focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
                 spellcheck={false}
                 value={rawJson()}
                 onInput={(e) => {
@@ -345,45 +414,58 @@ export function EnqueueModal(props: EnqueueModalProps) {
 
             <Show when={parsed().ok}>
               <div
-                class="alert"
+                class="flex items-center gap-2 rounded-lg border border-ok/30 bg-ok/10 px-3 py-2 text-xs text-ok"
                 role="status"
-                style={{
-                  background: 'var(--success-soft)',
-                  'border-color': 'var(--success)',
-                  color: 'var(--success)'
-                }}
               >
-                Valid JobSpec:{' '}
-                <strong>
-                  {(parsed() as { ok: true; value: JobSpec }).value.name}
-                </strong>{' '}
-                (
-                <span class="mono">
-                  {(parsed() as { ok: true; value: JobSpec }).value.tasks.length}
-                </span>{' '}
-                tasks)
+                <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
+                <span>
+                  Valid JobSpec:{' '}
+                  <strong class="font-semibold">
+                    {(parsed() as { ok: true; value: JobSpec }).value.name}
+                  </strong>{' '}
+                  (
+                  <span class="font-mono">
+                    {(parsed() as { ok: true; value: JobSpec }).value.tasks.length}
+                  </span>{' '}
+                  tasks)
+                </span>
               </div>
             </Show>
 
             <Show when={!parsed().ok}>
-              <div class="alert alert-danger" role="alert">
+              <div
+                class="rounded-lg border border-err/30 bg-err/10 px-3 py-2 text-xs text-err"
+                role="alert"
+              >
                 {parsed().ok ? '' : (parsed() as { ok: false; error: string }).error}
               </div>
             </Show>
 
             <Show when={submitError()}>
-              <div class="alert alert-danger" role="alert">
+              <div
+                class="rounded-lg border border-err/30 bg-err/10 px-3 py-2 text-xs text-err"
+                role="alert"
+              >
                 {submitError()}
               </div>
             </Show>
 
-            <div class="modal-footer">
-              <button type="button" class="btn" onClick={() => props.onClose()}>
+            <div class="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                class={GHOST_BTN}
+                disabled={submitting()}
+                onClick={() => {
+                  if (!submitting()) {
+                    props.onClose();
+                  }
+                }}
+              >
                 Cancel
               </button>
               <button
                 type="submit"
-                class="btn btn-primary"
+                class={PRIMARY_BTN}
                 disabled={!parsed().ok || submitting()}
               >
                 {submitting() ? 'Enqueueing...' : 'Enqueue Job'}

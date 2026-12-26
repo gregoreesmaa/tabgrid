@@ -9,7 +9,7 @@ import {
 } from '../src/capabilities.js';
 import { OpfsAssetCache } from '../src/opfs_cache.js';
 import { WakeLockManager } from '../src/wake_lock.js';
-import { TelemetryTracker } from '../src/telemetry.js';
+import { GoalProgressTracker, TelemetryTracker } from '../src/telemetry.js';
 
 const originalNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
 const originalDocumentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
@@ -344,6 +344,34 @@ describe('capabilities', () => {
       requestDevice: vi.fn().mockRejectedValue(new Error('device lost'))
     };
     expect(await benchmarkGpuGflops(failingAdapter, 10)).toBe(0);
+
+    // Validation error scope returns 0 instead of bogus GFLOPS.
+    const pushErrorScope = vi.fn();
+    const popErrorScope = vi.fn().mockResolvedValue({ message: 'bad shader' });
+    const scopedAdapter = createMockGpuAdapter({ shaderF16: true });
+    const origRequestDevice = scopedAdapter.requestDevice!;
+    scopedAdapter.requestDevice = vi.fn(async () => {
+      const dev = await origRequestDevice();
+      dev.pushErrorScope = pushErrorScope;
+      dev.popErrorScope = popErrorScope;
+      return dev;
+    });
+    expect(await benchmarkGpuGflops(scopedAdapter, 10)).toBe(0);
+    expect(pushErrorScope).toHaveBeenCalledWith('validation');
+    expect(popErrorScope).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls destroy() on temporary WebNN NPU context during capability probe', async () => {
+    const destroy = vi.fn();
+    setMockNavigator({
+      hardwareConcurrency: 4,
+      platform: 'Win32',
+      ml: { createContext: vi.fn().mockResolvedValue({ destroy }) }
+    });
+
+    const caps = await probeCapabilities({ runBenchmark: false });
+    expect(caps.npu).toBe(true);
+    expect(destroy).toHaveBeenCalledTimes(1);
   });
 
   it('formats concise device summary badges', () => {
@@ -534,6 +562,293 @@ describe('OpfsAssetCache', () => {
     expect(new Uint8Array(buf)).toEqual(payload);
     expect((await cache.getStats()).backend).toBe('memory');
   });
+
+  it('deduplicates concurrent fetches, validates URL schemes, enforces LRU memory cap, and cleans up partial OPFS writes', async () => {
+    setMockNavigator({});
+    const payload = new TextEncoder().encode('single-flight-data');
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      return new Response(payload, { status: 200 });
+    });
+
+    const cache = new OpfsAssetCache({ fetchImpl: fetchMock, maxMemoryBytes: 10 });
+    const asset: AssetRef = { id: 'sf', url: 'https://example.com/sf.bin' };
+    const [a, b] = await Promise.all([cache.getOrFetch(asset), cache.getOrFetch(asset)]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(new Uint8Array(a)).toEqual(payload);
+    expect(new Uint8Array(b)).toEqual(payload);
+    new Uint8Array(a)[0] = 0xaa;
+    expect(new Uint8Array(b)[0]).toBe(payload[0]);
+
+    // Invalid URL schemes are rejected.
+    await expect(cache.getOrFetch({ id: 'x', url: 'file:///etc/passwd' })).rejects.toThrow(/scheme/i);
+    await expect(cache.getOrFetch({ id: 'y', url: 'javascript:alert(1)' })).rejects.toThrow(/scheme/i);
+
+    // LRU cap evicts oldest entries.
+    const lruCache = new OpfsAssetCache({
+      fetchImpl: async (url) => new Response(new Uint8Array(6).fill(String(url).length), { status: 200 }),
+      maxMemoryBytes: 10
+    });
+    await lruCache.getOrFetch({ id: 'k1', url: 'https://example.com/1' });
+    await lruCache.getOrFetch({ id: 'k2', url: 'https://example.com/2' });
+    expect(await lruCache.has('k1')).toBe(false);
+    expect(await lruCache.has('k2')).toBe(true);
+
+    // OPFS write failure aborts writable, removes partial file, and does not permanently disable OPFS.
+    const abortSpy = vi.fn().mockResolvedValue(undefined);
+    const removeSpy = vi.fn().mockResolvedValue(undefined);
+    const dir = {
+      async getDirectoryHandle() {
+        return dir;
+      },
+      async getFileHandle() {
+        return {
+          kind: 'file' as const,
+          async getFile() {
+            throw new Error('miss');
+          },
+          async createWritable() {
+            return {
+              async write() {
+                throw new Error('QuotaExceededError');
+              },
+              async close() {},
+              abort: abortSpy
+            };
+          }
+        };
+      },
+      removeEntry: removeSpy
+    };
+    setMockNavigator({ storage: { getDirectory: vi.fn().mockResolvedValue(dir) } });
+    const opfsCache = new OpfsAssetCache({
+      fetchImpl: async () => new Response(new Uint8Array([1, 2, 3]), { status: 200 })
+    });
+    const out = await opfsCache.getOrFetch({ id: 'p', url: 'https://example.com/p.bin' });
+    expect(new Uint8Array(out)).toEqual(new Uint8Array([1, 2, 3]));
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+    expect((await opfsCache.getStats()).backend).toBe('opfs');
+    // Memory fallback remains readable, visible via has(), counted in getStats(), and cleared on delete.
+    expect(await opfsCache.has('p')).toBe(true);
+    expect(await opfsCache.getStats()).toEqual({
+      entries: 1,
+      totalBytes: 3,
+      backend: 'opfs'
+    });
+    const fallbackRead = await opfsCache.getOrFetch({ id: 'p', url: 'https://example.com/p.bin' });
+    expect(new Uint8Array(fallbackRead)).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it('verifies joining caller sha256, rejects empty normalized sha256, and enforces maxAssetBytes', async () => {
+    setMockNavigator({});
+    const payload = new TextEncoder().encode('hello-hash-check');
+    const goodHash = await sha256Hex(payload);
+    const badHash = 'f'.repeat(64);
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      return new Response(payload, { status: 200 });
+    });
+
+    const cache = new OpfsAssetCache({ fetchImpl: fetchMock });
+    // Different expectedHash values do not collide on the same in-flight entry;
+    // the caller with the wrong hash rejects while the other succeeds.
+    const [firstRes, secondRes] = await Promise.allSettled([
+      cache.getOrFetch({ id: 'sf-hash', url: 'https://example.com/h.bin' }),
+      cache.getOrFetch({ id: 'sf-hash', url: 'https://example.com/h.bin', sha256: badHash })
+    ]);
+    expect(firstRes.status).toBe('fulfilled');
+    expect(secondRes.status).toBe('rejected');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Different URLs with the same cacheKey do not collide or cross-fail.
+    const urlFetch = vi.fn(async (url: RequestInfo | URL) => {
+      await new Promise((r) => setTimeout(r, 10));
+      return new Response(new TextEncoder().encode(String(url)), { status: 200 });
+    });
+    const urlCache = new OpfsAssetCache({ fetchImpl: urlFetch });
+    const [u1, u2] = await Promise.all([
+      urlCache.getOrFetch({ id: 'same-key', cacheKey: 'shared', url: 'https://example.com/one' }),
+      urlCache.getOrFetch({ id: 'same-key', cacheKey: 'shared', url: 'https://example.com/two' })
+    ]);
+    expect(urlFetch).toHaveBeenCalledTimes(2);
+    expect(new TextDecoder().decode(u1)).toBe('https://example.com/one');
+    expect(new TextDecoder().decode(u2)).toBe('https://example.com/two');
+
+    // Throwing onProgress callback on one waiter must not abort the shared fetch.
+    const progFetch = vi.fn().mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      return new Response(payload, {
+        status: 200,
+        headers: { 'content-length': String(payload.byteLength) }
+      });
+    });
+    const progCache = new OpfsAssetCache({ fetchImpl: progFetch });
+    const receivedProgress: Array<[number, number]> = [];
+    const [p1, p2] = await Promise.all([
+      progCache.getOrFetch(
+        { id: 'sf-prog', url: 'https://example.com/prog.bin' },
+        {
+          onProgress: () => {
+            throw new Error('listener boom');
+          }
+        }
+      ),
+      progCache.getOrFetch(
+        { id: 'sf-prog', url: 'https://example.com/prog.bin' },
+        { onProgress: (loaded, total) => receivedProgress.push([loaded, total]) }
+      )
+    ]);
+    expect(progFetch).toHaveBeenCalledTimes(1);
+    expect(new Uint8Array(p1)).toEqual(payload);
+    expect(new Uint8Array(p2)).toEqual(payload);
+    expect(receivedProgress.length).toBeGreaterThan(0);
+
+    // Matching hash succeeds alongside unhashed caller.
+    const cache2 = new OpfsAssetCache({ fetchImpl: fetchMock });
+    const [a, b] = await Promise.all([
+      cache2.getOrFetch({ id: 'sf-ok', url: 'https://example.com/h2.bin' }),
+      cache2.getOrFetch({ id: 'sf-ok', url: 'https://example.com/h2.bin', sha256: goodHash })
+    ]);
+    expect(new Uint8Array(a)).toEqual(payload);
+    expect(new Uint8Array(b)).toEqual(payload);
+
+    // Empty normalized sha256 throws explicitly.
+    await expect(
+      cache.getOrFetch({ id: 'empty-h', url: 'https://example.com/e.bin', sha256: 'sha256:   ' })
+    ).rejects.toThrow(/empty sha256/i);
+
+    // Content-Length exceeding maxAssetBytes rejects and cancels body.
+    const bodyCancel = vi.fn().mockResolvedValue(undefined);
+    const headerCapCache = new OpfsAssetCache({
+      maxAssetBytes: 5,
+      fetchImpl: async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': '10' }),
+          body: { cancel: bodyCancel, getReader: vi.fn() }
+        }) as unknown as Response
+    });
+    await expect(
+      headerCapCache.getOrFetch({ id: 'big-hdr', url: 'https://example.com/big.bin' })
+    ).rejects.toThrow(/maxAssetBytes/i);
+    expect(bodyCancel).toHaveBeenCalledTimes(1);
+
+    // Streaming body exceeding maxAssetBytes calls reader.cancel() and rejects.
+    const readerCancel = vi.fn().mockResolvedValue(undefined);
+    const streamCapCache = new OpfsAssetCache({
+      maxAssetBytes: 5,
+      fetchImpl: async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          body: {
+            getReader: () => {
+              let sent = false;
+              return {
+                read: async () => {
+                  if (sent) {
+                    return { done: true, value: undefined };
+                  }
+                  sent = true;
+                  return { done: false, value: new Uint8Array([1, 2, 3, 4, 5, 6]) };
+                },
+                cancel: readerCancel,
+                releaseLock: () => {}
+              };
+            }
+          }
+        }) as unknown as Response
+    });
+    await expect(
+      streamCapCache.getOrFetch({ id: 'big-stream', url: 'https://example.com/bigs.bin' })
+    ).rejects.toThrow(/maxAssetBytes/i);
+    expect(readerCancel).toHaveBeenCalledTimes(1);
+
+    // OPFS readFromCache enforces maxAssetBytes and deletes oversized cached file.
+    const opfs = createMockOpfsStorage();
+    setMockNavigator({ storage: opfs.storage });
+    const opfsCapFetch = vi.fn().mockResolvedValue(new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 }));
+    const writerCache = new OpfsAssetCache({ fetchImpl: opfsCapFetch, maxAssetBytes: 100 });
+    await writerCache.getOrFetch({ id: 'cap-item', url: 'https://example.com/cap.bin' });
+    expect(opfs.files.size).toBe(1);
+
+    const readerCache = new OpfsAssetCache({ fetchImpl: opfsCapFetch, maxAssetBytes: 2 });
+    opfsCapFetch.mockResolvedValueOnce(new Response(new Uint8Array([9, 8, 7, 6]), { status: 200 }));
+    await expect(
+      readerCache.getOrFetch({ id: 'cap-item', url: 'https://example.com/cap.bin' })
+    ).rejects.toThrow(/maxAssetBytes/i);
+    expect(opfs.files.size).toBe(0);
+
+    // Successful OPFS write evicts stale memory fallback entry.
+    let failWrite = true;
+    const files2 = new Map<string, ArrayBuffer>();
+    const dir2 = {
+      async getDirectoryHandle() {
+        return dir2;
+      },
+      async getFileHandle(name: string, options?: { create?: boolean }) {
+        if (!files2.has(name)) {
+          if (!options?.create) {
+            throw new DOMException('miss', 'NotFoundError');
+          }
+          files2.set(name, new ArrayBuffer(0));
+        }
+        return {
+          kind: 'file' as const,
+          async getFile() {
+            const data = files2.get(name)!;
+            return { size: data.byteLength, async arrayBuffer() { return data.slice(0); } };
+          },
+          async createWritable() {
+            let pending = new ArrayBuffer(0);
+            return {
+              async write(chunk: ArrayBuffer | Uint8Array) {
+                if (failWrite) {
+                  throw new Error('transient quota');
+                }
+                pending =
+                  chunk instanceof Uint8Array
+                    ? chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength)
+                    : chunk.slice(0);
+              },
+              async close() {
+                files2.set(name, pending);
+              }
+            };
+          }
+        };
+      },
+      async removeEntry(name: string) {
+        files2.delete(name);
+      },
+      async *entries() {
+        for (const name of files2.keys()) {
+          yield [name, await dir2.getFileHandle(name)] as const;
+        }
+      }
+    };
+    setMockNavigator({ storage: { getDirectory: vi.fn().mockResolvedValue(dir2) } });
+    const healCache = new OpfsAssetCache({
+      fetchImpl: async () => new Response(new Uint8Array([1, 2]), { status: 200 })
+    });
+    const staleHash = await sha256Hex(new Uint8Array([1, 2]));
+    await healCache.getOrFetch({ id: 'heal', url: 'https://example.com/heal.bin', sha256: staleHash });
+    expect(files2.size).toBe(0);
+    // Force re-fetch with new expected hash while OPFS write succeeds -> stale memory entry is deleted.
+    failWrite = false;
+    const freshBytes = new Uint8Array([5, 6, 7]);
+    const freshHash = await sha256Hex(freshBytes);
+    const healCache2 = new OpfsAssetCache({
+      fetchImpl: async () => new Response(freshBytes, { status: 200 })
+    });
+    await healCache2.getOrFetch({ id: 'heal', url: 'https://example.com/heal.bin', sha256: freshHash });
+    expect(files2.size).toBe(1);
+    files2.clear();
+    expect(await healCache2.has('heal')).toBe(false);
+  });
 });
 
 describe('WakeLockManager', () => {
@@ -643,6 +958,30 @@ describe('WakeLockManager', () => {
     expect(release).toHaveBeenCalledTimes(1);
     expect(mgr.isActive()).toBe(false);
   });
+
+  it('coalesces concurrent acquire() calls behind a single request', async () => {
+    let resolveRequest!: (value: unknown) => void;
+    const request = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveRequest = resolve;
+        })
+    );
+    setMockNavigator({ wakeLock: { request } });
+
+    const mgr = new WakeLockManager();
+    const p1 = mgr.enable();
+    const p2 = mgr.enable();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    resolveRequest({
+      released: false,
+      release: vi.fn().mockResolvedValue(undefined),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    });
+    expect(await Promise.all([p1, p2])).toEqual([true, true]);
+  });
 });
 
 describe('TelemetryTracker', () => {
@@ -714,5 +1053,185 @@ describe('TelemetryTracker', () => {
       tasksPerMin: 0,
       samples: []
     });
+  });
+
+  it('builds RunnerPerformanceTelemetry with RTT, battery, load, and real heap metrics', () => {
+    let currentMs = 1_000;
+    const tracker = new TelemetryTracker({
+      windowMs: 60_000,
+      now: () => currentMs
+    });
+
+    // Empty durations omit p95TaskMs; invalid RTT is ignored.
+    tracker.recordRtt(-5);
+    tracker.recordRtt(Number.NaN);
+    const initial = tracker.buildRunnerTelemetry({
+      maxLanes: 4,
+      connectionState: 'reconnecting'
+    });
+    expect(initial.p95TaskMs).toBeUndefined();
+    expect(initial.networkRttMs).toBeUndefined();
+    expect(initial.cpuLoadPct).toBe(0);
+    expect(initial.connectionState).toBe('reconnecting');
+    // Node process.memoryUsage() provides real heap metrics in tests.
+    expect(initial.heapUsedMb).toBeGreaterThan(0);
+    expect(initial.heapTotalMb).toBeGreaterThanOrEqual(initial.heapUsedMb!);
+
+    tracker.setActiveLanes(3);
+    tracker.recordRtt(42.5);
+    tracker.recordTaskCompleted(100);
+    currentMs += 1_000;
+    tracker.recordTaskCompleted(300);
+
+    const perf = globalThis.performance as { memory?: unknown };
+    const originalMemory = perf.memory;
+    try {
+      perf.memory = {
+        usedJSHeapSize: 128 * 1024 * 1024,
+        totalJSHeapSize: 256 * 1024 * 1024
+      };
+      const built = tracker.buildRunnerTelemetry({
+        maxLanes: 4,
+        connectionState: 'connected',
+        batteryLevel: 1.5,
+        batteryCharging: true
+      });
+      expect(built.sampledAt).toBe(2_000);
+      expect(built.activeLanes).toBe(3);
+      expect(built.maxLanes).toBe(4);
+      expect(built.cpuLoadPct).toBe(75);
+      expect(built.tasksPerMin).toBe(2);
+      expect(built.avgTaskMs).toBe(200);
+      expect(built.p95TaskMs).toBe(300);
+      expect(built.networkRttMs).toBe(42.5);
+      expect(built.connectionState).toBe('connected');
+      expect(built.heapUsedMb).toBe(128);
+      expect(built.heapTotalMb).toBe(256);
+      expect(built.batteryLevel).toBe(1);
+      expect(built.batteryCharging).toBe(true);
+    } finally {
+      if (originalMemory === undefined) {
+        delete perf.memory;
+      } else {
+        perf.memory = originalMemory;
+      }
+    }
+
+    tracker.reset();
+    const afterReset = tracker.buildRunnerTelemetry({
+      maxLanes: 0,
+      connectionState: 'disconnected'
+    });
+    expect(afterReset.networkRttMs).toBeUndefined();
+    expect(afterReset.cpuLoadPct).toBe(0);
+    expect(afterReset.connectionState).toBe('disconnected');
+  });
+});
+
+describe('GoalProgressTracker', () => {
+  it('computes progress, unitsPerSec, and etaMs deterministically', () => {
+    let currentMs = 5_000;
+    const tracker = new GoalProgressTracker({
+      now: () => currentMs,
+      unitLabel: 'numbers'
+    });
+
+    currentMs += 2_000; // 2s elapsed
+    const mid = tracker.update({
+      unitsDone: 250,
+      unitsTotal: 1_000,
+      stage: 'sieving',
+      message: 'Quarter done'
+    });
+    expect(mid.progress).toBeCloseTo(0.25, 6);
+    expect(mid.unitsDone).toBe(250);
+    expect(mid.unitsTotal).toBe(1_000);
+    expect(mid.unitLabel).toBe('numbers');
+    expect(mid.unitsPerSec).toBeCloseTo(125, 6);
+    expect(mid.etaMs).toBeCloseTo(6_000, 6);
+    expect(mid.stage).toBe('sieving');
+    expect(mid.message).toBe('Quarter done');
+
+    currentMs += 2_000; // 4s elapsed
+    const done = tracker.update({
+      unitsDone: 1_000,
+      message: 'Finished'
+    });
+    expect(done.progress).toBe(1);
+    expect(done.unitsPerSec).toBeCloseTo(250, 6);
+    expect(done.etaMs).toBe(0);
+    expect(done.message).toBe('Finished');
+
+    // Explicit progress override and fallback ETA when units are absent.
+    tracker.reset(10_000);
+    currentMs = 15_000; // 5s elapsed
+    const explicit = tracker.update({ progress: 0.5, stage: 'render' });
+    expect(explicit.progress).toBe(0.5);
+    expect(explicit.unitsPerSec).toBeUndefined();
+    expect(explicit.etaMs).toBeCloseTo(5_000, 6);
+    expect(explicit.stage).toBe('render');
+
+    const clamped = tracker.update({ progress: 2.5 });
+    expect(clamped.progress).toBe(1);
+    expect(clamped.etaMs).toBe(0);
+  });
+
+  it('computes unitsPerSec and etaMs from new work delta after checkpoint resume', () => {
+    let currentMs = 10_000;
+    const tracker = new GoalProgressTracker({
+      now: () => currentMs,
+      startedAt: currentMs,
+      baselineUnitsDone: 500,
+      unitLabel: 'rows'
+    });
+
+    // Initial snapshot matching checkpoint reports no rate or ETA yet.
+    const initial = tracker.update({
+      progress: 0.5,
+      unitsDone: 500,
+      unitsTotal: 1_000
+    });
+    expect(initial.unitsPerSec).toBeUndefined();
+    expect(initial.etaMs).toBeUndefined();
+
+    // After 2s and 100 NEW units (600 total), rate is 50/s and ETA for 400 remaining is 8s.
+    currentMs += 2_000;
+    const resumed = tracker.update({
+      unitsDone: 600,
+      unitsTotal: 1_000
+    });
+    expect(resumed.progress).toBeCloseTo(0.6, 6);
+    expect(resumed.unitsPerSec).toBeCloseTo(50, 6);
+    expect(resumed.etaMs).toBeCloseTo(8_000, 6);
+
+    // Even if time elapses with zero new units, no bogus progress-based ETA is emitted.
+    tracker.reset(20_000, 200);
+    currentMs = 25_000;
+    const stalled = tracker.update({
+      progress: 0.2,
+      unitsDone: 200,
+      unitsTotal: 1_000
+    });
+    expect(stalled.unitsPerSec).toBeUndefined();
+    expect(stalled.etaMs).toBeUndefined();
+
+    // Non-finite unitsPerSec / etaMs from extreme values are omitted.
+    tracker.reset(0, 0);
+    currentMs = 1e-300;
+    const infRate = tracker.update({
+      unitsDone: 1e100,
+      unitsTotal: 1e200
+    });
+    expect(infRate.unitsPerSec).toBeUndefined();
+    expect(infRate.etaMs).toBeUndefined();
+
+    tracker.reset(0, 0);
+    currentMs = 1_000;
+    const infEta = tracker.update({
+      unitsDone: 1e-300,
+      unitsTotal: Number.MAX_VALUE
+    });
+    expect(infEta.unitsPerSec).toBe(1e-300);
+    expect(infEta.etaMs).toBeUndefined();
   });
 });

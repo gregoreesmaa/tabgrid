@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import type { JobRecord, TaskRecord } from '@tabgrid/protocol';
 import {
   formatDuration,
@@ -18,18 +18,48 @@ export interface JobsPanelProps {
   onFetchJobResults: (jobId: string) => Promise<TaskRecord[]>;
 }
 
-function jobBadgeClass(status: JobRecord['status']): string {
+function jobBadgeClasses(status: JobRecord['status']): { pill: string; dot: string } {
   switch (status) {
     case 'completed':
-      return 'badge-success';
+      return {
+        pill: 'border-ok/30 bg-ok/10 text-ok',
+        dot: 'bg-ok'
+      };
     case 'running':
-      return 'badge-accent';
+      return {
+        pill: 'border-accent/35 bg-accent/10 text-accent',
+        dot: 'bg-accent animate-pulse'
+      };
     case 'failed':
-      return 'badge-danger';
+      return {
+        pill: 'border-err/30 bg-err/10 text-err',
+        dot: 'bg-err'
+      };
     case 'cancelled':
-      return 'badge-warning';
+      return {
+        pill: 'border-warn/30 bg-warn/10 text-warn',
+        dot: 'bg-warn'
+      };
     default:
-      return 'badge-muted';
+      return {
+        pill: 'border-border bg-elevated text-muted',
+        dot: 'bg-dim'
+      };
+  }
+}
+
+function progressFillClass(status: JobRecord['status']): string {
+  switch (status) {
+    case 'completed':
+      return 'bg-ok';
+    case 'running':
+      return 'bg-gradient-to-r from-accent-strong via-accent to-secondary';
+    case 'failed':
+      return 'bg-err';
+    case 'cancelled':
+      return 'bg-warn';
+    default:
+      return 'bg-dim';
   }
 }
 
@@ -135,7 +165,7 @@ function downloadBlob(filename: string, content: string, mimeType: string): void
     if (typeof URL.revokeObjectURL === 'function') {
       URL.revokeObjectURL(objectUrl);
     }
-  }, 1000);
+  }, 10_000);
 }
 
 function safeFileStem(jobId: string): string {
@@ -216,13 +246,23 @@ function compactResult(result: unknown): unknown {
   return result;
 }
 
+const GHOST_BTN =
+  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50';
+
+const GHOST_DANGER_BTN =
+  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-err/25 bg-transparent px-3 py-1.5 text-xs font-medium text-err transition-colors hover:border-err/50 hover:bg-err/10 disabled:cursor-not-allowed disabled:opacity-50';
+
+const PRIMARY_BTN =
+  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-accent-strong px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-accent light:text-white disabled:cursor-not-allowed disabled:opacity-50';
+
 export function JobsPanel(props: JobsPanelProps) {
   const [expandedJobId, setExpandedJobId] = createSignal<string | null>(null);
   const [loadingResultsId, setLoadingResultsId] = createSignal<string | null>(null);
   const [resultsMap, setResultsMap] = createSignal<Record<string, TaskRecord[]>>({});
-  const [resultsError, setResultsError] = createSignal<string | null>(null);
+  const [resultsErrorMap, setResultsErrorMap] = createSignal<Record<string, string | null>>({});
   const [copiedJobId, setCopiedJobId] = createSignal<string | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
+  const resultsRequestSeq = new Map<string, number>();
   let copiedResetTimer: ReturnType<typeof setTimeout> | undefined;
 
   onCleanup(() => {
@@ -231,14 +271,56 @@ export function JobsPanel(props: JobsPanelProps) {
     }
   });
 
-  createEffect(() => {
-    const hasRunningProgress = props.jobs.some(
+  const hasRunning = createMemo(() =>
+    props.jobs.some(
       (job) =>
         job.status === 'running' &&
         job.completedTasks > 0 &&
         job.totalTasks > job.completedTasks
-    );
-    if (!hasRunningProgress) {
+    )
+  );
+
+  createEffect(() => {
+    const liveIds = new Set(props.jobs.map((job) => job.id));
+    setResultsMap((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((key) => liveIds.has(key))) {
+        return prev;
+      }
+      const next: Record<string, TaskRecord[]> = {};
+      for (const key of keys) {
+        if (liveIds.has(key)) {
+          next[key] = prev[key]!;
+        }
+      }
+      return next;
+    });
+    setResultsErrorMap((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((key) => liveIds.has(key))) {
+        return prev;
+      }
+      const next: Record<string, string | null> = {};
+      for (const key of keys) {
+        if (liveIds.has(key)) {
+          next[key] = prev[key] ?? null;
+        }
+      }
+      return next;
+    });
+    for (const key of resultsRequestSeq.keys()) {
+      if (!liveIds.has(key)) {
+        resultsRequestSeq.delete(key);
+      }
+    }
+    const expanded = expandedJobId();
+    if (expanded !== null && !liveIds.has(expanded)) {
+      setExpandedJobId(null);
+    }
+  });
+
+  createEffect(() => {
+    if (!hasRunning()) {
       return;
     }
     const timer = setInterval(() => {
@@ -298,33 +380,46 @@ export function JobsPanel(props: JobsPanelProps) {
     }
 
     setExpandedJobId(jobId);
-    setResultsError(null);
+    setResultsErrorMap((prev) => ({ ...prev, [jobId]: null }));
     setLoadingResultsId(jobId);
+    const reqId = (resultsRequestSeq.get(jobId) ?? 0) + 1;
+    resultsRequestSeq.set(jobId, reqId);
     try {
       const tasks = await props.onFetchJobResults(jobId);
-      setResultsMap((prev) => ({ ...prev, [jobId]: tasks }));
+      if (resultsRequestSeq.get(jobId) === reqId) {
+        setResultsMap((prev) => ({ ...prev, [jobId]: tasks }));
+      }
     } catch (error) {
-      setResultsError(
-        error instanceof Error ? error.message : 'Failed to load job results'
-      );
+      if (resultsRequestSeq.get(jobId) === reqId) {
+        setResultsErrorMap((prev) => ({
+          ...prev,
+          [jobId]:
+            error instanceof Error ? error.message : 'Failed to load job results'
+        }));
+      }
     } finally {
-      setLoadingResultsId(null);
+      if (resultsRequestSeq.get(jobId) === reqId) {
+        setLoadingResultsId((curr) => (curr === jobId ? null : curr));
+      }
     }
   }
 
   return (
-    <section class="panel" aria-label="Jobs and Queue">
-      <div class="panel-header">
-        <div>
-          <h2 class="panel-title">Jobs &amp; Queue</h2>
-          <p class="panel-subtitle">
-            Monitor distributed job progress, launch built-in demos, or enqueue arbitrary JSON tasks.
+    <section
+      class="flex flex-col gap-5 rounded-2xl border border-border bg-surface/85 p-5 shadow-lg backdrop-blur-sm animate-panel-in"
+      aria-label="Jobs and Queue"
+    >
+      <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div class="min-w-0">
+          <h2 class="text-lg font-semibold tracking-tight text-ink">Jobs &amp; Queue</h2>
+          <p class="mt-0.5 text-sm text-muted">
+            Track distributed jobs, run quick demos, or enqueue a custom JSON spec.
           </p>
         </div>
-        <div class="hero-actions">
+        <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            class="btn btn-primary"
+            class={GHOST_BTN}
             disabled={props.busyAction}
             onClick={() => props.onLaunchDemo('mandelbrot')}
           >
@@ -332,7 +427,7 @@ export function JobsPanel(props: JobsPanelProps) {
           </button>
           <button
             type="button"
-            class="btn"
+            class={GHOST_BTN}
             disabled={props.busyAction}
             onClick={() => props.onLaunchDemo('matmul')}
           >
@@ -340,7 +435,7 @@ export function JobsPanel(props: JobsPanelProps) {
           </button>
           <button
             type="button"
-            class="btn"
+            class={PRIMARY_BTN}
             disabled={props.busyAction}
             onClick={() => props.onOpenEnqueueModal()}
           >
@@ -352,13 +447,15 @@ export function JobsPanel(props: JobsPanelProps) {
       <Show
         when={props.jobs.length > 0}
         fallback={
-          <div class="empty-state">
-            No jobs queued yet. Click <strong>Launch Mandelbrot Demo</strong> to dispatch a
-            multi-tile Mandelbrot mosaic across connected devices.
+          <div class="rounded-xl border border-dashed border-border-strong bg-subtle/50 px-6 py-10 text-center text-sm text-muted">
+            No jobs queued yet. Click{' '}
+            <strong class="font-medium text-ink">Enqueue JSON Job</strong> or{' '}
+            <strong class="font-medium text-ink">Launch Mandelbrot Demo</strong> to dispatch
+            tasks across connected devices.
           </div>
         }
       >
-        <div class="stack-md">
+        <div class="flex flex-col gap-3">
           <For each={props.jobs}>
             {(job) => {
               const progress = () => getJobProgress(job);
@@ -369,33 +466,34 @@ export function JobsPanel(props: JobsPanelProps) {
               const isCopied = () => copiedJobId() === job.id;
               const duration = () => jobDurationMs(job, nowMs());
               const eta = () => computeJobRateEta(job, nowMs());
+              const badge = () => jobBadgeClasses(job.status);
 
               return (
-                <article class="job-card" data-job-id={job.id} data-status={job.status}>
-                  <div class="job-card-top">
-                    <div>
-                      <div
-                        style={{
-                          display: 'flex',
-                          'align-items': 'center',
-                          gap: '8px',
-                          'flex-wrap': 'wrap'
-                        }}
-                      >
-                        <h3 class="job-title">{job.name}</h3>
-                        <span class={`badge ${jobBadgeClass(job.status)}`}>
-                          <span class="status-dot" />
+                <article
+                  class="flex flex-col gap-3 rounded-xl border border-border bg-surface p-4 transition-colors hover:border-border-strong"
+                  data-job-id={job.id}
+                  data-status={job.status}
+                >
+                  <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <h3 class="truncate text-sm font-semibold text-ink">{job.name}</h3>
+                        <span
+                          class={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${badge().pill}`}
+                        >
+                          <span class={`h-1.5 w-1.5 rounded-full ${badge().dot}`} />
                           {job.status}
                         </span>
                       </div>
                       <Show when={job.description}>
-                        <p class="panel-subtitle">{job.description}</p>
+                        <p class="mt-1 line-clamp-1 text-xs text-muted">{job.description}</p>
                       </Show>
                     </div>
-                    <div class="job-actions">
+
+                    <div class="flex shrink-0 items-center gap-1.5">
                       <button
                         type="button"
-                        class="btn btn-sm"
+                        class={GHOST_BTN}
                         aria-expanded={isExpanded()}
                         onClick={() => void toggleResults(job.id)}
                       >
@@ -404,7 +502,7 @@ export function JobsPanel(props: JobsPanelProps) {
                       <Show when={canCancel()}>
                         <button
                           type="button"
-                          class="btn btn-danger btn-sm"
+                          class={GHOST_DANGER_BTN}
                           disabled={props.busyAction}
                           onClick={() => props.onCancelJob(job.id)}
                         >
@@ -414,42 +512,9 @@ export function JobsPanel(props: JobsPanelProps) {
                     </div>
                   </div>
 
-                  <div>
+                  <div class="flex flex-col gap-1.5">
                     <div
-                      style={{
-                        display: 'flex',
-                        'justify-content': 'space-between',
-                        'font-size': '0.82rem',
-                        'margin-bottom': '6px',
-                        gap: '8px',
-                        'flex-wrap': 'wrap'
-                      }}
-                    >
-                      <span class="mono">
-                        {job.completedTasks} / {job.totalTasks} tasks complete
-                      </span>
-                      <span class="mono" style={{ display: 'inline-flex', 'align-items': 'center', gap: '10px', 'flex-wrap': 'wrap' }}>
-                        <Show when={eta()}>
-                          {(info) => (
-                            <span
-                              class="badge badge-accent mono tg-job-eta"
-                              title={info().title}
-                              style={{ 'font-size': '0.72rem', padding: '2px 7px' }}
-                            >
-                              {info().label}
-                            </span>
-                          )}
-                        </Show>
-                        <Show when={duration() !== undefined}>
-                          <span style={{ color: 'var(--text-muted)' }}>
-                            Duration: {formatDuration(duration())}
-                          </span>
-                        </Show>
-                        <strong>{formatPercent(progress())}</strong>
-                      </span>
-                    </div>
-                    <div
-                      class="progress-track"
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-elevated"
                       role="progressbar"
                       aria-label={`${job.name} progress`}
                       aria-valuemin={0}
@@ -457,138 +522,162 @@ export function JobsPanel(props: JobsPanelProps) {
                       aria-valuenow={pct()}
                     >
                       <div
-                        class={`progress-fill ${job.status === 'running' ? 'progress-fill-animated' : ''}`}
-                        style={{
-                          width: `${pct()}%`,
-                          transition: 'width 260ms cubic-bezier(0.22, 1, 0.36, 1)'
-                        }}
+                        class={`h-full rounded-full transition-[width] duration-300 ease-out ${progressFillClass(job.status)}`}
+                        style={{ width: `${pct()}%` }}
                       />
+                    </div>
+
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div class="flex flex-wrap items-center gap-2.5 font-mono text-muted">
+                        <span>
+                          {job.completedTasks} / {job.totalTasks} tasks complete
+                        </span>
+                        <Show when={eta()}>
+                          {(info) => (
+                            <span
+                              class="tg-job-eta inline-flex items-center rounded-md border border-accent/25 bg-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-accent"
+                              title={info().title}
+                            >
+                              {info().label}
+                            </span>
+                          )}
+                        </Show>
+                      </div>
+
+                      <div class="flex items-center gap-2.5">
+                        <button
+                          type="button"
+                          class={`tg-job-id-pill inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                            isCopied()
+                              ? 'is-copied border-ok/35 bg-ok/10 text-ok'
+                              : 'border-border bg-subtle text-dim hover:border-border-strong hover:text-muted'
+                          }`}
+                          title={isCopied() ? 'Copied to clipboard' : `Copy job ID: ${job.id}`}
+                          aria-label={isCopied() ? `Copied job ID ${job.id}` : `Copy job ID ${job.id}`}
+                          onClick={() => void copyJobId(job.id)}
+                        >
+                          <Show
+                            when={isCopied()}
+                            fallback={
+                              <svg
+                                width="11"
+                                height="11"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="2"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                                aria-hidden="true"
+                              >
+                                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                              </svg>
+                            }
+                          >
+                            <svg
+                              width="11"
+                              height="11"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              stroke-width="2.5"
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              aria-hidden="true"
+                            >
+                              <polyline points="20 6 9 17 4 12" />
+                            </svg>
+                          </Show>
+                          <span>{isCopied() ? 'Copied' : `ID: ${job.id.slice(0, 12)}`}</span>
+                        </button>
+                        <strong class="font-mono text-xs font-semibold text-ink">
+                          {formatPercent(progress())}
+                        </strong>
+                      </div>
                     </div>
                   </div>
 
-                  <div class="job-meta" style={{ gap: '8px' }}>
-                    <button
-                      type="button"
-                      class={`badge mono tg-job-id-pill${isCopied() ? ' badge-success is-copied' : ' badge-muted'}`}
-                      title={isCopied() ? 'Copied to clipboard' : `Copy job ID: ${job.id}`}
-                      aria-label={isCopied() ? `Copied job ID ${job.id}` : `Copy job ID ${job.id}`}
-                      onClick={() => void copyJobId(job.id)}
-                      style={{
-                        cursor: 'pointer',
-                        display: 'inline-flex',
-                        'align-items': 'center',
-                        gap: '5px',
-                        'font-family': 'var(--font-mono)'
-                      }}
-                    >
-                      <Show
-                        when={isCopied()}
-                        fallback={
-                          <svg
-                            width="11"
-                            height="11"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            aria-hidden="true"
-                          >
-                            <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                          </svg>
-                        }
-                      >
-                        <svg
-                          width="11"
-                          height="11"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2.5"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          aria-hidden="true"
-                        >
-                          <polyline points="20 6 9 17 4 12" />
-                        </svg>
-                      </Show>
-                      <span>{isCopied() ? 'Copied' : `ID: ${job.id.slice(0, 12)}`}</span>
-                    </button>
-                    <span class="badge badge-muted mono">
-                      Pending: {job.pendingTasks}
-                    </span>
-                    <span
-                      class={`badge ${job.leasedTasks > 0 ? 'badge-accent' : 'badge-muted'} mono`}
-                    >
-                      Leased: {job.leasedTasks}
-                    </span>
-                    <span
-                      class={`badge ${job.completedTasks > 0 ? 'badge-success' : 'badge-muted'} mono`}
-                    >
-                      Done: {job.completedTasks}
-                    </span>
-                    <span
-                      class={`badge ${job.failedTasks > 0 ? 'badge-danger' : 'badge-muted'} mono`}
-                    >
-                      Failed: {job.failedTasks}
-                    </span>
-                    <Show when={job.cancelledTasks > 0}>
-                      <span class="badge badge-warning mono">
-                        Cancelled: {job.cancelledTasks}
-                      </span>
-                    </Show>
-                    <span class="badge badge-muted">
-                      Created {formatRelativeTime(job.createdAt)}
-                    </span>
-                  </div>
-
                   <Show when={isExpanded()}>
-                    <div
-                      class="results-drawer stack-md"
-                      style={{
-                        'margin-top': '4px',
-                        'padding-top': '12px',
-                        'border-top': '1px solid var(--border)'
-                      }}
-                    >
+                    <div class="mt-1 flex flex-col gap-3 border-t border-border pt-3.5 animate-panel-in">
+                      <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted">
+                        <span class="rounded-md border border-border bg-subtle px-2 py-0.5">
+                          Pending: {job.pendingTasks}
+                        </span>
+                        <span
+                          class={`rounded-md border px-2 py-0.5 ${
+                            job.leasedTasks > 0
+                              ? 'border-accent/30 bg-accent/10 text-accent'
+                              : 'border-border bg-subtle'
+                          }`}
+                        >
+                          Leased: {job.leasedTasks}
+                        </span>
+                        <span
+                          class={`rounded-md border px-2 py-0.5 ${
+                            job.completedTasks > 0
+                              ? 'border-ok/30 bg-ok/10 text-ok'
+                              : 'border-border bg-subtle'
+                          }`}
+                        >
+                          Done: {job.completedTasks}
+                        </span>
+                        <span
+                          class={`rounded-md border px-2 py-0.5 ${
+                            job.failedTasks > 0
+                              ? 'border-err/30 bg-err/10 text-err'
+                              : 'border-border bg-subtle'
+                          }`}
+                        >
+                          Failed: {job.failedTasks}
+                        </span>
+                        <Show when={job.cancelledTasks > 0}>
+                          <span class="rounded-md border border-warn/30 bg-warn/10 px-2 py-0.5 text-warn">
+                            Cancelled: {job.cancelledTasks}
+                          </span>
+                        </Show>
+                        <Show when={duration() !== undefined}>
+                          <span class="rounded-md border border-border bg-subtle px-2 py-0.5 text-dim">
+                            Duration: {formatDuration(duration())}
+                          </span>
+                        </Show>
+                        <span class="rounded-md border border-border bg-subtle px-2 py-0.5 font-sans text-dim">
+                          Created {formatRelativeTime(job.createdAt)}
+                        </span>
+                      </div>
+
                       <Show when={loadingResultsId() === job.id}>
-                        <div class="job-meta">Loading task results...</div>
-                      </Show>
-                      <Show when={resultsError()}>
-                        <div class="alert alert-danger" role="alert">
-                          {resultsError()}
+                        <div class="flex items-center gap-2 text-xs text-muted">
+                          <span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-border-strong border-t-accent" />
+                          Loading task results...
                         </div>
                       </Show>
+
+                      <Show when={resultsErrorMap()[job.id]}>
+                        <div
+                          class="rounded-lg border border-err/30 bg-err/10 px-3 py-2 text-xs text-err"
+                          role="alert"
+                        >
+                          {resultsErrorMap()[job.id]}
+                        </div>
+                      </Show>
+
                       <Show when={resultsMap()[job.id]}>
                         {(tasks) => {
-                          const mosaic = () => extractMandelbrotMosaic(tasks());
+                          const mosaic = createMemo(() => extractMandelbrotMosaic(tasks()));
+                          const checkpointedTasks = createMemo(() =>
+                            tasks().filter((t) => Boolean(t.checkpoint || t.resumedFromCheckpoint))
+                          );
                           return (
                             <>
-                              <div
-                                class="tg-results-toolbar"
-                                style={{
-                                  display: 'flex',
-                                  'align-items': 'center',
-                                  'justify-content': 'space-between',
-                                  gap: '8px',
-                                  'flex-wrap': 'wrap'
-                                }}
-                              >
-                                <span
-                                  class="mono"
-                                  style={{
-                                    'font-size': '0.76rem',
-                                    color: 'var(--text-muted)'
-                                  }}
-                                >
+                              <div class="tg-results-toolbar flex flex-wrap items-center justify-between gap-2">
+                                <span class="font-mono text-xs text-dim">
                                   {tasks().length} {tasks().length === 1 ? 'task result' : 'task results'}
                                 </span>
-                                <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                                <div class="flex flex-wrap items-center gap-1.5">
                                   <button
                                     type="button"
-                                    class="btn btn-sm tg-download-json-btn"
+                                    class={`tg-download-json-btn ${GHOST_BTN}`}
                                     disabled={tasks().length === 0}
                                     onClick={() => handleDownloadJson(job.id, tasks())}
                                   >
@@ -596,7 +685,7 @@ export function JobsPanel(props: JobsPanelProps) {
                                   </button>
                                   <button
                                     type="button"
-                                    class="btn btn-sm tg-download-ndjson-btn"
+                                    class={`tg-download-ndjson-btn ${GHOST_BTN}`}
                                     disabled={tasks().length === 0}
                                     onClick={() => handleDownloadNdjson(job.id, tasks())}
                                   >
@@ -604,8 +693,44 @@ export function JobsPanel(props: JobsPanelProps) {
                                   </button>
                                 </div>
                               </div>
+
+                              <Show when={checkpointedTasks().length > 0}>
+                                <div class="tg-task-checkpoints flex flex-col gap-1.5">
+                                  <For each={checkpointedTasks()}>
+                                    {(task) => (
+                                      <div
+                                        class="tg-task-checkpoint-row flex flex-wrap items-center gap-2 rounded-lg border border-border bg-subtle px-3 py-1.5 text-xs"
+                                        data-task-id={task.id}
+                                      >
+                                        <span class="font-mono font-semibold text-ink">
+                                          {task.key}
+                                        </span>
+                                        <span class="rounded-md border border-border bg-elevated px-1.5 py-0.5 text-[11px] text-muted">
+                                          {task.status}
+                                        </span>
+                                        <Show when={task.checkpoint}>
+                                          {(ckpt) => (
+                                            <span
+                                              class="tg-checkpoint-badge rounded-md border border-accent/30 bg-accent/10 px-2 py-0.5 font-mono text-[11px] font-medium text-accent"
+                                              title={ckpt().stage || ckpt().message || undefined}
+                                            >
+                                              ckpt #{ckpt().seq} · {formatPercent(ckpt().progress)}
+                                            </span>
+                                          )}
+                                        </Show>
+                                        <Show when={task.resumedFromCheckpoint}>
+                                          <span class="tg-resumed-pill rounded-md border border-ok/30 bg-ok/10 px-2 py-0.5 text-[11px] font-medium text-ok">
+                                            resumed
+                                          </span>
+                                        </Show>
+                                      </div>
+                                    )}
+                                  </For>
+                                </div>
+                              </Show>
+
                               <Show when={mosaic().tiles.length > 0}>
-                                <div class="mosaic-wrap">
+                                <div class="rounded-xl border border-border bg-subtle/70 p-3">
                                   <MandelbrotMosaic
                                     tiles={mosaic().tiles}
                                     tilesX={mosaic().tilesX}
@@ -613,7 +738,8 @@ export function JobsPanel(props: JobsPanelProps) {
                                   />
                                 </div>
                               </Show>
-                              <pre class="results-preview">
+
+                              <pre class="max-h-96 overflow-auto rounded-xl border border-border bg-subtle p-3.5 font-mono text-[11px] leading-relaxed text-muted">
                                 {JSON.stringify(
                                   tasks().map((t) => ({
                                     key: t.key,
@@ -621,6 +747,12 @@ export function JobsPanel(props: JobsPanelProps) {
                                     executor: t.executor,
                                     workerId: t.workerId,
                                     durationMs: t.durationMs,
+                                    ...(t.checkpoint
+                                      ? { checkpointSeq: t.checkpoint.seq }
+                                      : {}),
+                                    ...(t.resumedFromCheckpoint
+                                      ? { resumedFromCheckpoint: true }
+                                      : {}),
                                     result: compactResult(t.result),
                                     error: t.error
                                   })),

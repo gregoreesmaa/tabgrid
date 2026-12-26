@@ -34,8 +34,9 @@ export function formatDuration(ms?: number): string {
   if (ms < 60_000) {
     return `${(ms / 1000).toFixed(2)} s`;
   }
-  const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1000);
+  const totalSeconds = Math.round(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
   return `${minutes}m ${seconds}s`;
 }
 
@@ -127,8 +128,20 @@ export function buildDemoJobSpec(kind: DemoJobKind = 'mandelbrot', tileCount = 8
     };
   }
 
-  const tilesX = Math.max(1, Math.ceil(Math.sqrt(count)));
-  const tilesY = Math.max(1, Math.ceil(count / tilesX));
+  let tilesX = Math.max(1, Math.ceil(Math.sqrt(count)));
+  let tilesY = Math.max(1, Math.ceil(count / tilesX));
+  if (count <= 4) {
+    tilesX = count === 4 ? 2 : count;
+    tilesY = count === 4 ? 2 : 1;
+  } else {
+    for (let d = Math.floor(Math.sqrt(count)); d >= 2; d -= 1) {
+      if (count % d === 0) {
+        tilesY = d;
+        tilesX = count / d;
+        break;
+      }
+    }
+  }
   const tasks: JobSpec['tasks'] = [];
   for (let tileY = 0; tileY < tilesY && tasks.length < count; tileY += 1) {
     for (let tileX = 0; tileX < tilesX && tasks.length < count; tileX += 1) {

@@ -24,7 +24,69 @@ export type JobStatus =
   | 'failed'
   | 'cancelled';
 
-export type WorkerStatus = 'online' | 'busy' | 'offline';
+export type WorkerStatus = 'online' | 'busy' | 'reconnecting' | 'offline';
+
+export interface RunnerPerformanceTelemetry {
+  sampledAt: number;
+  cpuLoadPct?: number;
+  heapUsedMb?: number;
+  heapTotalMb?: number;
+  activeLanes: number;
+  maxLanes: number;
+  tasksPerMin: number;
+  avgTaskMs: number;
+  p95TaskMs?: number;
+  networkRttMs?: number;
+  connectionState: 'connected' | 'reconnecting' | 'disconnected';
+  batteryLevel?: number;
+  batteryCharging?: boolean;
+}
+
+export interface TaskGoalTelemetry {
+  progress: number;
+  unitsDone?: number;
+  unitsTotal?: number;
+  unitLabel?: string;
+  unitsPerSec?: number;
+  etaMs?: number;
+  stage?: string;
+  message?: string;
+}
+
+export interface TaskCheckpoint {
+  taskId: string;
+  jobId: string;
+  seq: number;
+  progress: number;
+  state: unknown;
+  unitsDone?: number;
+  unitsTotal?: number;
+  stage?: string;
+  message?: string;
+  savedAt: number;
+  workerId: string;
+}
+
+export interface TaskCheckpointSubmission {
+  workerId: string;
+  leaseToken: string;
+  seq: number;
+  progress: number;
+  state: unknown;
+  unitsDone?: number;
+  unitsTotal?: number;
+  stage?: string;
+  message?: string;
+}
+
+export interface WorkerTelemetryRecord {
+  id: number;
+  workerId: string;
+  sampledAt: number;
+  telemetry: RunnerPerformanceTelemetry;
+  goal?: TaskGoalTelemetry;
+  activeTaskId?: string;
+}
 
 export interface DeviceCapabilities {
   /** True when WebGPU adapter acquisition succeeded. */
@@ -119,6 +181,9 @@ export interface TaskRecord {
   leaseExpiresAt?: number;
   progress: number;
   progressMessage?: string;
+  checkpoint?: TaskCheckpoint;
+  goal?: TaskGoalTelemetry;
+  resumedFromCheckpoint?: boolean;
   result?: unknown;
   error?: string;
   createdAt: number;
@@ -169,6 +234,8 @@ export interface WorkerRecord {
   lastHeartbeatAt: number;
   connectedAt: number;
   userAgent?: string;
+  telemetry?: RunnerPerformanceTelemetry;
+  goal?: TaskGoalTelemetry;
 }
 
 export interface LeaseGrant {
@@ -179,6 +246,7 @@ export interface LeaseGrant {
 }
 
 export interface TaskResultSubmission {
+  taskId?: string;
   workerId: string;
   leaseToken: string;
   result: unknown;
@@ -187,6 +255,7 @@ export interface TaskResultSubmission {
 }
 
 export interface TaskFailureSubmission {
+  taskId?: string;
   workerId: string;
   leaseToken: string;
   error: string;
@@ -213,12 +282,61 @@ export interface ClusterStats {
   cancelledTasks: number;
 }
 
+export interface BootFailuresSummary {
+  count: number;
+  lastFailureAt?: number;
+  lastBuildVersion?: string;
+}
+
+export type DiagnosticCategory =
+  | 'boot_failure'
+  | 'render_crash'
+  | 'task_failed'
+  | 'worker_error'
+  | 'connection_lost'
+  | 'connection_recovered'
+  | 'uncaught_exception'
+  | 'http_5xx';
+
+export interface WorkerReloadRequest {
+  workerId?: string;
+  reason?: string;
+}
+
+export interface WorkerReloadResponse {
+  ok: true;
+  workerId?: string;
+  reason?: string;
+  buildVersion: string;
+  deliveredAt: number;
+}
+
 export interface ClusterSnapshot {
   timestamp: number;
+  buildVersion?: string;
+  httpsUrl?: string;
   stats: ClusterStats;
   workers: WorkerRecord[];
   jobs: JobRecord[];
   recentTasks: TaskRecord[];
+}
+
+export interface JobResultEntry {
+  taskId: string;
+  key: string;
+  status: TaskStatus;
+  executor: ExecutorKind;
+  workerId?: string;
+  durationMs?: number;
+  result?: unknown;
+  error?: string;
+  finishedAt?: number;
+}
+
+export interface JobResultsResponse {
+  jobId: string;
+  status: JobStatus;
+  results: JobResultEntry[];
 }
 
 export type GridEvent =
@@ -242,6 +360,30 @@ export type GridEvent =
         workerId: string;
         progress: number;
         message?: string;
+      };
+    }
+  | {
+      type: 'task.checkpointed';
+      timestamp: number;
+      data: {
+        taskId: string;
+        jobId: string;
+        workerId: string;
+        seq: number;
+        progress: number;
+        unitsDone?: number;
+        unitsTotal?: number;
+        stage?: string;
+      };
+    }
+  | {
+      type: 'worker.telemetry';
+      timestamp: number;
+      data: {
+        workerId: string;
+        telemetry: RunnerPerformanceTelemetry;
+        goal?: TaskGoalTelemetry;
+        activeTaskId?: string;
       };
     }
   | {
@@ -269,6 +411,11 @@ export type GridEvent =
       type: 'task.cancelled';
       timestamp: number;
       data: { taskId: string; jobId: string };
+    }
+  | {
+      type: 'worker.reload';
+      timestamp: number;
+      data: { workerId?: string; reason?: string; buildVersion?: string };
     }
   | { type: 'heartbeat'; timestamp: number; data: { ok: true } };
 
@@ -363,4 +510,5 @@ export interface MetricsSnapshot {
   executors: ExecutorMetrics[];
   timeline: TimelineBucket[];
   recent: ExecutionRecord[];
+  bootFailures?: BootFailuresSummary;
 }

@@ -41,7 +41,12 @@ function scoreField(text: string, query: string): number {
   if (subIndex !== -1) {
     const prev = subIndex === 0 ? '' : (haystack[subIndex - 1] ?? '');
     const atWordStart = subIndex === 0 || /[\s\-_/&]/.test(prev);
-    return 600 + (atWordStart ? 200 : 0) - Math.min(subIndex * 2, 120) - Math.min(haystack.length, 60);
+    return (
+      600 +
+      (atWordStart ? 200 : 0) -
+      Math.min(subIndex * 2, 120) -
+      Math.min(haystack.length, 60)
+    );
   }
 
   // Ordered subsequence fuzzy match
@@ -135,6 +140,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [activeIndex, setActiveIndex] = createSignal(0);
 
   let inputRef: HTMLInputElement | undefined;
+  let dialogRef: HTMLDivElement | undefined;
   let ranCommand = false;
   const optionRefs = new Map<string, HTMLElement>();
 
@@ -236,9 +242,10 @@ export function CommandPalette(props: CommandPaletteProps) {
     });
   });
 
-  // Clamp activeIndex if the filtered command list shrinks dynamically.
+  // Clamp activeIndex and prune unmounted optionRefs when the filtered list changes.
   createEffect(() => {
-    const len = filtered().length;
+    const items = filtered();
+    const len = items.length;
     if (len === 0) {
       if (activeIndex() !== 0) {
         setActiveIndex(0);
@@ -246,9 +253,55 @@ export function CommandPalette(props: CommandPaletteProps) {
     } else if (activeIndex() >= len) {
       setActiveIndex(len - 1);
     }
+    const activeIds = new Set(items.map((cmd) => cmd.id));
+    for (const id of optionRefs.keys()) {
+      if (!activeIds.has(id)) {
+        optionRefs.delete(id);
+      }
+    }
   });
 
+  function trapTabFocus(event: KeyboardEvent) {
+    if (!dialogRef) {
+      return;
+    }
+    const focusables = Array.from(
+      dialogRef.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter(
+      (el) =>
+        !el.hasAttribute('disabled') &&
+        !el.closest('[hidden]') &&
+        el.getAttribute('aria-hidden') !== 'true' &&
+        el.style.display !== 'none'
+    );
+    if (focusables.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = focusables[0]!;
+    const last = focusables[focusables.length - 1]!;
+    const active = document.activeElement as HTMLElement | null;
+    if (event.shiftKey) {
+      if (!active || !dialogRef.contains(active) || active === first) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (!active || !dialogRef.contains(active) || active === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
   function handleKeyDown(event: KeyboardEvent) {
+    if (event.isComposing) {
+      return;
+    }
+    if (event.key === 'Tab') {
+      trapTabFocus(event);
+      return;
+    }
     const list = filtered();
     if (event.key === 'Escape') {
       event.preventDefault();
@@ -288,11 +341,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   return (
     <Show when={props.open}>
       <div
-        class="modal-backdrop tg-palette-backdrop"
-        style={{
-          'align-items': 'start',
-          'padding-top': 'clamp(48px, 12vh, 120px)'
-        }}
+        class="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[clamp(3rem,12vh,7.5rem)] backdrop-blur-sm"
         onClick={(e) => {
           if (e.target === e.currentTarget) {
             props.onClose();
@@ -300,38 +349,16 @@ export function CommandPalette(props: CommandPaletteProps) {
         }}
       >
         <div
-          class="tg-palette"
+          ref={dialogRef}
+          class="flex max-h-[min(72dvh,560px)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border-strong bg-surface shadow-2xl animate-panel-in"
           role="dialog"
           aria-modal="true"
           aria-label="Command palette"
           onKeyDown={handleKeyDown}
-          style={{
-            width: 'min(620px, 100%)',
-            'max-height': 'min(72dvh, 560px)',
-            display: 'flex',
-            'flex-direction': 'column',
-            overflow: 'hidden',
-            background: 'var(--bg-surface)',
-            border: '1px solid var(--border-strong)',
-            'border-radius': 'var(--radius-lg)',
-            'box-shadow': 'var(--shadow-lg)',
-            animation: 'tg-modal-in var(--dur-base) var(--ease-out-expo) both'
-          }}
         >
-          <div
-            class="tg-palette-search"
-            style={{
-              display: 'flex',
-              'align-items': 'center',
-              gap: '10px',
-              padding: '12px 16px',
-              'border-bottom': '1px solid var(--border-subtle)',
-              background: 'var(--bg-elevated)'
-            }}
-          >
+          <div class="flex items-center gap-2.5 border-b border-border bg-elevated/80 px-4 py-3">
             <svg
-              width="16"
-              height="16"
+              class="h-4 w-4 shrink-0 text-dim"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -339,7 +366,6 @@ export function CommandPalette(props: CommandPaletteProps) {
               stroke-linecap="round"
               stroke-linejoin="round"
               aria-hidden="true"
-              style={{ color: 'var(--text-dim)', 'flex-shrink': '0' }}
             >
               <circle cx="11" cy="11" r="8" />
               <line x1="21" y1="21" x2="16.65" y2="16.65" />
@@ -347,7 +373,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             <input
               ref={inputRef}
               type="text"
-              class="tg-palette-input"
+              class="min-w-0 flex-1 bg-transparent py-0.5 text-base sm:text-sm text-ink placeholder:text-dim focus:outline-none"
               role="combobox"
               aria-expanded="true"
               aria-controls="tg-palette-listbox"
@@ -362,66 +388,30 @@ export function CommandPalette(props: CommandPaletteProps) {
                 setQuery(e.currentTarget.value);
                 setActiveIndex(0);
               }}
-              style={{
-                flex: '1',
-                'min-width': '0',
-                border: '0',
-                outline: 'none',
-                background: 'transparent',
-                color: 'var(--text-primary)',
-                'font-size': 'var(--text-md)',
-                'line-height': '1.4',
-                padding: '4px 0'
-              }}
             />
             <button
               type="button"
-              class="btn btn-sm"
+              class="inline-flex items-center rounded-md border border-border-strong bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted transition-colors hover:text-ink cursor-pointer"
               aria-label="Close command palette"
               onClick={() => props.onClose()}
-              style={{
-                padding: '2px 7px',
-                'min-height': '24px',
-                'font-size': 'var(--text-xs)',
-                color: 'var(--text-muted)'
-              }}
             >
-              <kbd class="tg-kbd">Esc</kbd>
+              <kbd>Esc</kbd>
             </button>
           </div>
 
           <div
             id="tg-palette-listbox"
-            class="tg-palette-list"
+            class="flex flex-1 flex-col gap-2 overflow-y-auto p-2"
             role="listbox"
             aria-label="Commands"
-            style={{
-              flex: '1',
-              'overflow-y': 'auto',
-              padding: '8px',
-              display: 'flex',
-              'flex-direction': 'column',
-              gap: '6px'
-            }}
           >
             <Show
               when={filtered().length > 0}
               fallback={
-                <div
-                  class="tg-palette-empty"
-                  role="status"
-                  style={{
-                    padding: '32px 16px',
-                    'text-align': 'center',
-                    color: 'var(--text-muted)',
-                    'font-size': 'var(--text-sm)'
-                  }}
-                >
-                  <div style={{ 'font-weight': '600', color: 'var(--text-primary)' }}>
-                    No matching commands
-                  </div>
+                <div class="px-4 py-10 text-center text-sm text-muted" role="status">
+                  <div class="font-medium text-ink">No matching commands</div>
                   <Show when={query().trim()}>
-                    <div style={{ 'margin-top': '4px', color: 'var(--text-dim)' }}>
+                    <div class="mt-1 text-xs text-dim">
                       No commands match &ldquo;{query().trim()}&rdquo;
                     </div>
                   </Show>
@@ -432,18 +422,10 @@ export function CommandPalette(props: CommandPaletteProps) {
                 {(section) => {
                   const headerId = groupHeaderId(section.group);
                   return (
-                    <div class="tg-palette-group" role="group" aria-labelledby={headerId}>
+                    <div role="group" aria-labelledby={headerId}>
                       <div
                         id={headerId}
-                        class="tg-palette-group-label"
-                        style={{
-                          padding: '6px 10px 4px',
-                          'font-size': '0.68rem',
-                          'font-weight': '700',
-                          'text-transform': 'uppercase',
-                          'letter-spacing': '0.08em',
-                          color: 'var(--text-dim)'
-                        }}
+                        class="px-2.5 pt-1.5 pb-1 text-[10px] font-semibold tracking-wider text-dim uppercase"
                       >
                         {section.group}
                       </div>
@@ -458,60 +440,24 @@ export function CommandPalette(props: CommandPaletteProps) {
                               id={`tg-palette-opt-${entry.command.id}`}
                               role="option"
                               aria-selected={isSelected()}
-                              class={`tg-palette-item${isSelected() ? ' is-selected' : ''}`}
+                              class={`flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2 transition-colors ${
+                                isSelected()
+                                  ? 'border-accent/35 bg-accent/12 text-ink'
+                                  : 'border-transparent text-muted hover:bg-elevated/60'
+                              }`}
                               onMouseEnter={() => setActiveIndex(entry.flatIndex)}
                               onClick={() => executeCommand(entry.command)}
-                              style={{
-                                display: 'flex',
-                                'align-items': 'center',
-                                'justify-content': 'space-between',
-                                gap: '12px',
-                                padding: '9px 12px',
-                                'border-radius': 'var(--radius-sm)',
-                                cursor: 'pointer',
-                                background: isSelected()
-                                  ? 'var(--accent-primary-soft)'
-                                  : 'transparent',
-                                color: isSelected()
-                                  ? 'var(--text-primary)'
-                                  : 'var(--text-muted)',
-                                border: isSelected()
-                                  ? '1px solid var(--accent-primary-border)'
-                                  : '1px solid transparent',
-                                transition:
-                                  'background var(--dur-fast) var(--ease-out-expo), border-color var(--dur-fast) var(--ease-out-expo), color var(--dur-fast) var(--ease-out-expo)'
-                              }}
                             >
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  'flex-direction': 'column',
-                                  'min-width': '0',
-                                  gap: '1px'
-                                }}
-                              >
+                              <div class="flex min-w-0 flex-col gap-0.5">
                                 <span
-                                  style={{
-                                    'font-size': 'var(--text-sm)',
-                                    'font-weight': isSelected() ? '600' : '500',
-                                    color: 'var(--text-primary)',
-                                    overflow: 'hidden',
-                                    'text-overflow': 'ellipsis',
-                                    'white-space': 'nowrap'
-                                  }}
+                                  class={`truncate text-sm text-ink ${
+                                    isSelected() ? 'font-semibold' : 'font-medium'
+                                  }`}
                                 >
                                   {entry.command.label}
                                 </span>
                                 <Show when={entry.command.hint}>
-                                  <span
-                                    style={{
-                                      'font-size': 'var(--text-xs)',
-                                      color: 'var(--text-dim)',
-                                      overflow: 'hidden',
-                                      'text-overflow': 'ellipsis',
-                                      'white-space': 'nowrap'
-                                    }}
-                                  >
+                                  <span class="truncate text-xs text-dim">
                                     {entry.command.hint}
                                   </span>
                                 </Show>
@@ -519,26 +465,9 @@ export function CommandPalette(props: CommandPaletteProps) {
 
                               <Show when={entry.command.shortcut}>
                                 <kbd
-                                  class="tg-kbd"
-                                  style={{
-                                    'flex-shrink': '0',
-                                    display: 'inline-flex',
-                                    'align-items': 'center',
-                                    'justify-content': 'center',
-                                    'min-width': '22px',
-                                    padding: '2px 6px',
-                                    'border-radius': 'var(--radius-xs)',
-                                    border: '1px solid var(--border-strong)',
-                                    background: 'var(--bg-recessed)',
-                                    color: isSelected()
-                                      ? 'var(--accent-primary)'
-                                      : 'var(--text-dim)',
-                                    'font-family': 'var(--font-mono)',
-                                    'font-size': '0.68rem',
-                                    'font-weight': '600',
-                                    'line-height': '1.2',
-                                    'box-shadow': '0 1px 0 var(--border-subtle)'
-                                  }}
+                                  class={`inline-flex min-w-[22px] shrink-0 items-center justify-center rounded-md border border-border-strong bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-tight shadow-xs ${
+                                    isSelected() ? 'text-accent' : 'text-dim'
+                                  }`}
                                 >
                                   {entry.command.shortcut}
                                 </kbd>
@@ -554,72 +483,28 @@ export function CommandPalette(props: CommandPaletteProps) {
             </Show>
           </div>
 
-          <div
-            class="tg-palette-footer"
-            style={{
-              display: 'flex',
-              'flex-wrap': 'wrap',
-              'align-items': 'center',
-              'justify-content': 'space-between',
-              gap: '10px',
-              padding: '8px 14px',
-              'border-top': '1px solid var(--border-subtle)',
-              background: 'var(--bg-recessed)',
-              'font-size': 'var(--text-xs)',
-              color: 'var(--text-dim)'
-            }}
-          >
-            <div style={{ display: 'flex', 'align-items': 'center', gap: '12px' }}>
-              <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '5px' }}>
-                <kbd
-                  class="tg-kbd"
-                  style={{
-                    padding: '1px 5px',
-                    'border-radius': 'var(--radius-xs)',
-                    border: '1px solid var(--border-subtle)',
-                    background: 'var(--bg-surface)',
-                    'font-family': 'var(--font-mono)',
-                    'font-size': '0.66rem'
-                  }}
-                >
+          <div class="flex flex-wrap items-center justify-between gap-2.5 border-t border-border bg-subtle/80 px-4 py-2 text-[11px] text-dim">
+            <div class="flex items-center gap-3">
+              <span class="inline-flex items-center gap-1.5">
+                <kbd class="inline-flex items-center rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted">
                   ↑↓
                 </kbd>
-                Navigate
+                <span>Navigate</span>
               </span>
-              <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '5px' }}>
-                <kbd
-                  class="tg-kbd"
-                  style={{
-                    padding: '1px 5px',
-                    'border-radius': 'var(--radius-xs)',
-                    border: '1px solid var(--border-subtle)',
-                    background: 'var(--bg-surface)',
-                    'font-family': 'var(--font-mono)',
-                    'font-size': '0.66rem'
-                  }}
-                >
+              <span class="inline-flex items-center gap-1.5">
+                <kbd class="inline-flex items-center rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted">
                   ↵
                 </kbd>
-                Run
+                <span>Run</span>
               </span>
-              <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '5px' }}>
-                <kbd
-                  class="tg-kbd"
-                  style={{
-                    padding: '1px 5px',
-                    'border-radius': 'var(--radius-xs)',
-                    border: '1px solid var(--border-subtle)',
-                    background: 'var(--bg-surface)',
-                    'font-family': 'var(--font-mono)',
-                    'font-size': '0.66rem'
-                  }}
-                >
+              <span class="inline-flex items-center gap-1.5">
+                <kbd class="inline-flex items-center rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted">
                   Esc
                 </kbd>
-                Close
+                <span>Close</span>
               </span>
             </div>
-            <span class="mono" style={{ color: 'var(--text-dim)' }}>
+            <span class="font-mono text-dim">
               {filtered().length} {filtered().length === 1 ? 'command' : 'commands'}
             </span>
           </div>

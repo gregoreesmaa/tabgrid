@@ -1,26 +1,55 @@
-import { Show, createUniqueId } from 'solid-js';
+import { For, Show, createUniqueId } from 'solid-js';
 import type { DeviceCapabilities } from '@tabgrid/protocol';
 import { formatBytes, formatGflops } from '../utils/format';
+import {
+  detectBrowserFamily,
+  getResourceEnableGuidance,
+  type EnableGuidance,
+  type ResourceId
+} from '../utils/enable_guidance';
 
 export interface HardwareGridProps {
   capabilities: DeviceCapabilities | null;
   probing?: boolean;
   benchmarking?: boolean;
+  httpsUrl?: string | null;
   onRebenchmark?: () => void;
 }
 
-const TABULAR_NUMS = { 'font-variant-numeric': 'tabular-nums' } as const;
-
-const RESOURCE_ACCENTS = {
-  gpu: '#38bdf8',
-  cpu: '#818cf8',
-  ram: '#34d399',
-  disk: '#fbbf24',
-  npu: '#e879f9',
-  flops: '#fb923c'
+const RESOURCE_THEME = {
+  gpu: {
+    topCapable: 'border-t-accent',
+    labelText: 'text-accent',
+    iconClass: 'text-accent'
+  },
+  cpu: {
+    topCapable: 'border-t-secondary',
+    labelText: 'text-secondary',
+    iconClass: 'text-secondary'
+  },
+  ram: {
+    topCapable: 'border-t-ok',
+    labelText: 'text-ok',
+    iconClass: 'text-ok'
+  },
+  disk: {
+    topCapable: 'border-t-warn',
+    labelText: 'text-warn',
+    iconClass: 'text-warn'
+  },
+  npu: {
+    topCapable: 'border-t-npu',
+    labelText: 'text-npu',
+    iconClass: 'text-npu'
+  },
+  flops: {
+    topCapable: 'border-t-flops',
+    labelText: 'text-flops',
+    iconClass: 'text-flops'
+  }
 } as const;
 
-const RESOURCE_HINTS: Record<keyof typeof RESOURCE_ACCENTS, string> = {
+const RESOURCE_HINTS: Record<ResourceId, string> = {
   gpu: 'Routes WebGPU & shader-f16 tasks',
   cpu: 'Parallel WASM SIMD & JS worker lanes',
   ram: 'Enforces minMemoryGb task requirements',
@@ -29,23 +58,19 @@ const RESOURCE_HINTS: Record<keyof typeof RESOURCE_ACCENTS, string> = {
   flops: 'Ranks nodes for minCpuGflops / minGpuGflops'
 };
 
-function RoutingHint(props: { id: string; kind: keyof typeof RESOURCE_ACCENTS }) {
+const PILL_BASE =
+  'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide leading-none whitespace-nowrap';
+const PILL_OK = `${PILL_BASE} border-ok/25 bg-ok/12 text-ok`;
+const PILL_ACCENT = `${PILL_BASE} border-accent/25 bg-accent/12 text-accent`;
+const PILL_MUTED = `${PILL_BASE} border-border bg-subtle/80 text-dim`;
+
+function RoutingHint(props: { id: string; kind: ResourceId }) {
   const text = () => RESOURCE_HINTS[props.kind];
   return (
     <span
       id={props.id}
-      class="tg-hw-tooltip"
+      class="tg-hw-tooltip mt-auto inline-flex items-center gap-1.5 pt-1 text-[11px] leading-tight text-dim"
       title={text()}
-      style={{
-        display: 'inline-flex',
-        'align-items': 'center',
-        gap: '5px',
-        'margin-top': 'auto',
-        'padding-top': '6px',
-        'font-size': '0.72rem',
-        'line-height': '1.3',
-        color: 'var(--text-dim)'
-      }}
     >
       <svg
         width="12"
@@ -57,30 +82,29 @@ function RoutingHint(props: { id: string; kind: keyof typeof RESOURCE_ACCENTS })
         stroke-linecap="round"
         stroke-linejoin="round"
         aria-hidden="true"
-        style={{ 'flex-shrink': '0', opacity: '0.75' }}
+        class="shrink-0 opacity-75"
       >
         <circle cx="8" cy="8" r="6" />
         <path d="M8 7.2v3.6M8 4.8h.01" />
       </svg>
-      <span>{text()}</span>
+      <span class="truncate">{text()}</span>
     </span>
   );
 }
 
-function CardIcon(props: { kind: keyof typeof RESOURCE_ACCENTS }) {
-  const stroke = () => RESOURCE_ACCENTS[props.kind];
+function CardIcon(props: { kind: ResourceId }) {
   return (
     <svg
       width="14"
       height="14"
       viewBox="0 0 16 16"
       fill="none"
-      stroke={stroke()}
+      stroke="currentColor"
       stroke-width="1.6"
       stroke-linecap="round"
       stroke-linejoin="round"
       aria-hidden="true"
-      style={{ 'flex-shrink': '0' }}
+      class={`shrink-0 ${RESOURCE_THEME[props.kind].iconClass}`}
     >
       {props.kind === 'gpu' && (
         <>
@@ -125,8 +149,8 @@ function CardIcon(props: { kind: keyof typeof RESOURCE_ACCENTS }) {
 function RefreshIcon(props: { spinning: boolean }) {
   return (
     <svg
-      width="14"
-      height="14"
+      width="13"
+      height="13"
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
@@ -134,22 +158,39 @@ function RefreshIcon(props: { spinning: boolean }) {
       stroke-linecap="round"
       stroke-linejoin="round"
       aria-hidden="true"
-      class={props.spinning ? 'tg-spin' : undefined}
-      style={{ 'flex-shrink': '0' }}
+      class={props.spinning ? 'shrink-0 animate-spin' : 'shrink-0'}
     >
       <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9L13.5 5.5" />
       <path d="M13.5 2v3.5H10" />
-      <Show when={props.spinning}>
-        <animateTransform
-          attributeName="transform"
-          type="rotate"
-          from="0 8 8"
-          to="360 8 8"
-          dur="0.85s"
-          repeatCount="indefinite"
-        />
-      </Show>
     </svg>
+  );
+}
+
+function EnableGuide(props: { guide: EnableGuidance | null }) {
+  return (
+    <Show when={props.guide}>
+      {(g) => (
+        <details class="tg-enable-guide mt-1 rounded-lg border border-border bg-subtle/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted">
+          <summary class="cursor-pointer select-none font-semibold text-accent hover:text-accent-strong transition-colors">
+            How to enable
+          </summary>
+          <p class="mt-1.5 mb-1 text-ink">{g().summary}</p>
+          <ul class="m-0 flex flex-col gap-0.5 pl-4 list-disc">
+            <For each={g().steps}>{(step) => <li>{step}</li>}</For>
+          </ul>
+          <Show when={g().actionUrl}>
+            {(url) => (
+              <a
+                href={url()}
+                class="inline-flex items-center gap-1.5 mt-2 max-w-full break-all rounded-lg bg-accent/15 px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent/25 transition-colors"
+              >
+                {g().actionLabel ?? `Open ${url()}`} →
+              </a>
+            )}
+          </Show>
+        </details>
+      )}
+    </Show>
   );
 }
 
@@ -160,9 +201,14 @@ function computeBarPercent(value: number, maxValue: number): number {
   return Math.min(100, Math.max(4, (value / maxValue) * 100));
 }
 
+function cardClass(kind: ResourceId, capable: boolean): string {
+  const accentTop = capable ? RESOURCE_THEME[kind].topCapable : 'border-t-border';
+  return `tg-hw-card tg-hw-card--${kind} flex min-w-0 flex-col gap-2 rounded-xl border border-border border-t-2 ${accentTop} bg-elevated/60 p-3.5 transition-colors hover:border-border-strong${capable ? ' hw-capable' : ''}`;
+}
+
 export function HardwareGrid(props: HardwareGridProps) {
   const idPrefix = createUniqueId();
-  const hintId = (kind: keyof typeof RESOURCE_ACCENTS) => `${idPrefix}-hw-tip-${kind}`;
+  const hintId = (kind: ResourceId) => `${idPrefix}-hw-tip-${kind}`;
   const caps = () => props.capabilities;
 
   const isWorking = () => Boolean(props.probing || props.benchmarking);
@@ -195,28 +241,46 @@ export function HardwareGrid(props: HardwareGridProps) {
     };
   };
 
-  const cardStyle = (kind: keyof typeof RESOURCE_ACCENTS, capable: boolean) => ({
-    'border-top': `2px solid ${capable ? RESOURCE_ACCENTS[kind] : 'var(--border)'}`,
-    'min-width': '0'
-  });
+  const guideFor = (
+    resource: ResourceId,
+    capabilities: DeviceCapabilities
+  ): EnableGuidance | null => {
+    const isSecureContext =
+      typeof window !== 'undefined' && typeof window.isSecureContext === 'boolean'
+        ? window.isSecureContext
+        : true;
+    const origin =
+      typeof window !== 'undefined' && window.location ? window.location.origin : undefined;
+    return getResourceEnableGuidance({
+      resource,
+      capabilities,
+      browser: detectBrowserFamily(),
+      isSecureContext,
+      origin,
+      ...(props.httpsUrl !== undefined ? { httpsUrl: props.httpsUrl } : {})
+    });
+  };
 
   return (
-    <section class="panel tg-hw-panel" aria-label="Device Hardware Resources">
-      <div class="panel-header">
-        <div>
-          <h2 class="panel-title">Device Hardware Resources</h2>
-          <p class="panel-subtitle">
+    <section
+      class="tg-hw-panel rounded-2xl border border-border bg-surface/90 p-4 sm:p-5 shadow-[var(--tg-shadow-panel)]"
+      aria-label="Device Hardware Resources"
+    >
+      <div class="mb-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div class="min-w-0">
+          <h2 class="text-sm font-semibold tracking-tight text-ink">Device Hardware Resources</h2>
+          <p class="mt-0.5 text-xs text-muted">
             Automatically probed capabilities exposed to the TabGrid scheduler.
           </p>
         </div>
-        <div class="hero-actions">
+        <div class="flex items-center gap-2">
           <Show when={props.probing}>
-            <span class="badge badge-accent">Probing hardware...</span>
+            <span class={PILL_ACCENT}>Probing hardware...</span>
           </Show>
           <Show when={props.onRebenchmark}>
             <button
               type="button"
-              class="btn btn-sm tg-rebenchmark-btn"
+              class="tg-rebenchmark-btn inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border-strong bg-elevated px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-50"
               aria-busy={props.benchmarking ? 'true' : 'false'}
               disabled={isWorking()}
               onClick={() => props.onRebenchmark?.()}
@@ -231,7 +295,7 @@ export function HardwareGrid(props: HardwareGridProps) {
       <Show
         when={caps()}
         fallback={
-          <div class="empty-state">
+          <div class="rounded-xl border border-dashed border-border bg-subtle/40 px-4 py-6 text-center text-xs text-muted">
             {props.probing
               ? 'Detecting GPU, CPU cores, RAM, disk quota, NPU, and FLOPS...'
               : 'Hardware capabilities have not been probed yet.'}
@@ -239,137 +303,127 @@ export function HardwareGrid(props: HardwareGridProps) {
         }
       >
         {(c) => (
-          <div
-            class="hw-grid tg-hw-grid"
-            style={{ 'grid-template-columns': 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))' }}
-          >
+          <div class="tg-hw-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {/* GPU */}
             <article
-              class={`hw-card tg-hw-card tg-hw-card--gpu ${c().webgpu ? 'hw-capable' : ''}`}
+              class={cardClass('gpu', c().webgpu)}
               data-resource="gpu"
               title={RESOURCE_HINTS.gpu}
               aria-describedby={hintId('gpu')}
-              style={cardStyle('gpu', c().webgpu)}
             >
-              <div class="hw-card-top">
+              <div class="flex items-center justify-between gap-2">
                 <span
-                  class="hw-label"
-                  style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', color: RESOURCE_ACCENTS.gpu }}
+                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.gpu.labelText}`}
                 >
                   <CardIcon kind="gpu" />
                   <span>GPU</span>
                 </span>
-                <div style={{ display: 'inline-flex', gap: '4px', 'flex-wrap': 'wrap', 'justify-content': 'flex-end' }}>
-                  <span class={`badge ${c().webgpu ? 'badge-success' : 'badge-muted'}`}>
+                <div class="flex flex-wrap items-center justify-end gap-1">
+                  <span class={c().webgpu ? PILL_OK : PILL_MUTED}>
                     {c().webgpu ? 'WebGPU' : 'Unavailable'}
                   </span>
                   <Show when={c().webgpu && c().shaderF16}>
-                    <span class="badge badge-accent">FP16</span>
+                    <span class={PILL_ACCENT}>FP16</span>
                   </Show>
                 </div>
               </div>
-              <div class="hw-primary" style={TABULAR_NUMS}>
-                {c().webgpu
-                  ? c().gpuRenderer || c().gpuVendor || 'WebGPU Adapter'
-                  : 'No WebGPU'}
+              <div
+                class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug"
+                title={c().webgpu ? c().gpuRenderer || c().gpuVendor || 'WebGPU Adapter' : 'No WebGPU'}
+              >
+                {c().webgpu ? c().gpuRenderer || c().gpuVendor || 'WebGPU Adapter' : 'No WebGPU'}
               </div>
-              <div class="hw-detail" style={TABULAR_NUMS}>
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-snug text-muted tabular-nums">
                 <span>Vendor: {c().gpuVendor || 'Unknown'}</span>
+                <span>shader-f16: {c().shaderF16 ? 'Supported' : 'Not available'}</span>
                 <span>
-                  shader-f16: {c().shaderF16 ? 'Supported' : 'Not available'}
-                </span>
-                <span>
-                  Max buffer:{' '}
-                  {c().maxBufferSize > 0 ? formatBytes(c().maxBufferSize) : 'N/A'}
+                  Max buffer: {c().maxBufferSize > 0 ? formatBytes(c().maxBufferSize) : 'N/A'}
                 </span>
               </div>
+              <EnableGuide guide={guideFor('gpu', c())} />
               <RoutingHint id={hintId('gpu')} kind="gpu" />
             </article>
 
             {/* CPU & CORES */}
             <article
-              class="hw-card tg-hw-card tg-hw-card--cpu hw-capable"
+              class={cardClass('cpu', true)}
               data-resource="cpu"
               title={RESOURCE_HINTS.cpu}
               aria-describedby={hintId('cpu')}
-              style={cardStyle('cpu', true)}
             >
-              <div class="hw-card-top">
+              <div class="flex items-center justify-between gap-2">
                 <span
-                  class="hw-label"
-                  style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', color: RESOURCE_ACCENTS.cpu }}
+                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.cpu.labelText}`}
                 >
                   <CardIcon kind="cpu" />
                   <span>CPU &amp; CORES</span>
                 </span>
-                <span class={`badge ${c().wasmSimd ? 'badge-success' : 'badge-muted'}`}>
+                <span class={c().wasmSimd ? PILL_OK : PILL_MUTED}>
                   {c().wasmSimd ? 'WASM SIMD' : 'Scalar WASM'}
                 </span>
               </div>
-              <div class="hw-primary tabular-nums" style={TABULAR_NUMS}>
+              <div class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug">
                 {c().cores} Cores
               </div>
-              <div class="hw-detail" style={TABULAR_NUMS}>
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-snug text-muted tabular-nums">
                 <span>Platform: {c().platform || 'Unknown'}</span>
                 <span>Wake Lock: {c().wakeLock ? 'Available' : 'Unsupported'}</span>
               </div>
+              <EnableGuide guide={guideFor('cpu', c())} />
               <RoutingHint id={hintId('cpu')} kind="cpu" />
             </article>
 
             {/* RAM */}
             <article
-              class={`hw-card tg-hw-card tg-hw-card--ram ${c().memoryGb > 0 ? 'hw-capable' : ''}`}
+              class={cardClass('ram', c().memoryGb > 0)}
               data-resource="ram"
               title={RESOURCE_HINTS.ram}
               aria-describedby={hintId('ram')}
-              style={cardStyle('ram', c().memoryGb > 0)}
             >
-              <div class="hw-card-top">
+              <div class="flex items-center justify-between gap-2">
                 <span
-                  class="hw-label"
-                  style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', color: RESOURCE_ACCENTS.ram }}
+                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.ram.labelText}`}
                 >
                   <CardIcon kind="ram" />
                   <span>RAM</span>
                 </span>
-                <span class={`badge ${c().memoryGb > 0 ? 'badge-accent' : 'badge-muted'}`}>
+                <span class={c().memoryGb > 0 ? PILL_ACCENT : PILL_MUTED}>
                   {c().memoryGb > 0 ? 'Reported' : 'Browser Hidden'}
                 </span>
               </div>
-              <div class="hw-primary tabular-nums" style={TABULAR_NUMS}>
+              <div class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug">
                 {c().memoryGb > 0 ? `${c().memoryGb} GiB` : 'Hidden'}
               </div>
-              <div class="hw-detail" style={TABULAR_NUMS}>
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-snug text-muted tabular-nums">
                 <span>
                   {c().memoryGb > 0
                     ? 'Approximate navigator.deviceMemory hint'
                     : 'Browser omits navigator.deviceMemory for privacy'}
                 </span>
               </div>
+              <EnableGuide guide={guideFor('ram', c())} />
               <RoutingHint id={hintId('ram')} kind="ram" />
             </article>
 
             {/* DISK */}
             <article
-              class={`hw-card tg-hw-card tg-hw-card--disk ${c().opfs ? 'hw-capable' : ''}`}
+              class={cardClass('disk', c().opfs)}
               data-resource="disk"
               title={RESOURCE_HINTS.disk}
               aria-describedby={hintId('disk')}
-              style={cardStyle('disk', c().opfs)}
             >
-              <div class="hw-card-top">
+              <div class="flex items-center justify-between gap-2">
                 <span
-                  class="hw-label"
-                  style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', color: RESOURCE_ACCENTS.disk }}
+                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.disk.labelText}`}
                 >
                   <CardIcon kind="disk" />
                   <span>DISK</span>
                 </span>
-                <span class={`badge ${c().opfs ? 'badge-success' : 'badge-muted'}`}>
+                <span class={c().opfs ? PILL_OK : PILL_MUTED}>
                   {c().opfs ? 'OPFS' : 'Unavailable'}
                 </span>
               </div>
-              <div class="hw-primary tabular-nums" style={TABULAR_NUMS}>
+              <div class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug">
                 {diskMetrics().free > 0
                   ? `${formatBytes(diskMetrics().free)} free`
                   : c().opfs
@@ -377,176 +431,137 @@ export function HardwareGrid(props: HardwareGridProps) {
                     : 'Unavailable'}
               </div>
               <Show when={diskMetrics().hasQuota}>
-                <div style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>
+                <div class="flex flex-col gap-1">
                   <div
-                    class="progress-track tg-opfs-meter"
+                    class="tg-opfs-meter h-1.5 w-full overflow-hidden rounded-full border border-border/60 bg-subtle"
                     role="progressbar"
                     aria-label="OPFS free storage"
                     aria-valuemin={0}
                     aria-valuemax={100}
                     aria-valuenow={diskMetrics().freePct}
-                    style={{ height: '7px' }}
                   >
                     <div
-                      class="progress-fill"
-                      style={{
-                        width: `${diskMetrics().freePct}%`,
-                        background:
-                          diskMetrics().freePct < 15
-                            ? 'var(--danger)'
-                            : `linear-gradient(90deg, ${RESOURCE_ACCENTS.disk}, #34d399)`
-                      }}
+                      class={`h-full rounded-full transition-all ${
+                        diskMetrics().freePct < 15
+                          ? 'bg-err'
+                          : 'bg-gradient-to-r from-warn to-ok'
+                      }`}
+                      style={{ width: `${diskMetrics().freePct}%` }}
                     />
                   </div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      'justify-content': 'space-between',
-                      'font-size': '0.74rem',
-                      color: 'var(--text-dim)',
-                      ...TABULAR_NUMS
-                    }}
-                  >
+                  <div class="flex justify-between text-[11px] text-dim tabular-nums">
                     <span>{diskMetrics().freePct}% free</span>
                     <span>Used: {formatBytes(diskMetrics().used)}</span>
                   </div>
                 </div>
               </Show>
-              <div class="hw-detail tabular-nums" style={TABULAR_NUMS}>
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-snug text-muted tabular-nums">
                 <span>
                   Quota: {diskMetrics().hasQuota ? formatBytes(diskMetrics().quota) : 'Unknown'}
                 </span>
-                <span>Origin Private File System asset cache</span>
+                <span>Origin Private File System</span>
               </div>
+              <EnableGuide guide={guideFor('disk', c())} />
               <RoutingHint id={hintId('disk')} kind="disk" />
             </article>
 
             {/* NPU */}
             <article
-              class={`hw-card tg-hw-card tg-hw-card--npu ${c().npu ? 'hw-capable' : ''}`}
+              class={cardClass('npu', Boolean(c().npu))}
               data-resource="npu"
               title={RESOURCE_HINTS.npu}
               aria-describedby={hintId('npu')}
-              style={cardStyle('npu', Boolean(c().npu))}
             >
-              <div class="hw-card-top">
+              <div class="flex items-center justify-between gap-2">
                 <span
-                  class="hw-label"
-                  style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', color: RESOURCE_ACCENTS.npu }}
+                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.npu.labelText}`}
                 >
                   <CardIcon kind="npu" />
                   <span>NPU</span>
                 </span>
-                <span class={`badge ${c().npu ? 'badge-success' : 'badge-muted'}`}>
+                <span class={c().npu ? PILL_OK : PILL_MUTED}>
                   {c().npu ? 'WebNN' : 'Unavailable'}
                 </span>
               </div>
-              <div class="hw-primary" style={TABULAR_NUMS}>
+              <div
+                class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug"
+                title={c().npu ? c().npuBackend || 'WebNN NPU' : 'No NPU'}
+              >
                 {c().npu ? c().npuBackend || 'WebNN NPU' : 'No NPU'}
               </div>
-              <div class="hw-detail" style={TABULAR_NUMS}>
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-snug text-muted tabular-nums">
                 <span>
                   {c().npu
                     ? 'Neural accelerator context detected'
                     : 'WebNN NPU not exposed in this browser'}
                 </span>
               </div>
+              <EnableGuide guide={guideFor('npu', c())} />
               <RoutingHint id={hintId('npu')} kind="npu" />
             </article>
 
             {/* FLOPS */}
             <article
-              class={`hw-card tg-hw-card tg-hw-card--flops ${flopsMetrics().hasAny ? 'hw-capable' : ''}`}
+              class={cardClass('flops', flopsMetrics().hasAny)}
               data-resource="flops"
               title={RESOURCE_HINTS.flops}
               aria-describedby={hintId('flops')}
-              style={cardStyle('flops', flopsMetrics().hasAny)}
             >
-              <div class="hw-card-top">
+              <div class="flex items-center justify-between gap-2">
                 <span
-                  class="hw-label"
-                  style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', color: RESOURCE_ACCENTS.flops }}
+                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.flops.labelText}`}
                 >
                   <CardIcon kind="flops" />
                   <span>FLOPS</span>
                 </span>
-                <span class={`badge ${flopsMetrics().hasAny ? 'badge-accent' : 'badge-muted'}`}>
+                <span class={flopsMetrics().hasAny ? PILL_ACCENT : PILL_MUTED}>
                   {flopsMetrics().hasAny ? 'Measured' : 'Pending'}
                 </span>
               </div>
-              <div class="hw-primary tabular-nums" style={TABULAR_NUMS}>
+              <div class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug">
                 CPU {formatGflops(c().cpuGflops)}
               </div>
-              <div
-                class="tg-flops-bars"
-                style={{ display: 'flex', 'flex-direction': 'column', gap: '6px', 'margin-top': '2px' }}
-              >
-                <div style={{ display: 'flex', 'flex-direction': 'column', gap: '3px' }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      'justify-content': 'space-between',
-                      'font-size': '0.76rem',
-                      color: 'var(--text-muted)',
-                      ...TABULAR_NUMS
-                    }}
-                  >
+              <div class="tg-flops-bars flex flex-col gap-1.5">
+                <div class="flex flex-col gap-0.5">
+                  <div class="flex justify-between text-[11px] text-muted tabular-nums">
                     <span>CPU</span>
-                    <span class="mono">{formatGflops(c().cpuGflops)}</span>
+                    <span class="font-mono text-ink/90">{formatGflops(c().cpuGflops)}</span>
                   </div>
                   <div
-                    class="progress-track"
+                    class="h-1.5 w-full overflow-hidden rounded-full border border-border/60 bg-subtle"
                     role="progressbar"
                     aria-label="CPU benchmark throughput"
                     aria-valuemin={0}
                     aria-valuemax={100}
                     aria-valuenow={Math.round(flopsMetrics().cpuPct)}
-                    style={{ height: '6px' }}
                   >
                     <div
-                      class="progress-fill"
-                      style={{
-                        width: `${flopsMetrics().cpuPct}%`,
-                        background: RESOURCE_ACCENTS.cpu
-                      }}
+                      class="h-full rounded-full bg-secondary transition-all"
+                      style={{ width: `${flopsMetrics().cpuPct}%` }}
                     />
                   </div>
                 </div>
-                <div style={{ display: 'flex', 'flex-direction': 'column', gap: '3px' }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      'justify-content': 'space-between',
-                      'font-size': '0.76rem',
-                      color: 'var(--text-muted)',
-                      ...TABULAR_NUMS
-                    }}
-                  >
+                <div class="flex flex-col gap-0.5">
+                  <div class="flex justify-between text-[11px] text-muted tabular-nums">
                     <span>GPU</span>
-                    <span class="mono">{formatGflops(c().gpuGflops)}</span>
+                    <span class="font-mono text-ink/90">{formatGflops(c().gpuGflops)}</span>
                   </div>
                   <div
-                    class="progress-track"
+                    class="h-1.5 w-full overflow-hidden rounded-full border border-border/60 bg-subtle"
                     role="progressbar"
                     aria-label="GPU benchmark throughput"
                     aria-valuemin={0}
                     aria-valuemax={100}
                     aria-valuenow={Math.round(flopsMetrics().gpuPct)}
-                    style={{ height: '6px' }}
                   >
                     <div
-                      class="progress-fill"
-                      style={{
-                        width: `${flopsMetrics().gpuPct}%`,
-                        background: `linear-gradient(90deg, ${RESOURCE_ACCENTS.gpu}, ${RESOURCE_ACCENTS.flops})`
-                      }}
+                      class="h-full rounded-full bg-gradient-to-r from-accent to-flops transition-all"
+                      style={{ width: `${flopsMetrics().gpuPct}%` }}
                     />
                   </div>
                 </div>
               </div>
-              <div class="hw-detail" style={TABULAR_NUMS}>
-                <span>Startup micro-benchmark throughput</span>
-              </div>
+              <EnableGuide guide={guideFor('flops', c())} />
               <RoutingHint id={hintId('flops')} kind="flops" />
             </article>
           </div>

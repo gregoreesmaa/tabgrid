@@ -50,6 +50,8 @@ export interface GpuDeviceLike {
     entries: Array<{ binding: number; resource: { buffer: GpuBufferLike } }>;
   }): unknown;
   createCommandEncoder(): GpuCommandEncoderLike;
+  pushErrorScope?(filter: 'validation' | 'out-of-memory' | 'internal'): void;
+  popErrorScope?(): Promise<{ message?: string } | null>;
   destroy?(): void;
 }
 
@@ -335,50 +337,77 @@ export async function benchmarkGpuGflops(
     const STORAGE = usageFlags?.STORAGE ?? 0x80;
     const COPY_DST = usageFlags?.COPY_DST ?? 0x08;
 
-    const shaderModule = device.createShaderModule({ code: GPU_BENCH_WGSL });
-    const pipeline = device.createComputePipeline({
-      layout: 'auto',
-      compute: { module: shaderModule, entryPoint: 'main' }
-    });
-
-    paramBuf = device.createBuffer({
-      size: 16,
-      usage: UNIFORM | COPY_DST
-    });
-    outBuf = device.createBuffer({
-      size: invocations * 4,
-      usage: STORAGE
-    });
-
-    device.queue.writeBuffer(paramBuf, 0, new Uint32Array([itersPerDispatch, 0, 0, 0]));
-
-    const bindGroup = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: paramBuf } },
-        { binding: 1, resource: { buffer: outBuf } }
-      ]
-    });
-
-    const start = nowMs();
+    const hasErrorScope =
+      typeof device.pushErrorScope === 'function' &&
+      typeof device.popErrorScope === 'function';
+    let scopePushed = false;
+    let validationErr: { message?: string } | null = null;
     let totalFlops = 0;
     let dispatches = 0;
+    let elapsedMs = 0;
     const maxDispatches = 128;
 
-    while (dispatches < maxDispatches && (dispatches === 0 || nowMs() - start < durationMs)) {
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bindGroup);
-      pass.dispatchWorkgroups(workgroups);
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-      await device.queue.onSubmittedWorkDone();
-      totalFlops += flopsPerDispatch;
-      dispatches++;
+    if (hasErrorScope) {
+      device.pushErrorScope!('validation');
+      scopePushed = true;
     }
 
-    const elapsedMs = nowMs() - start;
+    try {
+      const shaderModule = device.createShaderModule({ code: GPU_BENCH_WGSL });
+      const pipeline = device.createComputePipeline({
+        layout: 'auto',
+        compute: { module: shaderModule, entryPoint: 'main' }
+      });
+
+      paramBuf = device.createBuffer({
+        size: 16,
+        usage: UNIFORM | COPY_DST
+      });
+      outBuf = device.createBuffer({
+        size: invocations * 4,
+        usage: STORAGE
+      });
+
+      device.queue.writeBuffer(paramBuf, 0, new Uint32Array([itersPerDispatch, 0, 0, 0]));
+
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: paramBuf } },
+          { binding: 1, resource: { buffer: outBuf } }
+        ]
+      });
+
+      const start = nowMs();
+
+      while (dispatches < maxDispatches && (dispatches === 0 || nowMs() - start < durationMs)) {
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.dispatchWorkgroups(workgroups);
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+        await device.queue.onSubmittedWorkDone();
+        totalFlops += flopsPerDispatch;
+        dispatches++;
+      }
+
+      elapsedMs = nowMs() - start;
+    } finally {
+      if (scopePushed) {
+        scopePushed = false;
+        try {
+          validationErr = await device.popErrorScope!();
+        } catch {
+          validationErr = { message: 'popErrorScope failed' };
+        }
+      }
+    }
+
+    if (validationErr) {
+      return 0;
+    }
     if (elapsedMs <= 0) {
       return 0;
     }
@@ -495,6 +524,11 @@ export async function probeCapabilities(
       if (ctx) {
         npu = true;
         npuBackend = 'webnn-npu';
+        try {
+          (ctx as { destroy?: () => void }).destroy?.();
+        } catch {
+          // Ignore cleanup failures.
+        }
       }
     } catch {
       npu = false;

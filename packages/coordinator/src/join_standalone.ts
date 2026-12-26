@@ -1,4 +1,4 @@
-import { runTerminalWorker } from './node_worker.js';
+import { reportCliDiagnostic, runTerminalWorker } from './node_worker.js';
 
 interface ParsedJoinArgs {
   url: string;
@@ -71,9 +71,11 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
       case 'url': {
         const [value, nextIdx] = takeValue(key, explicit, i);
         i = nextIdx;
-        if (value.trim().length > 0) {
-          url = value.trim();
+        const trimmed = value.trim();
+        if (trimmed.length === 0) {
+          throw new Error('--url must be a non-empty string');
         }
+        url = trimmed;
         break;
       }
       case 'name': {
@@ -135,8 +137,101 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
   return { url, name, concurrency, tags, runBenchmark, json, help };
 }
 
+function extractUrlFromArgv(argv: string[]): string {
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === '--') {
+      break;
+    }
+    if (token === '--url' && i + 1 < argv.length && argv[i + 1].trim().length > 0) {
+      return argv[i + 1].trim();
+    }
+    if (token.startsWith('--url=')) {
+      const value = token.slice('--url='.length).trim();
+      if (value.length > 0) {
+        return value;
+      }
+    }
+  }
+  return DEFAULT_URL;
+}
+
+function waitAtMost(promise: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    void promise.finally(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+function hasJsonFlag(argv: string[]): boolean {
+  const ddIdx = argv.indexOf('--');
+  const slice = ddIdx === -1 ? argv : argv.slice(0, ddIdx);
+  return slice.some(
+    (token) => token === '--json' || token === '--json=true' || token === '--json=1'
+  );
+}
+
+function emitError(message: string, jsonMode: boolean): void {
+  if (jsonMode) {
+    process.stdout.write(JSON.stringify({ ok: false, error: message }) + '\n');
+  } else {
+    process.stderr.write(`${message}\n`);
+  }
+}
+
+const rawArgv = process.argv.slice(2);
+let activeCoordinatorUrl = extractUrlFromArgv(rawArgv);
+let activeJsonMode = hasJsonFlag(rawArgv);
+let fatalReported = false;
+
+async function reportFatalAndWait(category: string, err: unknown): Promise<void> {
+  const message = err instanceof Error ? err.message : String(err);
+  const stack = err instanceof Error ? err.stack : undefined;
+  await waitAtMost(
+    reportCliDiagnostic(activeCoordinatorUrl, {
+      level: 'error',
+      category,
+      message,
+      ...(stack !== undefined ? { stack } : {})
+    }),
+    500
+  );
+}
+
+process.on('uncaughtException', (err: Error) => {
+  emitError(`Uncaught exception: ${err.message}`, activeJsonMode);
+  if (fatalReported) {
+    process.exit(1);
+    return;
+  }
+  fatalReported = true;
+  void reportFatalAndWait('uncaught_exception', err).finally(() => {
+    process.exit(1);
+  });
+});
+
+process.on('unhandledRejection', (reason: unknown) => {
+  const message = reason instanceof Error ? reason.message : String(reason);
+  emitError(`Unhandled rejection: ${message}`, activeJsonMode);
+  void reportFatalAndWait('unhandled_rejection', reason);
+});
+
 async function main(): Promise<void> {
-  const args = parseJoinArgs(process.argv.slice(2));
+  let args: ParsedJoinArgs;
+  try {
+    args = parseJoinArgs(rawArgv);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    emitError(message, activeJsonMode);
+    process.exitCode = 1;
+    return;
+  }
+  activeCoordinatorUrl = args.url;
+  activeJsonMode = args.json;
   if (args.help) {
     if (args.json) {
       process.stdout.write(
@@ -157,12 +252,17 @@ async function main(): Promise<void> {
     concurrency: args.concurrency,
     tags: args.tags,
     runBenchmark: args.runBenchmark,
-    json: args.json
+    json: args.json,
+    reportFatalDiagnostic: false
   });
 }
 
 void main().catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`${message}\n`);
+  emitError(message, activeJsonMode);
   process.exitCode = 1;
+  if (!fatalReported) {
+    fatalReported = true;
+    void reportFatalAndWait('uncaught_exception', err);
+  }
 });

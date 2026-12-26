@@ -1,12 +1,19 @@
 import fs from 'node:fs';
 import os from 'node:os';
-import type { DeviceCapabilities } from '@tabgrid/protocol';
+import type {
+  DeviceCapabilities,
+  RunnerPerformanceTelemetry,
+  TaskCheckpoint,
+  TaskGoalTelemetry
+} from '@tabgrid/protocol';
 import {
   benchmarkCpuGflops,
   createDefaultRegistry,
   GridClient,
   VolunteerNode,
-  type ActivityEntry
+  type ActivityEntry,
+  type VolunteerNodeSnapshot,
+  type VolunteerState
 } from '@tabgrid/engine';
 
 /**
@@ -41,8 +48,65 @@ export interface TerminalWorkerOptions {
   stdout?: (s: string) => void;
   workerId?: string;
   heartbeatIntervalMs?: number;
+  busyHeartbeatMs?: number;
+  maxMissedHeartbeats?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
   pollMinBackoffMs?: number;
   pollMaxBackoffMs?: number;
+  /** Report fatal thrown errors to /api/diagnostics (default true). */
+  reportFatalDiagnostic?: boolean;
+}
+
+export interface CliDiagnosticReport {
+  level: 'info' | 'warn' | 'error';
+  category: string;
+  message: string;
+  stack?: string;
+  workerId?: string;
+  taskId?: string;
+  jobId?: string;
+  context?: Record<string, unknown>;
+  timestamp?: number;
+}
+
+/**
+ * Sends a fire-and-forget CLI diagnostic event to the coordinator.
+ * Never throws or rejects, returning whether the HTTP response succeeded.
+ */
+export function reportCliDiagnostic(
+  coordinatorUrl: string,
+  report: CliDiagnosticReport,
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<boolean> {
+  const base = coordinatorUrl.trim().replace(/\/+$/, '');
+  if (!base || typeof fetchImpl !== 'function') {
+    return Promise.resolve(false);
+  }
+  const body: Record<string, unknown> = {
+    source: 'cli',
+    level: report.level,
+    category: report.category,
+    message: report.message,
+    timestamp: report.timestamp ?? Date.now()
+  };
+  if (report.stack !== undefined) body.stack = report.stack;
+  if (report.workerId !== undefined) body.workerId = report.workerId;
+  if (report.taskId !== undefined) body.taskId = report.taskId;
+  if (report.jobId !== undefined) body.jobId = report.jobId;
+  if (report.context !== undefined) body.context = report.context;
+
+  return Promise.resolve()
+    .then(() =>
+      fetchImpl(`${base}/api/diagnostics`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(2000)
+      })
+    )
+    .then((res) => res.ok)
+    .catch(() => false);
 }
 
 function normalizePlatform(rawPlatform: string): string {
@@ -135,6 +199,23 @@ function formatTimeStamp(ts: number): string {
   return new Date(ts).toISOString().slice(11, 19);
 }
 
+function formatEtaShort(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) {
+    return '-';
+  }
+  if (ms < 1_000) {
+    return `${Math.round(ms)}ms`;
+  }
+  const sec = ms / 1_000;
+  if (sec < 60) {
+    return `${sec.toFixed(1)}s`;
+  }
+  const totalSec = Math.round(sec);
+  const mins = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  return `${mins}m${String(remSec).padStart(2, '0')}s`;
+}
+
 function formatActivityLine(entry: ActivityEntry): string {
   const levelTag =
     entry.level === 'success'
@@ -145,6 +226,59 @@ function formatActivityLine(entry: ActivityEntry): string {
           ? 'ERR '
           : 'INFO';
   return `[${formatTimeStamp(entry.timestamp)}] [${levelTag}] ${entry.message}`;
+}
+
+function formatTelemetryLine(t: RunnerPerformanceTelemetry): string {
+  const parts: string[] = [
+    `conn=${t.connectionState}`,
+    `lanes=${t.activeLanes}/${t.maxLanes}`,
+    `rate=${t.tasksPerMin.toFixed(1)}/m`,
+    `avg=${Math.round(t.avgTaskMs)}ms`
+  ];
+  if (t.networkRttMs !== undefined) {
+    parts.push(`rtt=${Math.round(t.networkRttMs)}ms`);
+  }
+  if (t.cpuLoadPct !== undefined) {
+    parts.push(`cpu=${t.cpuLoadPct.toFixed(0)}%`);
+  }
+  return `[${formatTimeStamp(t.sampledAt)}] [STAT] Telemetry: ${parts.join(' ')}`;
+}
+
+function formatGoalLine(goal: TaskGoalTelemetry, ts: number): string {
+  const pct = `${Math.round(goal.progress * 100)}%`;
+  const parts: string[] = [pct];
+  if (goal.unitsDone !== undefined && goal.unitsTotal !== undefined) {
+    const label = goal.unitLabel ? ` ${goal.unitLabel}` : '';
+    parts.push(`(${goal.unitsDone}/${goal.unitsTotal}${label})`);
+  }
+  if (goal.stage) {
+    parts.push(`[${goal.stage}]`);
+  }
+  if (goal.unitsPerSec !== undefined && goal.unitsPerSec > 0) {
+    parts.push(`${goal.unitsPerSec.toFixed(1)}/s`);
+  }
+  if (goal.etaMs !== undefined) {
+    parts.push(`eta=${formatEtaShort(goal.etaMs)}`);
+  }
+  if (goal.message) {
+    parts.push(goal.message);
+  }
+  return `[${formatTimeStamp(ts)}] [GOAL] ${parts.join(' ')}`;
+}
+
+function formatCheckpointLine(taskKey: string, ckpt: TaskCheckpoint): string {
+  const pct = `${Math.round(ckpt.progress * 100)}%`;
+  const parts: string[] = [`task=${taskKey}`, `ckpt #${ckpt.seq}`, pct];
+  if (ckpt.unitsDone !== undefined && ckpt.unitsTotal !== undefined) {
+    parts.push(`units=${ckpt.unitsDone}/${ckpt.unitsTotal}`);
+  }
+  if (ckpt.stage) {
+    parts.push(`stage=${ckpt.stage}`);
+  }
+  if (ckpt.message) {
+    parts.push(ckpt.message);
+  }
+  return `[${formatTimeStamp(ckpt.savedAt)}] [CKPT] ${parts.join(' ')}`;
 }
 
 function formatCapabilityBanner(opts: {
@@ -238,8 +372,32 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
 
   let subscribedWorkerId: string | undefined;
   let subscribed = false;
+  let draining = false;
   let pendingDrainReason: string | null = null;
+  let sseAbort: AbortController | null = null;
   const bufferedActivity: ActivityEntry[] = [];
+  const bufferedOutput: Array<{ json: Record<string, unknown>; text: string }> = [];
+  const pendingDropDiagnostics: CliDiagnosticReport[] = [];
+  const MAX_PENDING_DROP_DIAGNOSTICS = 20;
+
+  let prevState: VolunteerState | null = null;
+  let lastReconnectAttempts = 0;
+  let lastTelemetryRef: RunnerPerformanceTelemetry | undefined;
+  let lastTelemetrySampledAt: number | undefined;
+  let lastGoalKey: string | undefined;
+  const lastCheckpointSeqByTask = new Map<string, number>();
+
+  const emitStructured = (json: Record<string, unknown>, text: string): void => {
+    if (!subscribed) {
+      bufferedOutput.push({ json, text });
+      return;
+    }
+    if (jsonMode) {
+      emitJson(json);
+    } else {
+      stdout(text);
+    }
+  };
 
   const emitActivity = (entry: ActivityEntry): void => {
     if (jsonMode) {
@@ -258,6 +416,27 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     }
   };
 
+  const queueDropDiagnostic = (report: CliDiagnosticReport): void => {
+    void reportCliDiagnostic(normalizedUrl, report).then((ok) => {
+      if (!ok) {
+        pendingDropDiagnostics.push(report);
+        if (pendingDropDiagnostics.length > MAX_PENDING_DROP_DIAGNOSTICS) {
+          pendingDropDiagnostics.shift();
+        }
+      }
+    });
+  };
+
+  const flushDropDiagnostics = (): void => {
+    if (pendingDropDiagnostics.length === 0) {
+      return;
+    }
+    const batch = pendingDropDiagnostics.splice(0);
+    for (const report of batch) {
+      void reportCliDiagnostic(normalizedUrl, report);
+    }
+  };
+
   const node = new VolunteerNode({
     client,
     registry,
@@ -268,6 +447,10 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     useWakeLock: false,
     runBenchmarkOnProbe: runBenchmark,
     heartbeatIntervalMs: opts.heartbeatIntervalMs,
+    busyHeartbeatMs: opts.busyHeartbeatMs,
+    maxMissedHeartbeats: opts.maxMissedHeartbeats,
+    reconnectBaseMs: opts.reconnectBaseMs,
+    reconnectMaxMs: opts.reconnectMaxMs,
     pollMinBackoffMs: opts.pollMinBackoffMs,
     pollMaxBackoffMs: opts.pollMaxBackoffMs,
     probeFn: async (probeOpts) =>
@@ -276,6 +459,25 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
         runBenchmark: probeOpts?.runBenchmark ?? runBenchmark
       }),
     onActivity: (entry) => {
+      if (entry.level === 'error' && !draining) {
+        const context: Record<string, unknown> = {};
+        if (entry.error !== undefined) {
+          context.error = entry.error;
+        }
+        if (entry.durationMs !== undefined) {
+          context.durationMs = entry.durationMs;
+        }
+        void reportCliDiagnostic(normalizedUrl, {
+          level: 'error',
+          category: entry.taskId ? 'task_failed' : 'worker_error',
+          message: entry.message,
+          timestamp: entry.timestamp,
+          ...(subscribedWorkerId ? { workerId: subscribedWorkerId } : {}),
+          ...(entry.taskId !== undefined ? { taskId: entry.taskId } : {}),
+          ...(entry.jobId !== undefined ? { jobId: entry.jobId } : {}),
+          ...(Object.keys(context).length > 0 ? { context } : {})
+        });
+      }
       if (!subscribed) {
         bufferedActivity.push(entry);
         return;
@@ -284,12 +486,352 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     }
   });
 
+  const handleStateChange = (
+    state: VolunteerState,
+    snapshot: VolunteerNodeSnapshot
+  ): void => {
+    const now = Date.now();
+    const workerId = snapshot.worker?.id ?? subscribedWorkerId;
+
+    if (state === 'reconnecting') {
+      if (prevState !== 'reconnecting') {
+        lastReconnectAttempts = snapshot.reconnectAttempts;
+        emitStructured(
+          {
+            event: 'state',
+            timestamp: now,
+            state: 'reconnecting',
+            ...(prevState !== null ? { previousState: prevState } : {}),
+            connectionState: snapshot.connectionState,
+            reconnectAttempts: snapshot.reconnectAttempts,
+            ...(workerId ? { workerId } : {})
+          },
+          `[${formatTimeStamp(now)}] [WARN] State: reconnecting (attempt ${snapshot.reconnectAttempts}) – connection lost, waiting to recover...`
+        );
+        queueDropDiagnostic({
+          level: 'warn',
+          category: 'connection_lost',
+          message: `Terminal worker lost connection to coordinator (previous state: ${prevState ?? 'unknown'})`,
+          timestamp: now,
+          ...(workerId ? { workerId } : {}),
+          ...(snapshot.lastTaskId ? { taskId: snapshot.lastTaskId } : {}),
+          context: {
+            previousState: prevState,
+            reconnectAttempts: snapshot.reconnectAttempts
+          }
+        });
+      } else if (snapshot.reconnectAttempts > lastReconnectAttempts) {
+        lastReconnectAttempts = snapshot.reconnectAttempts;
+        emitStructured(
+          {
+            event: 'state',
+            timestamp: now,
+            state: 'reconnecting',
+            connectionState: snapshot.connectionState,
+            reconnectAttempts: snapshot.reconnectAttempts,
+            ...(workerId ? { workerId } : {})
+          },
+          `[${formatTimeStamp(now)}] [WARN] Reconnecting (attempt ${snapshot.reconnectAttempts})...`
+        );
+      }
+    } else if (prevState === 'reconnecting' && state === 'running') {
+      const attempts = lastReconnectAttempts;
+      lastReconnectAttempts = 0;
+      emitStructured(
+        {
+          event: 'state',
+          timestamp: now,
+          state: 'running',
+          previousState: 'reconnecting',
+          connectionState: snapshot.connectionState,
+          reconnectAttempts: 0,
+          ...(workerId ? { workerId } : {})
+        },
+        `[${formatTimeStamp(now)}] [OK  ] State: reconnected and running`
+      );
+      flushDropDiagnostics();
+      void reportCliDiagnostic(normalizedUrl, {
+        level: 'info',
+        category: 'connection_recovered',
+        message: `Terminal worker reconnected to coordinator after ${attempts} attempt(s)`,
+        timestamp: now,
+        ...(workerId ? { workerId } : {}),
+        ...(snapshot.lastTaskId ? { taskId: snapshot.lastTaskId } : {}),
+        context: { reconnectAttempts: attempts }
+      });
+    } else if (state === 'error' && prevState !== 'error') {
+      const errMsg = snapshot.lastError ?? 'Worker entered error state';
+      emitStructured(
+        {
+          event: 'state',
+          timestamp: now,
+          state: 'error',
+          ...(prevState !== null ? { previousState: prevState } : {}),
+          connectionState: snapshot.connectionState,
+          error: errMsg,
+          ...(workerId ? { workerId } : {})
+        },
+        `[${formatTimeStamp(now)}] [ERR ] State: error – ${errMsg}`
+      );
+    }
+
+    prevState = state;
+
+    if (snapshot.lastTelemetry) {
+      const tel = snapshot.lastTelemetry;
+      if (tel !== lastTelemetryRef || tel.sampledAt !== lastTelemetrySampledAt) {
+        lastTelemetryRef = tel;
+        lastTelemetrySampledAt = tel.sampledAt;
+        emitStructured(
+          {
+            event: 'telemetry',
+            timestamp: tel.sampledAt,
+            ...(workerId ? { workerId } : {}),
+            telemetry: tel,
+            ...(snapshot.lastGoal ? { goal: snapshot.lastGoal } : {})
+          },
+          formatTelemetryLine(tel)
+        );
+      }
+    }
+
+    const activeTaskIds = new Set<string>();
+    for (const task of snapshot.activeTasks) {
+      activeTaskIds.add(task.id);
+      const ckpt = task.checkpoint;
+      if (!ckpt) {
+        continue;
+      }
+      const prevSeq = lastCheckpointSeqByTask.get(task.id) ?? 0;
+      if (ckpt.seq > prevSeq) {
+        lastCheckpointSeqByTask.set(task.id, ckpt.seq);
+        const ckptSummary: Record<string, unknown> = {
+          seq: ckpt.seq,
+          progress: ckpt.progress
+        };
+        if (ckpt.unitsDone !== undefined) ckptSummary.unitsDone = ckpt.unitsDone;
+        if (ckpt.unitsTotal !== undefined) ckptSummary.unitsTotal = ckpt.unitsTotal;
+        if (ckpt.stage !== undefined) ckptSummary.stage = ckpt.stage;
+        if (ckpt.message !== undefined) ckptSummary.message = ckpt.message;
+        emitStructured(
+          {
+            event: 'checkpoint',
+            timestamp: ckpt.savedAt,
+            ...(workerId ? { workerId } : {}),
+            taskId: task.id,
+            jobId: task.jobId,
+            checkpoint: ckptSummary
+          },
+          formatCheckpointLine(task.key, ckpt)
+        );
+      }
+    }
+    for (const taskId of lastCheckpointSeqByTask.keys()) {
+      if (!activeTaskIds.has(taskId)) {
+        lastCheckpointSeqByTask.delete(taskId);
+      }
+    }
+
+    if (snapshot.lastGoal) {
+      const g = snapshot.lastGoal;
+      const pct = Math.round(g.progress * 100);
+      const goalKey = `${snapshot.lastTaskId ?? ''}:${pct}:${g.unitsDone ?? ''}:${g.unitsTotal ?? ''}:${g.stage ?? ''}:${g.message ?? ''}`;
+      if (goalKey !== lastGoalKey) {
+        lastGoalKey = goalKey;
+        emitStructured(
+          {
+            event: 'goal',
+            timestamp: now,
+            ...(workerId ? { workerId } : {}),
+            ...(snapshot.lastTaskId ? { taskId: snapshot.lastTaskId } : {}),
+            goal: g
+          },
+          formatGoalLine(g, now)
+        );
+      }
+    }
+  };
+
+  const unsubscribeState = node.onStateChange(handleStateChange);
+
   let stopPromise: Promise<void> | null = null;
   let resolveStopped: (() => void) | null = null;
 
   const stopped = new Promise<void>((resolve) => {
     resolveStopped = resolve;
   });
+
+  const abortSse = (): void => {
+    if (sseAbort) {
+      sseAbort.abort();
+      sseAbort = null;
+    }
+  };
+  let reloadSeq = 0;
+
+  const startReloadEventListener = (workerId: string): void => {
+    if (sseAbort || typeof globalThis.fetch !== 'function') {
+      return;
+    }
+    const controller = new AbortController();
+    sseAbort = controller;
+
+    const handleReloadFrame = (eventName: string, rawData: string): void => {
+      if (!rawData) {
+        return;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch {
+        return;
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        return;
+      }
+      const ev = parsed as {
+        type?: unknown;
+        timestamp?: unknown;
+        data?: { workerId?: unknown; reason?: unknown; buildVersion?: unknown };
+      };
+      const type = typeof ev.type === 'string' ? ev.type : eventName;
+      if (type !== 'worker.reload') {
+        return;
+      }
+      const data = ev.data;
+      const targetWorkerId =
+        typeof data?.workerId === 'string' && data.workerId.trim().length > 0
+          ? data.workerId.trim()
+          : undefined;
+      if (targetWorkerId && targetWorkerId !== workerId) {
+        return;
+      }
+      const buildVersion =
+        typeof data?.buildVersion === 'string' && data.buildVersion.trim().length > 0
+          ? data.buildVersion.trim()
+          : 'unknown';
+      const reason =
+        typeof data?.reason === 'string' && data.reason.trim().length > 0
+          ? data.reason.trim()
+          : undefined;
+      const timestamp =
+        typeof ev.timestamp === 'number' && Number.isFinite(ev.timestamp)
+          ? ev.timestamp
+          : Date.now();
+      const targetLabel = targetWorkerId ? `worker ${targetWorkerId}` : 'all workers';
+      const reasonSuffix = reason ? ` (reason: ${reason})` : '';
+      emitActivity({
+        id: `reload-${++reloadSeq}`,
+        timestamp,
+        level: 'info',
+        message: `Reload requested for ${targetLabel} – buildVersion=${buildVersion}${reasonSuffix}`
+      });
+    };
+
+    const waitRetry = (ms: number): Promise<void> =>
+      new Promise((resolve) => {
+        if (controller.signal.aborted) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          controller.signal.removeEventListener('abort', onAbortWait);
+          resolve();
+        }, ms);
+        timer.unref?.();
+        const onAbortWait = (): void => {
+          clearTimeout(timer);
+          resolve();
+        };
+        controller.signal.addEventListener('abort', onAbortWait, { once: true });
+      });
+
+    void (async () => {
+      const MAX_SSE_BUFFER_BYTES = 256 * 1024;
+      while (!controller.signal.aborted) {
+        try {
+          const res = await fetch(`${normalizedUrl}/api/events`, {
+            headers: { Accept: 'text/event-stream' },
+            signal: controller.signal
+          });
+          if (!res.ok || !res.body) {
+            await res.body?.cancel().catch(() => {});
+            await waitRetry(1000);
+            continue;
+          }
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let currentEvent = '';
+          let currentDataLines: string[] = [];
+          let currentDataBytes = 0;
+
+          const processLines = (lines: string[]): boolean => {
+            for (const line of lines) {
+              if (line.length === 0) {
+                if (currentDataLines.length > 0) {
+                  handleReloadFrame(currentEvent, currentDataLines.join('\n'));
+                }
+                currentEvent = '';
+                currentDataLines = [];
+                currentDataBytes = 0;
+              } else if (line.startsWith(':')) {
+                continue;
+              } else if (line.startsWith('event:')) {
+                currentEvent = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                const piece = line.slice(5).trimStart();
+                currentDataBytes += Buffer.byteLength(piece, 'utf8') + 1;
+                if (currentDataBytes > MAX_SSE_BUFFER_BYTES) {
+                  return false;
+                }
+                currentDataLines.push(piece);
+              }
+            }
+            return true;
+          };
+
+          while (!controller.signal.aborted) {
+            const { value, done } = await reader.read();
+            if (done) {
+              buffer += decoder.decode();
+              if (buffer.length > 0) {
+                processLines(buffer.split(/\r?\n/));
+              }
+              if (currentDataLines.length > 0) {
+                handleReloadFrame(currentEvent, currentDataLines.join('\n'));
+              }
+              break;
+            }
+            buffer += decoder.decode(value, { stream: true });
+            if (Buffer.byteLength(buffer, 'utf8') > MAX_SSE_BUFFER_BYTES) {
+              buffer = '';
+              currentEvent = '';
+              currentDataLines = [];
+              currentDataBytes = 0;
+              await reader.cancel().catch(() => {});
+              break;
+            }
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+            if (!processLines(lines)) {
+              buffer = '';
+              currentEvent = '';
+              currentDataLines = [];
+              currentDataBytes = 0;
+              await reader.cancel().catch(() => {});
+              break;
+            }
+          }
+        } catch {
+          // Never crash the worker on SSE disconnect or transient fetch errors.
+        }
+        if (!controller.signal.aborted) {
+          await waitRetry(1000);
+        }
+      }
+    })();
+  };
 
   const triggerDrain = (reason: string): void => {
     if (!subscribed) {
@@ -299,6 +841,8 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     if (stopPromise) {
       return;
     }
+    draining = true;
+    abortSse();
     if (jsonMode) {
       emitJson({
         event: 'draining',
@@ -365,14 +909,24 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     for (const entry of bufferedActivity.splice(0)) {
       emitActivity(entry);
     }
+    for (const item of bufferedOutput.splice(0)) {
+      if (jsonMode) {
+        emitJson(item.json);
+      } else {
+        stdout(item.text);
+      }
+    }
 
     if (pendingDrainReason) {
       triggerDrain(pendingDrainReason);
     } else if (opts.signal?.aborted) {
       triggerDrain('abort');
+    } else {
+      startReloadEventListener(worker.id);
     }
 
     await stopped;
+    unsubscribeState();
 
     if (jsonMode) {
       emitJson({
@@ -383,10 +937,32 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     } else {
       stdout(`Worker ${worker.id} stopped cleanly.`);
     }
+  } catch (err) {
+    if (opts.reportFatalDiagnostic !== false) {
+      const message = err instanceof Error ? err.message : String(err);
+      const stack = err instanceof Error ? err.stack : undefined;
+      void reportCliDiagnostic(normalizedUrl, {
+        level: 'error',
+        category: 'uncaught_exception',
+        message,
+        ...(stack !== undefined ? { stack } : {}),
+        ...(subscribedWorkerId ? { workerId: subscribedWorkerId } : {})
+      });
+    }
+    throw err;
   } finally {
+    abortSse();
+    unsubscribeState();
     if (!subscribed) {
       for (const entry of bufferedActivity.splice(0)) {
         emitActivity(entry);
+      }
+      for (const item of bufferedOutput.splice(0)) {
+        if (jsonMode) {
+          emitJson(item.json);
+        } else {
+          stdout(item.text);
+        }
       }
     }
     detachSignals();

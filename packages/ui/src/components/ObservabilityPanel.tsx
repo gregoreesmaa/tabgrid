@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal } from 'solid-js';
 import type {
   DeviceMetrics,
   ExecutionStatus,
@@ -13,6 +13,7 @@ import {
   formatRelativeTime,
   formatTimestamp
 } from '../utils/format';
+import type { DiagnosticEvent } from '../utils/diagnostics';
 
 export type MetricsRange = '1h' | '24h' | '7d' | 'all';
 
@@ -25,6 +26,7 @@ export interface ObservabilityPanelProps {
   onRefresh: () => void;
   selectedWorkerId: string;
   onSelectWorker: (id: string) => void;
+  diagnostics?: DiagnosticEvent[];
 }
 
 const RANGE_OPTIONS: Array<{ value: MetricsRange; label: string }> = [
@@ -71,29 +73,68 @@ function formatRate(value: number): string {
   return Math.round(value).toString();
 }
 
-function executionStatusBadge(status: ExecutionStatus): string {
+function executionStatusBadgeClasses(status: ExecutionStatus): string {
   switch (status) {
     case 'completed':
-      return 'badge-success';
+      return 'border-ok/30 bg-ok/10 text-ok';
     case 'failed':
-      return 'badge-danger';
+      return 'border-err/30 bg-err/10 text-err';
     case 'expired':
-      return 'badge-warning';
+      return 'border-warn/30 bg-warn/10 text-warn';
     default:
-      return 'badge-muted';
+      return 'border-border bg-subtle text-muted';
   }
+}
+
+function diagnosticLevelClasses(level: DiagnosticEvent['level']): string {
+  switch (level) {
+    case 'error':
+      return 'border-err/35 bg-err/10 text-err';
+    case 'warn':
+      return 'border-warn/35 bg-warn/10 text-warn';
+    default:
+      return 'border-border bg-subtle text-muted';
+  }
+}
+
+function getSafeByWorkerEntries(bucket: TimelineBucket): Array<[string, number]> {
+  const byWorker = bucket.byWorker;
+  if (!byWorker || typeof byWorker !== 'object') {
+    return [];
+  }
+  const entries: Array<[string, number]> = [];
+  for (const key of Object.keys(byWorker)) {
+    if (Object.hasOwn(byWorker, key)) {
+      const val = byWorker[key];
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        entries.push([key, val]);
+      }
+    }
+  }
+  return entries;
 }
 
 export function ObservabilityPanel(props: ObservabilityPanelProps) {
   const [hoveredBucketIdx, setHoveredBucketIdx] = createSignal<number | null>(null);
+  let selectRef: HTMLSelectElement | undefined;
 
   const rankedDevices = createMemo<DeviceMetrics[]>(() => {
     const devices = props.metrics?.devices ?? [];
     return [...devices].sort((a, b) => {
       if (b.completed !== a.completed) return b.completed - a.completed;
-      if (b.shareOfWorkPct !== a.shareOfWorkPct) return b.shareOfWorkPct - a.shareOfWorkPct;
+      const aShare = Number.isFinite(a.shareOfWorkPct) ? a.shareOfWorkPct : 0;
+      const bShare = Number.isFinite(b.shareOfWorkPct) ? b.shareOfWorkPct : 0;
+      if (bShare !== aShare) return bShare - aShare;
       return b.totalComputeMs - a.totalComputeMs;
     });
+  });
+
+  createEffect(() => {
+    const target = props.selectedWorkerId;
+    rankedDevices();
+    if (selectRef && selectRef.value !== target) {
+      selectRef.value = target;
+    }
   });
 
   const workerMeta = createMemo(() => {
@@ -106,18 +147,8 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
       nameMap.set(dev.workerId, dev.workerName || dev.workerId);
     });
 
-    // Also include any worker IDs appearing only in timeline or recent records.
+    // Populate recent[].workerName before falling back to truncated timeline IDs.
     let nextIdx = devices.length;
-    const timeline = props.metrics?.timeline ?? [];
-    for (const bucket of timeline) {
-      for (const workerId of Object.keys(bucket.byWorker)) {
-        if (!colorMap.has(workerId)) {
-          colorMap.set(workerId, WORKER_PALETTE[nextIdx % WORKER_PALETTE.length] ?? '#38bdf8');
-          nameMap.set(workerId, workerId.slice(0, 12));
-          nextIdx += 1;
-        }
-      }
-    }
     const recent = props.metrics?.recent ?? [];
     for (const rec of recent) {
       if (!nameMap.has(rec.workerId)) {
@@ -126,6 +157,18 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
       if (!colorMap.has(rec.workerId)) {
         colorMap.set(rec.workerId, WORKER_PALETTE[nextIdx % WORKER_PALETTE.length] ?? '#38bdf8');
         nextIdx += 1;
+      }
+    }
+    const timeline = props.metrics?.timeline ?? [];
+    for (const bucket of timeline) {
+      for (const [workerId] of getSafeByWorkerEntries(bucket)) {
+        if (!colorMap.has(workerId)) {
+          colorMap.set(workerId, WORKER_PALETTE[nextIdx % WORKER_PALETTE.length] ?? '#38bdf8');
+          if (!nameMap.has(workerId)) {
+            nameMap.set(workerId, workerId.slice(0, 12));
+          }
+          nextIdx += 1;
+        }
       }
     }
 
@@ -152,7 +195,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
       }
     }
     for (const bucket of props.metrics?.timeline ?? []) {
-      for (const workerId of Object.keys(bucket.byWorker)) {
+      for (const [workerId] of getSafeByWorkerEntries(bucket)) {
         if (!seen.has(workerId)) {
           seen.add(workerId);
           items.push({
@@ -215,7 +258,10 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
     let hasExpired = false;
 
     for (const bucket of timeline) {
-      const workerSum = Object.values(bucket.byWorker).reduce((acc, n) => acc + Math.max(0, n), 0);
+      let workerSum = 0;
+      for (const [, val] of getSafeByWorkerEntries(bucket)) {
+        workerSum += val;
+      }
       const bucketTotal = Math.max(bucket.completed, workerSum);
       if (bucketTotal > maxTotal) maxTotal = bucketTotal;
       if (bucket.failed > 0) hasFailed = true;
@@ -234,9 +280,9 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
       const slotX = CHART_PAD_LEFT + idx * slotW;
       const barX = slotX + (slotW - barW) / 2;
 
-      const entries = Object.entries(bucket.byWorker)
-        .filter(([, count]) => count > 0)
-        .sort(([a], [b]) => a.localeCompare(b));
+      const entries = getSafeByWorkerEntries(bucket).sort(([a], [b]) =>
+        a.localeCompare(b)
+      );
 
       let currentTop = baselineY;
       const segments: Array<{
@@ -345,47 +391,36 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
     props.onSelectWorker(props.selectedWorkerId === workerId ? '' : workerId);
   }
 
+  const diagnosticEvents = createMemo(() => {
+    const list = props.diagnostics ?? [];
+    return [...list].sort((a, b) => b.timestamp - a.timestamp);
+  });
+
+  const diagnosticErrorCount = createMemo(
+    () => diagnosticEvents().filter((ev) => ev.level === 'error').length
+  );
+
   return (
-    <section class="panel tg-obs" aria-label="Cross-Device Historical Observability">
+    <section
+      class="tg-obs min-w-0 rounded-2xl border border-border bg-surface p-4 shadow-[var(--tg-shadow-panel)] sm:p-5"
+      aria-label="Cross-Device Historical Observability"
+    >
       {/* Toolbar */}
-      <div
-        class="panel-header tg-obs-toolbar"
-        style={{
-          display: 'flex',
-          'flex-wrap': 'wrap',
-          'align-items': 'center',
-          'justify-content': 'space-between',
-          gap: '12px'
-        }}
-      >
-        <div>
-          <h2 class="panel-title">Cross-Device Observability</h2>
-          <p class="panel-subtitle">
+      <div class="tg-obs-toolbar flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div class="min-w-0">
+          <h2 class="text-base font-semibold tracking-tight text-ink">
+            Cross-Device Observability
+          </h2>
+          <p class="mt-0.5 text-xs leading-relaxed text-muted">
             Historical throughput, per-device work shares, latency percentiles, and execution audit trail.
           </p>
         </div>
 
-        <div
-          class="tg-obs-controls"
-          style={{
-            display: 'flex',
-            'flex-wrap': 'wrap',
-            'align-items': 'center',
-            gap: '8px'
-          }}
-        >
+        <div class="tg-obs-controls flex flex-wrap items-center gap-2">
           <div
-            class="tg-obs-range-group"
+            class="tg-obs-range-group inline-flex items-center gap-1 rounded-xl border border-border bg-subtle p-1"
             role="group"
             aria-label="Time range"
-            style={{
-              display: 'inline-flex',
-              background: 'var(--surface-muted)',
-              border: '1px solid var(--border)',
-              'border-radius': 'var(--radius-sm)',
-              padding: '3px',
-              gap: '2px'
-            }}
           >
             <For each={RANGE_OPTIONS}>
               {(opt) => {
@@ -393,17 +428,13 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                 return (
                   <button
                     type="button"
-                    class={`btn btn-sm tg-obs-range-btn ${active() ? 'active' : ''}`}
+                    class={`tg-obs-range-btn cursor-pointer rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                      active()
+                        ? 'active bg-surface text-accent shadow-xs ring-1 ring-border-strong'
+                        : 'text-muted hover:bg-elevated/60 hover:text-ink'
+                    }`}
                     aria-pressed={active()}
                     onClick={() => props.onRangeChange(opt.value)}
-                    style={{
-                      padding: '5px 10px',
-                      border: active()
-                        ? '1px solid var(--border-strong)'
-                        : '1px solid transparent',
-                      background: active() ? 'var(--surface-elevated)' : 'transparent',
-                      color: active() ? 'var(--accent)' : 'var(--text-muted)'
-                    }}
                   >
                     {opt.label}
                   </button>
@@ -413,11 +444,11 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
           </div>
 
           <select
-            class="select tg-obs-device-select"
+            ref={selectRef}
+            class="tg-obs-device-select min-w-[148px] max-w-full cursor-pointer rounded-xl border border-border bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-border-strong focus:border-accent/60 focus:outline-none"
             aria-label="Filter by device"
             value={props.selectedWorkerId}
             onChange={(e) => props.onSelectWorker(e.currentTarget.value)}
-            style={{ width: 'auto', 'min-width': '160px' }}
           >
             <option value="">All devices</option>
             <For each={rankedDevices()}>
@@ -441,7 +472,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
 
           <button
             type="button"
-            class="btn btn-sm tg-obs-refresh-btn"
+            class="tg-obs-refresh-btn inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-border-strong bg-elevated px-3 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-accent/50 hover:text-accent disabled:cursor-not-allowed disabled:opacity-55"
             disabled={props.loading}
             onClick={() => props.onRefresh()}
           >
@@ -452,19 +483,24 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
 
       {/* Error Banner */}
       <Show when={props.error}>
-        <div class="alert alert-danger tg-obs-error" role="alert" style={{ 'margin-bottom': '16px' }}>
+        <div
+          class="tg-obs-error mt-4 rounded-xl border border-err/35 bg-err/10 px-3.5 py-2.5 text-xs font-medium text-err"
+          role="alert"
+        >
           {props.error}
         </div>
       </Show>
 
       {/* Initial Loading State */}
       <Show when={props.loading && !props.metrics}>
-        <div class="empty-state tg-obs-loading">Loading observability metrics...</div>
+        <div class="tg-obs-loading mt-4 rounded-xl border border-dashed border-border-strong bg-elevated/40 px-4 py-8 text-center text-sm text-muted">
+          Loading observability metrics...
+        </div>
       </Show>
 
       {/* Empty Fallback when no metrics loaded */}
       <Show when={!props.loading && !props.metrics && !props.error}>
-        <div class="empty-state tg-obs-empty">
+        <div class="tg-obs-empty mt-4 rounded-xl border border-dashed border-border-strong bg-elevated/40 px-4 py-8 text-center text-sm text-muted">
           No historical observability metrics available yet.
         </div>
       </Show>
@@ -472,110 +508,63 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
       {/* Main Content */}
       <Show when={props.metrics}>
         {(snapshot) => (
-          <div class="stack-lg tg-obs-body">
+          <div class="tg-obs-body mt-4 flex flex-col gap-5">
             {/* 4-Card KPI Strip */}
-            <div
-              class="tg-obs-kpis"
-              style={{
-                display: 'grid',
-                'grid-template-columns': 'repeat(auto-fit, minmax(190px, 1fr))',
-                gap: '12px'
-              }}
-            >
-              <div class="stat-box tg-obs-kpi">
-                <div class="stat-label">Total Executions</div>
-                <div
-                  class="stat-value"
-                  style={{ 'font-variant-numeric': 'tabular-nums' }}
-                >
+            <div class="tg-obs-kpis grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <div class="tg-obs-kpi rounded-xl border border-border bg-elevated/60 p-3.5">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                  Total Executions
+                </div>
+                <div class="mt-1 text-2xl font-bold tracking-tight tabular-nums text-ink">
                   {snapshot().summary.totalExecutions.toLocaleString()}
                 </div>
-                <div
-                  class="tg-obs-kpi-sub"
-                  style={{
-                    'font-size': '0.76rem',
-                    color: 'var(--text-muted)',
-                    'margin-top': '4px',
-                    'font-variant-numeric': 'tabular-nums'
-                  }}
-                >
+                <div class="tg-obs-kpi-sub mt-1 text-xs tabular-nums text-muted">
                   {formatPercent(snapshot().summary.successRate)} success (
                   {snapshot().summary.completed} ok
                   <Show when={snapshot().summary.failed > 0}>
-                    , {snapshot().summary.failed} fail
+                    , <span class="text-err">{snapshot().summary.failed} fail</span>
                   </Show>
                   <Show when={snapshot().summary.expired > 0}>
-                    , {snapshot().summary.expired} exp
+                    , <span class="text-warn">{snapshot().summary.expired} exp</span>
                   </Show>
                   )
                 </div>
               </div>
 
-              <div class="stat-box tg-obs-kpi">
-                <div class="stat-label">Total Compute Time</div>
-                <div
-                  class="stat-value"
-                  style={{ 'font-variant-numeric': 'tabular-nums' }}
-                >
+              <div class="tg-obs-kpi rounded-xl border border-border bg-elevated/60 p-3.5">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                  Total Compute Time
+                </div>
+                <div class="mt-1 text-2xl font-bold tracking-tight tabular-nums text-ink">
                   {formatDuration(snapshot().summary.totalComputeMs)}
                 </div>
-                <div
-                  class="tg-obs-kpi-sub"
-                  style={{
-                    'font-size': '0.76rem',
-                    color: 'var(--text-muted)',
-                    'margin-top': '4px',
-                    'font-variant-numeric': 'tabular-nums'
-                  }}
-                >
+                <div class="tg-obs-kpi-sub mt-1 text-xs tabular-nums text-muted">
                   Avg {formatDuration(snapshot().summary.avgMs)} / task
                 </div>
               </div>
 
-              <div class="stat-box tg-obs-kpi">
-                <div class="stat-label">Median / P95 Speed</div>
-                <div
-                  class="stat-value"
-                  style={{
-                    'font-variant-numeric': 'tabular-nums',
-                    'font-size': '1.18rem'
-                  }}
-                >
+              <div class="tg-obs-kpi rounded-xl border border-border bg-elevated/60 p-3.5">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                  Median / P95 Speed
+                </div>
+                <div class="mt-1 text-xl font-bold tracking-tight tabular-nums text-ink">
                   {formatDuration(snapshot().summary.p50Ms)} /{' '}
                   {formatDuration(snapshot().summary.p95Ms)}
                 </div>
-                <div
-                  class="tg-obs-kpi-sub"
-                  style={{
-                    'font-size': '0.76rem',
-                    color: 'var(--text-muted)',
-                    'margin-top': '4px'
-                  }}
-                >
+                <div class="tg-obs-kpi-sub mt-1 text-xs text-muted">
                   P50 / P95 execution latency
                 </div>
               </div>
 
-              <div class="stat-box tg-obs-kpi">
-                <div class="stat-label">Throughput</div>
-                <div
-                  class="stat-value"
-                  style={{ 'font-variant-numeric': 'tabular-nums' }}
-                >
-                  {formatRate(snapshot().summary.tasksPerMin)}{' '}
-                  <span style={{ 'font-size': '0.82rem', color: 'var(--text-muted)' }}>
-                    /min
-                  </span>
+              <div class="tg-obs-kpi rounded-xl border border-border bg-elevated/60 p-3.5">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                  Throughput
                 </div>
-                <div
-                  class="tg-obs-kpi-sub"
-                  style={{
-                    'font-size': '0.76rem',
-                    color: 'var(--text-muted)',
-                    'margin-top': '4px',
-                    'font-variant-numeric': 'tabular-nums'
-                  }}
-                >
+                <div class="mt-1 text-2xl font-bold tracking-tight tabular-nums text-ink">
+                  {formatRate(snapshot().summary.tasksPerMin)}{' '}
+                  <span class="text-sm font-medium text-muted">/min</span>
+                </div>
+                <div class="tg-obs-kpi-sub mt-1 text-xs tabular-nums text-muted">
                   {rankedDevices().length}{' '}
                   {rankedDevices().length === 1 ? 'device' : 'devices'} contributed
                 </div>
@@ -583,73 +572,27 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
             </div>
 
             {/* Stacked Historical Timeline Chart */}
-            <div
-              class="tg-obs-section tg-obs-timeline"
-              style={{
-                background: 'var(--surface-muted)',
-                border: '1px solid var(--border)',
-                'border-radius': 'var(--radius-sm)',
-                padding: '16px',
-                display: 'flex',
-                'flex-direction': 'column',
-                gap: '12px'
-              }}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  'flex-wrap': 'wrap',
-                  'align-items': 'center',
-                  'justify-content': 'space-between',
-                  gap: '8px'
-                }}
-              >
-                <h3 style={{ margin: 0, 'font-size': '0.96rem', 'font-weight': 700 }}>
-                  Execution Timeline
-                </h3>
-                <div
-                  class="tg-obs-legend"
-                  style={{
-                    display: 'flex',
-                    'flex-wrap': 'wrap',
-                    'align-items': 'center',
-                    gap: '10px',
-                    'font-size': '0.76rem'
-                  }}
-                >
+            <div class="tg-obs-section tg-obs-timeline flex flex-col gap-3 rounded-xl border border-border bg-elevated/50 p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="text-sm font-semibold text-ink">Execution Timeline</h3>
+                <div class="tg-obs-legend flex flex-wrap items-center gap-2 text-xs">
                   <For each={legendWorkers()}>
                     {(item) => {
                       const isSelected = () => props.selectedWorkerId === item.workerId;
                       return (
                         <button
                           type="button"
-                          class={`tg-obs-legend-item ${isSelected() ? 'active' : ''}`}
+                          class={`tg-obs-legend-item inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                            isSelected()
+                              ? 'active bg-accent/10 text-ink'
+                              : 'border-transparent text-muted hover:bg-surface hover:text-ink'
+                          }`}
+                          style={isSelected() ? { 'border-color': item.color } : undefined}
                           onClick={() => toggleWorker(item.workerId)}
-                          style={{
-                            appearance: 'none',
-                            border: isSelected()
-                              ? `1px solid ${item.color}`
-                              : '1px solid transparent',
-                            background: isSelected()
-                              ? 'rgba(56, 189, 248, 0.1)'
-                              : 'transparent',
-                            color: 'var(--text-muted)',
-                            'border-radius': '999px',
-                            padding: '2px 8px',
-                            display: 'inline-flex',
-                            'align-items': 'center',
-                            gap: '5px',
-                            cursor: 'pointer'
-                          }}
                         >
                           <span
-                            style={{
-                              width: '8px',
-                              height: '8px',
-                              'border-radius': '2px',
-                              background: item.color,
-                              display: 'inline-block'
-                            }}
+                            class="inline-block size-2 rounded-[2px]"
+                            style={{ background: item.color }}
                           />
                           <span>{item.name}</span>
                         </button>
@@ -657,47 +600,14 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                     }}
                   </For>
                   <Show when={chartLayout().hasFailed}>
-                    <span
-                      class="tg-obs-legend-item"
-                      style={{
-                        display: 'inline-flex',
-                        'align-items': 'center',
-                        gap: '5px',
-                        color: 'var(--danger)'
-                      }}
-                    >
-                      <span
-                        style={{
-                          width: '8px',
-                          height: '8px',
-                          'border-radius': '50%',
-                          background: 'var(--danger)',
-                          display: 'inline-block'
-                        }}
-                      />
+                    <span class="tg-obs-legend-item inline-flex items-center gap-1.5 text-[11px] font-medium text-err">
+                      <span class="inline-block size-2 rounded-full bg-err" />
                       Failed
                     </span>
                   </Show>
                   <Show when={chartLayout().hasExpired}>
-                    <span
-                      class="tg-obs-legend-item"
-                      style={{
-                        display: 'inline-flex',
-                        'align-items': 'center',
-                        gap: '5px',
-                        color: 'var(--warning)'
-                      }}
-                    >
-                      <span
-                        style={{
-                          width: '8px',
-                          height: '8px',
-                          'border-radius': '2px',
-                          transform: 'rotate(45deg)',
-                          background: 'var(--warning)',
-                          display: 'inline-block'
-                        }}
-                      />
+                    <span class="tg-obs-legend-item inline-flex items-center gap-1.5 text-[11px] font-medium text-warn">
+                      <span class="inline-block size-2 rotate-45 rounded-[2px] bg-warn" />
                       Expired
                     </span>
                   </Show>
@@ -707,23 +617,17 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
               <Show
                 when={snapshot().timeline.length > 0}
                 fallback={
-                  <div class="empty-state">
+                  <div class="rounded-lg border border-dashed border-border-strong bg-subtle/40 px-4 py-6 text-center text-xs text-muted">
                     No timeline buckets recorded in this window yet.
                   </div>
                 }
               >
-                <div style={{ position: 'relative' }}>
+                <div class="relative overflow-x-auto">
                   <svg
-                    class="tg-obs-chart"
+                    class="tg-obs-chart block h-auto w-full min-w-[540px] overflow-visible"
                     viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
-                    role="img"
+                    role="group"
                     aria-label={`Stacked historical timeline across ${snapshot().timeline.length} buckets`}
-                    style={{
-                      display: 'block',
-                      width: '100%',
-                      height: 'auto',
-                      overflow: 'visible'
-                    }}
                   >
                     {/* Y-axis gridlines & labels */}
                     <For each={chartLayout().yTicks}>
@@ -738,7 +642,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                               y1={y}
                               x2={CHART_WIDTH - CHART_PAD_RIGHT}
                               y2={y}
-                              stroke="var(--border)"
+                              stroke="var(--color-border)"
                               stroke-width="1"
                               stroke-dasharray={tick === 0 ? undefined : '3 4'}
                             />
@@ -746,7 +650,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                               x={CHART_PAD_LEFT - 8}
                               y={y + 4}
                               text-anchor="end"
-                              fill="var(--text-dim)"
+                              fill="var(--color-dim)"
                               font-size="11"
                               font-family="var(--font-mono)"
                             >
@@ -769,7 +673,8 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                 y={CHART_PAD_TOP}
                                 width={bar.slotW}
                                 height={chartLayout().plotH}
-                                fill="rgba(56, 189, 248, 0.08)"
+                                fill="var(--color-accent)"
+                                fill-opacity="0.09"
                                 rx="3"
                               />
                             </Show>
@@ -787,7 +692,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                   opacity={
                                     props.selectedWorkerId &&
                                     seg.workerId !== props.selectedWorkerId
-                                      ? 0.28
+                                      ? 0.25
                                       : 0.92
                                   }
                                 />
@@ -800,8 +705,8 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                 cx={bar.centerX}
                                 cy={Math.max(CHART_PAD_TOP - 6, bar.topY - 7)}
                                 r="3.5"
-                                fill="var(--danger)"
-                                stroke="var(--bg)"
+                                fill="var(--color-err)"
+                                stroke="var(--color-surface)"
                                 stroke-width="1"
                               />
                             </Show>
@@ -813,15 +718,15 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                 y={Math.max(CHART_PAD_TOP - 9, bar.topY - 10)}
                                 width="6"
                                 height="6"
-                                fill="var(--warning)"
-                                stroke="var(--bg)"
+                                fill="var(--color-warn)"
+                                stroke="var(--color-surface)"
                                 stroke-width="1"
                                 transform={`rotate(45 ${bar.centerX + (bar.bucket.failed > 0 ? 8 : 0)} ${Math.max(CHART_PAD_TOP - 6, bar.topY - 7)})`}
                               />
                             </Show>
 
                             <rect
-                              class="tg-obs-hit"
+                              class="tg-obs-hit cursor-crosshair"
                               x={bar.slotX}
                               y={CHART_PAD_TOP}
                               width={bar.slotW}
@@ -833,6 +738,11 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                               onMouseLeave={() => setHoveredBucketIdx(null)}
                               onFocus={() => setHoveredBucketIdx(bar.idx)}
                               onBlur={() => setHoveredBucketIdx(null)}
+                              onClick={() =>
+                                setHoveredBucketIdx((prev) =>
+                                  prev === bar.idx ? null : bar.idx
+                                )
+                              }
                             />
                           </g>
                         );
@@ -846,7 +756,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                           x={lbl.x}
                           y={CHART_HEIGHT - 6}
                           text-anchor={lbl.anchor}
-                          fill="var(--text-dim)"
+                          fill="var(--color-dim)"
                           font-size="11"
                           font-family="var(--font-mono)"
                         >
@@ -855,95 +765,58 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                       )}
                     </For>
                   </svg>
-
-                  {/* Hover Tooltip */}
-                  <Show when={hoveredBucket()}>
-                    {(bucket) => (
-                      <div
-                        class="tg-obs-tooltip"
-                        role="status"
-                        aria-live="polite"
-                        style={{
-                          'margin-top': '8px',
-                          padding: '8px 12px',
-                          'border-radius': 'var(--radius-sm)',
-                          background: 'var(--surface-elevated)',
-                          border: '1px solid var(--border-strong)',
-                          'font-size': '0.78rem',
-                          'font-variant-numeric': 'tabular-nums',
-                          display: 'flex',
-                          'flex-wrap': 'wrap',
-                          'align-items': 'center',
-                          gap: '12px'
-                        }}
-                      >
-                        <span class="mono" style={{ 'font-weight': 700, color: 'var(--text)' }}>
-                          {formatTimestamp(bucket().bucketStart)} –{' '}
-                          {formatTimestamp(bucket().bucketEnd)}
-                        </span>
-                        <span style={{ color: 'var(--success)' }}>
-                          {bucket().completed} completed
-                        </span>
-                        <Show when={bucket().failed > 0}>
-                          <span style={{ color: 'var(--danger)' }}>
-                            {bucket().failed} failed
-                          </span>
-                        </Show>
-                        <Show when={bucket().expired > 0}>
-                          <span style={{ color: 'var(--warning)' }}>
-                            {bucket().expired} expired
-                          </span>
-                        </Show>
-                        <span style={{ color: 'var(--text-muted)' }}>
-                          Avg {formatDuration(bucket().avgDurationMs)}
-                        </span>
-                        <For
-                          each={Object.entries(bucket().byWorker).filter(([, c]) => c > 0)}
-                        >
-                          {([wId, count]) => (
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                'align-items': 'center',
-                                gap: '4px',
-                                color: 'var(--text-muted)'
-                              }}
-                            >
-                              <span
-                                style={{
-                                  width: '7px',
-                                  height: '7px',
-                                  'border-radius': '2px',
-                                  background: workerColor(wId),
-                                  display: 'inline-block'
-                                }}
-                              />
-                              {workerLabel(wId)}: {count}
-                            </span>
-                          )}
-                        </For>
-                      </div>
-                    )}
-                  </Show>
                 </div>
+
+                {/* Hover Tooltip (outside overflow-x-auto so it never scrolls or clips) */}
+                <Show when={hoveredBucket()}>
+                  {(bucket) => (
+                    <div
+                      class="tg-obs-tooltip mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border-strong bg-surface px-3 py-2 text-xs tabular-nums shadow-sm"
+                      role="status"
+                      aria-live="polite"
+                    >
+                      <span class="font-mono font-semibold text-ink">
+                        {formatTimestamp(bucket().bucketStart)} –{' '}
+                        {formatTimestamp(bucket().bucketEnd)}
+                      </span>
+                      <span class="font-medium text-ok">
+                        {bucket().completed} completed
+                      </span>
+                      <Show when={bucket().failed > 0}>
+                        <span class="font-medium text-err">
+                          {bucket().failed} failed
+                        </span>
+                      </Show>
+                      <Show when={bucket().expired > 0}>
+                        <span class="font-medium text-warn">
+                          {bucket().expired} expired
+                        </span>
+                      </Show>
+                      <span class="text-muted">
+                        Avg {formatDuration(bucket().avgDurationMs)}
+                      </span>
+                      <For each={getSafeByWorkerEntries(bucket())}>
+                        {([wId, count]) => (
+                          <span class="inline-flex items-center gap-1.5 text-muted">
+                            <span
+                              class="inline-block size-2 rounded-[2px]"
+                              style={{ background: workerColor(wId) }}
+                            />
+                            {workerLabel(wId)}: {count}
+                          </span>
+                        )}
+                      </For>
+                    </div>
+                  )}
+                </Show>
               </Show>
             </div>
 
             {/* Per-Device Historical Leaderboard */}
-            <div class="tg-obs-section tg-obs-leaderboard stack-md">
-              <div
-                style={{
-                  display: 'flex',
-                  'flex-wrap': 'wrap',
-                  'align-items': 'center',
-                  'justify-content': 'space-between',
-                  gap: '8px'
-                }}
-              >
-                <h3 style={{ margin: 0, 'font-size': '0.96rem', 'font-weight': 700 }}>
-                  Device Leaderboard
-                </h3>
-                <span style={{ 'font-size': '0.78rem', color: 'var(--text-muted)' }}>
+            <div class="tg-obs-section tg-obs-leaderboard flex flex-col gap-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="text-sm font-semibold text-ink">Device Leaderboard</h3>
+                <span class="text-xs text-muted">
                   Click any device row to filter the execution ledger
                 </span>
               </div>
@@ -951,35 +824,41 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
               <Show
                 when={rankedDevices().length > 0}
                 fallback={
-                  <div class="empty-state">
+                  <div class="rounded-xl border border-dashed border-border-strong bg-elevated/40 px-4 py-6 text-center text-xs text-muted">
                     No devices have completed tasks in this window yet.
                   </div>
                 }
               >
-                <div class="table-wrap">
-                  <table class="data-table tg-obs-table">
+                <div class="overflow-x-auto rounded-xl border border-border bg-elevated/35">
+                  <table class="tg-obs-table w-full border-collapse text-left text-xs">
                     <thead>
-                      <tr>
-                        <th>#</th>
-                        <th>Device</th>
-                        <th>Work Share</th>
-                        <th>Done / Fail / Exp</th>
-                        <th>Avg / P50 / P95</th>
-                        <th>Compute Time</th>
-                        <th>Tasks/min</th>
-                        <th>Last Active</th>
+                      <tr class="border-b border-border bg-subtle/70 text-[11px] font-semibold uppercase tracking-wider text-muted">
+                        <th class="px-3 py-2.5">#</th>
+                        <th class="px-3 py-2.5">Device</th>
+                        <th class="min-w-[148px] px-3 py-2.5">Work Share</th>
+                        <th class="whitespace-nowrap px-3 py-2.5">Done / Fail / Exp</th>
+                        <th class="whitespace-nowrap px-3 py-2.5">Avg / P50 / P95</th>
+                        <th class="whitespace-nowrap px-3 py-2.5">Compute Time</th>
+                        <th class="whitespace-nowrap px-3 py-2.5">Tasks/min</th>
+                        <th class="whitespace-nowrap px-3 py-2.5">Last Active</th>
                       </tr>
                     </thead>
-                    <tbody>
+                    <tbody class="divide-y divide-border">
                       <For each={rankedDevices()}>
                         {(device, idx) => {
                           const isSelected = () => props.selectedWorkerId === device.workerId;
                           const sharePct = () =>
-                            Math.max(0, Math.min(100, device.shareOfWorkPct));
+                            Number.isFinite(device.shareOfWorkPct)
+                              ? Math.max(0, Math.min(100, device.shareOfWorkPct))
+                              : 0;
                           return (
                             <tr
-                              class={`tg-obs-device-row ${isSelected() ? 'tg-obs-row-selected local-row' : ''}`}
-                              aria-selected={isSelected()}
+                              class={`tg-obs-device-row cursor-pointer transition-colors ${
+                                isSelected()
+                                  ? 'tg-obs-row-selected bg-accent/10 ring-1 ring-inset ring-accent/40'
+                                  : 'hover:bg-elevated/80'
+                              }`}
+                              data-selected={isSelected() ? 'true' : undefined}
                               tabIndex={0}
                               onClick={() => toggleWorker(device.workerId)}
                               onKeyDown={(e) => {
@@ -988,132 +867,73 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                                   toggleWorker(device.workerId);
                                 }
                               }}
-                              style={{ cursor: 'pointer' }}
                             >
-                              <td
-                                data-label="#"
-                                class="mono"
-                                style={{
-                                  'font-variant-numeric': 'tabular-nums',
-                                  color: 'var(--text-muted)'
-                                }}
-                              >
+                              <td class="px-3 py-2.5 font-mono tabular-nums text-dim">
                                 {idx() + 1}
                               </td>
-                              <td data-label="Device">
-                                <div
-                                  style={{
-                                    display: 'flex',
-                                    'align-items': 'center',
-                                    gap: '8px',
-                                    'font-weight': 700
-                                  }}
-                                >
+                              <td class="px-3 py-2.5">
+                                <div class="flex items-center gap-2 font-semibold text-ink">
                                   <span
-                                    style={{
-                                      width: '9px',
-                                      height: '9px',
-                                      'border-radius': '3px',
-                                      background: workerColor(device.workerId),
-                                      'flex-shrink': 0
-                                    }}
+                                    class="size-2.5 shrink-0 rounded-[3px]"
+                                    style={{ background: workerColor(device.workerId) }}
                                   />
-                                  <span>{device.workerName || device.workerId}</span>
+                                  <span class="whitespace-nowrap">
+                                    {device.workerName || device.workerId}
+                                  </span>
                                 </div>
-                                <div
-                                  class="job-meta"
-                                  style={{ 'margin-top': '2px', 'font-size': '0.76rem' }}
-                                >
+                                <div class="mt-0.5 flex flex-wrap gap-x-2 font-mono text-[11px] text-dim">
                                   <span>{device.platform || 'unknown'}</span>
                                   <Show when={device.gpuRenderer}>
                                     <span>{device.gpuRenderer}</span>
                                   </Show>
                                 </div>
                               </td>
-                              <td data-label="Work Share" style={{ 'min-width': '140px' }}>
-                                <div
-                                  class="tg-obs-share-row"
-                                  style={{
-                                    display: 'flex',
-                                    'align-items': 'center',
-                                    gap: '8px'
-                                  }}
-                                >
-                                  <div
-                                    class="progress-track tg-obs-share-bar"
-                                    style={{ flex: 1, height: '7px' }}
-                                  >
+                              <td class="min-w-[148px] px-3 py-2.5">
+                                <div class="tg-obs-share-row flex items-center gap-2">
+                                  <div class="tg-obs-share-bar h-2 flex-1 overflow-hidden rounded-full border border-border bg-subtle">
                                     <div
-                                      class="progress-fill"
+                                      class="h-full rounded-full transition-[width] duration-300"
                                       style={{
                                         width: `${sharePct()}%`,
                                         background: workerColor(device.workerId)
                                       }}
                                     />
                                   </div>
-                                  <span
-                                    class="mono"
-                                    style={{
-                                      'font-size': '0.78rem',
-                                      'font-variant-numeric': 'tabular-nums',
-                                      'min-width': '42px',
-                                      'text-align': 'right'
-                                    }}
-                                  >
+                                  <span class="min-w-[44px] text-right font-mono text-[11px] font-medium tabular-nums text-ink">
                                     {sharePct().toFixed(1)}%
                                   </span>
                                 </div>
                               </td>
-                              <td
-                                data-label="Done / Fail / Exp"
-                                class="mono"
-                                style={{ 'font-variant-numeric': 'tabular-nums', 'white-space': 'nowrap' }}
-                              >
-                                <span style={{ color: 'var(--success)' }}>{device.completed}</span>
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-dim">
+                                <span class="font-semibold text-ok">{device.completed}</span>
                                 {' / '}
                                 <span
-                                  style={{
-                                    color: device.failed > 0 ? 'var(--danger)' : 'var(--text-dim)'
-                                  }}
+                                  class={
+                                    device.failed > 0 ? 'font-semibold text-err' : 'text-dim'
+                                  }
                                 >
                                   {device.failed}
                                 </span>
                                 {' / '}
                                 <span
-                                  style={{
-                                    color: device.expired > 0 ? 'var(--warning)' : 'var(--text-dim)'
-                                  }}
+                                  class={
+                                    device.expired > 0 ? 'font-semibold text-warn' : 'text-dim'
+                                  }
                                 >
                                   {device.expired}
                                 </span>
                               </td>
-                              <td
-                                data-label="Avg / P50 / P95"
-                                class="mono"
-                                style={{ 'font-variant-numeric': 'tabular-nums', 'white-space': 'nowrap' }}
-                              >
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-ink">
                                 {formatDuration(device.avgMs)} / {formatDuration(device.p50Ms)} /{' '}
                                 {formatDuration(device.p95Ms)}
                               </td>
-                              <td
-                                data-label="Compute Time"
-                                class="mono"
-                                style={{ 'font-variant-numeric': 'tabular-nums', 'white-space': 'nowrap' }}
-                              >
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-ink">
                                 {formatDuration(device.totalComputeMs)}
                               </td>
-                              <td
-                                data-label="Tasks/min"
-                                class="mono"
-                                style={{ 'font-variant-numeric': 'tabular-nums', 'white-space': 'nowrap' }}
-                              >
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-ink">
                                 {formatRate(device.tasksPerMin)}
                               </td>
-                              <td
-                                data-label="Last Active"
-                                class="mono"
-                                style={{ 'white-space': 'nowrap', color: 'var(--text-muted)' }}
-                              >
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono text-muted">
                                 {formatRelativeTime(device.lastActiveAt)}
                               </td>
                             </tr>
@@ -1127,85 +947,45 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
             </div>
 
             {/* Per-Executor Breakdown Pills */}
-            <div class="tg-obs-section tg-obs-executors stack-md">
-              <h3 style={{ margin: 0, 'font-size': '0.96rem', 'font-weight': 700 }}>
-                Executor Breakdown
-              </h3>
-              <div
-                style={{
-                  display: 'flex',
-                  'flex-wrap': 'wrap',
-                  gap: '10px'
-                }}
-              >
+            <div class="tg-obs-section tg-obs-executors flex flex-col gap-2.5">
+              <h3 class="text-sm font-semibold text-ink">Executor Breakdown</h3>
+              <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                 <For each={executorBreakdown()}>
                   {(exec) => {
                     const total = () => exec.completed + exec.failed + exec.expired;
                     return (
                       <div
-                        class={`tg-obs-executor-pill ${total() > 0 ? 'active' : 'muted'}`}
-                        style={{
-                          padding: '8px 12px',
-                          'border-radius': 'var(--radius-sm)',
-                          background: 'var(--surface-muted)',
-                          border:
-                            total() > 0
-                              ? '1px solid var(--border-strong)'
-                              : '1px solid var(--border)',
-                          display: 'flex',
-                          'flex-direction': 'column',
-                          gap: '2px',
-                          'min-width': '160px',
-                          opacity: total() > 0 ? 1 : 0.65
-                        }}
+                        class={`tg-obs-executor-pill flex flex-col gap-1 rounded-xl border p-3 transition-colors ${
+                          total() > 0
+                            ? 'active border-border-strong bg-elevated/70'
+                            : 'muted border-border bg-elevated/30 opacity-65'
+                        }`}
                       >
-                        <div
-                          style={{
-                            display: 'flex',
-                            'align-items': 'center',
-                            'justify-content': 'space-between',
-                            gap: '8px'
-                          }}
-                        >
-                          <span class="mono" style={{ 'font-size': '0.82rem', 'font-weight': 700 }}>
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="truncate font-mono text-xs font-semibold text-ink">
                             {exec.executor}
                           </span>
                           <span
-                            class={`badge ${total() > 0 ? 'badge-accent' : 'badge-muted'}`}
-                            style={{ 'font-variant-numeric': 'tabular-nums' }}
+                            class={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                              total() > 0
+                                ? 'border-accent/35 bg-accent/10 text-accent'
+                                : 'border-border bg-subtle text-muted'
+                            }`}
                           >
                             {exec.completed}
                           </span>
                         </div>
-                        <div
-                          class="mono"
-                          style={{
-                            'font-size': '0.73rem',
-                            'font-variant-numeric': 'tabular-nums',
-                            color: 'var(--text-muted)'
-                          }}
-                        >
+                        <div class="font-mono text-[11px] tabular-nums text-muted">
                           Avg {total() > 0 ? formatDuration(exec.avgMs) : '-'} | P95{' '}
                           {total() > 0 ? formatDuration(exec.p95Ms) : '-'}
                         </div>
                         <Show when={exec.failed > 0 || exec.expired > 0}>
-                          <div
-                            class="mono"
-                            style={{
-                              'font-size': '0.71rem',
-                              'font-variant-numeric': 'tabular-nums',
-                              color: 'var(--text-dim)'
-                            }}
-                          >
+                          <div class="flex flex-wrap gap-2 font-mono text-[11px] tabular-nums">
                             <Show when={exec.failed > 0}>
-                              <span style={{ color: 'var(--danger)' }}>
-                                {exec.failed} fail
-                              </span>{' '}
+                              <span class="text-err">{exec.failed} fail</span>
                             </Show>
                             <Show when={exec.expired > 0}>
-                              <span style={{ color: 'var(--warning)' }}>
-                                {exec.expired} exp
-                              </span>
+                              <span class="text-warn">{exec.expired} exp</span>
                             </Show>
                           </div>
                         </Show>
@@ -1216,130 +996,252 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
               </div>
             </div>
 
-            {/* Chronological Execution History Ledger */}
-            <div class="tg-obs-section tg-obs-ledger stack-md">
-              <div
-                style={{
-                  display: 'flex',
-                  'flex-wrap': 'wrap',
-                  'align-items': 'center',
-                  'justify-content': 'space-between',
-                  gap: '8px'
-                }}
-              >
-                <h3 style={{ margin: 0, 'font-size': '0.96rem', 'font-weight': 700 }}>
-                  Execution History Ledger
-                </h3>
+            {/* Progressive Disclosure: Chronological Execution History Ledger */}
+            <details
+              open
+              class="tg-obs-section tg-obs-ledger group overflow-hidden rounded-xl border border-border bg-elevated/35"
+            >
+              <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-3.5 py-3 transition-colors hover:bg-elevated/70 [&::-webkit-details-marker]:hidden">
+                <div class="flex flex-wrap items-center gap-2">
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                    class="shrink-0 text-muted transition-transform duration-150 group-open:rotate-90"
+                  >
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                  <h3 class="text-sm font-semibold text-ink">
+                    Execution History Ledger
+                  </h3>
+                  <span class="inline-flex items-center rounded-full border border-border bg-subtle px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-muted">
+                    {filteredRecent().length}
+                  </span>
+                </div>
+
                 <Show when={props.selectedWorkerId}>
-                  <div style={{ display: 'flex', 'align-items': 'center', gap: '8px' }}>
-                    <span class="badge badge-accent">
-                      Filtered: {workerLabel(props.selectedWorkerId)}
+                  <span class="inline-flex items-center rounded-full border border-accent/35 bg-accent/10 px-2.5 py-0.5 text-[11px] font-semibold text-accent">
+                    Filtered: {workerLabel(props.selectedWorkerId)}
+                  </span>
+                </Show>
+              </summary>
+
+              <div class="border-t border-border">
+                <Show when={props.selectedWorkerId}>
+                  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-accent/[0.06] px-3.5 py-2 text-xs">
+                    <span class="text-muted">
+                      Showing executions for{' '}
+                      <strong class="font-semibold text-ink">
+                        {workerLabel(props.selectedWorkerId)}
+                      </strong>
                     </span>
                     <button
                       type="button"
-                      class="btn btn-sm"
+                      class="cursor-pointer rounded-lg border border-border-strong bg-surface px-2.5 py-1 text-[11px] font-semibold text-ink transition-colors hover:border-accent/50 hover:text-accent"
                       onClick={() => props.onSelectWorker('')}
                     >
                       Clear filter
                     </button>
                   </div>
                 </Show>
-              </div>
-
-              <Show
-                when={filteredRecent().length > 0}
-                fallback={
-                  <div class="empty-state">
-                    {props.selectedWorkerId
-                      ? 'No executions found for the selected device in this range.'
-                      : 'No execution records logged yet.'}
-                  </div>
-                }
-              >
-                <div class="table-wrap">
-                  <table class="data-table tg-obs-ledger-table">
-                    <thead>
-                      <tr>
-                        <th>Time</th>
-                        <th>Device</th>
-                        <th>Executor</th>
-                        <th>Task Key</th>
-                        <th>Attempt</th>
-                        <th>Status</th>
-                        <th>Duration</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <For each={filteredRecent()}>
-                        {(rec) => (
-                          <tr class="tg-obs-ledger-row" title={rec.error || undefined}>
-                            <td
-                              data-label="Time"
-                              class="mono"
-                              style={{ 'white-space': 'nowrap', 'font-variant-numeric': 'tabular-nums' }}
+                <Show
+                  when={filteredRecent().length > 0}
+                  fallback={
+                    <div class="px-4 py-6 text-center text-xs text-muted">
+                      {props.selectedWorkerId
+                        ? 'No executions found for the selected device in this range.'
+                        : 'No execution records logged yet.'}
+                    </div>
+                  }
+                >
+                  <div class="overflow-x-auto">
+                    <table class="tg-obs-ledger-table w-full border-collapse text-left text-xs">
+                      <thead>
+                        <tr class="border-b border-border bg-subtle/70 text-[11px] font-semibold uppercase tracking-wider text-muted">
+                          <th class="whitespace-nowrap px-3 py-2.5">Time</th>
+                          <th class="px-3 py-2.5">Device</th>
+                          <th class="px-3 py-2.5">Executor</th>
+                          <th class="px-3 py-2.5">Task Key</th>
+                          <th class="whitespace-nowrap px-3 py-2.5">Attempt</th>
+                          <th class="px-3 py-2.5">Status</th>
+                          <th class="whitespace-nowrap px-3 py-2.5">Duration</th>
+                        </tr>
+                      </thead>
+                      <tbody class="divide-y divide-border">
+                        <For each={filteredRecent()}>
+                          {(rec) => (
+                            <tr
+                              class="tg-obs-ledger-row transition-colors hover:bg-elevated/70"
+                              title={rec.error || undefined}
                             >
-                              {formatTimestamp(rec.finishedAt)}
-                            </td>
-                            <td data-label="Device">
-                              <div style={{ 'font-weight': 600 }}>
-                                {rec.workerName || rec.workerId}
-                              </div>
-                              <div style={{ 'font-size': '0.74rem', color: 'var(--text-dim)' }}>
-                                {rec.platform}
-                              </div>
-                            </td>
-                            <td data-label="Executor">
-                              <span class="badge badge-muted mono">{rec.executor}</span>
-                            </td>
-                            <td data-label="Task Key" class="mono">
-                              <div>{rec.taskKey}</div>
-                              <Show when={rec.error}>
-                                <div
-                                  style={{
-                                    'font-size': '0.72rem',
-                                    color: 'var(--danger)',
-                                    'max-width': '260px',
-                                    overflow: 'hidden',
-                                    'text-overflow': 'ellipsis',
-                                    'white-space': 'nowrap'
-                                  }}
-                                >
-                                  {rec.error}
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-dim">
+                                {formatTimestamp(rec.finishedAt)}
+                              </td>
+                              <td class="px-3 py-2.5">
+                                <div class="whitespace-nowrap font-semibold text-ink">
+                                  {rec.workerName || rec.workerId}
                                 </div>
-                              </Show>
-                            </td>
-                            <td
-                              data-label="Attempt"
-                              class="mono"
-                              style={{ 'font-variant-numeric': 'tabular-nums', color: 'var(--text-muted)' }}
-                            >
-                              #{rec.attempt}
-                            </td>
-                            <td data-label="Status">
-                              <span class={`badge ${executionStatusBadge(rec.status)}`}>
-                                {rec.status}
-                              </span>
-                            </td>
-                            <td
-                              data-label="Duration"
-                              class="mono"
-                              style={{
-                                'font-variant-numeric': 'tabular-nums',
-                                'white-space': 'nowrap'
-                              }}
-                            >
-                              {formatDuration(rec.durationMs)}
-                            </td>
-                          </tr>
-                        )}
-                      </For>
-                    </tbody>
-                  </table>
-                </div>
-              </Show>
-            </div>
+                                <div class="font-mono text-[11px] text-dim">
+                                  {rec.platform}
+                                </div>
+                              </td>
+                              <td class="px-3 py-2.5">
+                                <span class="inline-flex items-center rounded-md border border-border bg-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted">
+                                  {rec.executor}
+                                </span>
+                              </td>
+                              <td class="px-3 py-2.5 font-mono text-ink">
+                                <div class="break-all">{rec.taskKey}</div>
+                                <Show when={rec.error}>
+                                  <div class="mt-0.5 max-w-[260px] truncate text-[11px] text-err">
+                                    {rec.error}
+                                  </div>
+                                </Show>
+                              </td>
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-muted">
+                                #{rec.attempt}
+                              </td>
+                              <td class="px-3 py-2.5">
+                                <span
+                                  class={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide ${executionStatusBadgeClasses(rec.status)}`}
+                                >
+                                  {rec.status}
+                                </span>
+                              </td>
+                              <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-ink">
+                                {formatDuration(rec.durationMs)}
+                              </td>
+                            </tr>
+                          )}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                </Show>
+              </div>
+            </details>
           </div>
         )}
+      </Show>
+
+      {/* Progressive Disclosure: Diagnostics & Errors */}
+      <Show
+        when={diagnosticEvents().length > 0}
+        fallback={
+          <div class="tg-obs-section tg-obs-diagnostics mt-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-elevated/35 px-3.5 py-2.5">
+            <h3 class="text-xs font-semibold text-ink">Diagnostics &amp; Errors</h3>
+            <span class="tg-diag-empty text-xs text-muted">
+              No diagnostic events recorded.
+            </span>
+          </div>
+        }
+      >
+        <details
+          open
+          class={`tg-obs-section tg-obs-diagnostics group mt-5 overflow-hidden rounded-xl border ${
+            diagnosticErrorCount() > 0
+              ? 'border-err/40 bg-err/[0.06]'
+              : 'border-border bg-elevated/35'
+          }`}
+        >
+          <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-3.5 py-3 transition-colors hover:bg-elevated/60 [&::-webkit-details-marker]:hidden">
+            <div class="flex flex-wrap items-center gap-2">
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                class={`shrink-0 transition-transform duration-150 group-open:rotate-90 ${
+                  diagnosticErrorCount() > 0 ? 'text-err' : 'text-muted'
+                }`}
+              >
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+              <h3 class="text-sm font-semibold text-ink">
+                Diagnostics &amp; Errors
+              </h3>
+              <Show when={diagnosticErrorCount() > 0}>
+                <span
+                  class="tg-diag-error-count inline-flex items-center gap-1.5 rounded-full border border-err/40 bg-err/15 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-err"
+                  data-testid="diagnostics-error-count"
+                >
+                  <span class="size-1.5 rounded-full bg-err" aria-hidden="true" />
+                  {diagnosticErrorCount()}{' '}
+                  {diagnosticErrorCount() === 1 ? 'error' : 'errors'}
+                </span>
+              </Show>
+            </div>
+            <span class="font-mono text-[11px] tabular-nums text-dim">
+              {diagnosticEvents().length}{' '}
+              {diagnosticEvents().length === 1 ? 'event' : 'events'}
+            </span>
+          </summary>
+
+          <div
+            class={`overflow-x-auto border-t ${
+              diagnosticErrorCount() > 0 ? 'border-err/25' : 'border-border'
+            }`}
+          >
+            <table class="tg-diag-table w-full border-collapse text-left text-xs">
+              <thead>
+                <tr class="border-b border-border bg-subtle/70 text-[11px] font-semibold uppercase tracking-wider text-muted">
+                  <th class="whitespace-nowrap px-3 py-2.5">Time</th>
+                  <th class="px-3 py-2.5">Source</th>
+                  <th class="px-3 py-2.5">Level</th>
+                  <th class="px-3 py-2.5">Category</th>
+                  <th class="px-3 py-2.5">Worker</th>
+                  <th class="px-3 py-2.5">Message</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-border">
+                <For each={diagnosticEvents()}>
+                  {(ev) => (
+                    <tr
+                      class="tg-diag-row transition-colors hover:bg-surface/60"
+                      title={ev.stack || undefined}
+                    >
+                      <td class="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums text-dim">
+                        {formatTimestamp(ev.timestamp)}
+                      </td>
+                      <td class="px-3 py-2.5">
+                        <span class="inline-flex items-center rounded-md border border-border bg-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted">
+                          {ev.source}
+                        </span>
+                      </td>
+                      <td class="px-3 py-2.5">
+                        <span
+                          class={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide ${diagnosticLevelClasses(ev.level)}`}
+                        >
+                          {ev.level}
+                        </span>
+                      </td>
+                      <td class="whitespace-nowrap px-3 py-2.5 font-mono text-ink">
+                        {ev.category}
+                      </td>
+                      <td class="whitespace-nowrap px-3 py-2.5 font-mono text-muted">
+                        {ev.workerId ? ev.workerId.slice(0, 12) : '-'}
+                      </td>
+                      <td class="max-w-[420px] break-words px-3 py-2.5 text-ink">
+                        {ev.message}
+                      </td>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
+        </details>
       </Show>
     </section>
   );

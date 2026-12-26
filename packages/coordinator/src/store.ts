@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   scoreWorkerFit,
   type AssetRef,
+  type BootFailuresSummary,
   type ClusterSnapshot,
   type ClusterStats,
   type DeviceCapabilities,
@@ -17,14 +18,19 @@ import {
   type JobStatus,
   type LeaseGrant,
   type MetricsSnapshot,
+  type RunnerPerformanceTelemetry,
+  type TaskCheckpoint,
+  type TaskCheckpointSubmission,
   type TaskFailureSubmission,
+  type TaskGoalTelemetry,
   type TaskRecord,
   type TaskRequirements,
   type TaskResultSubmission,
   type TaskStatus,
   type TimelineBucket,
   type WorkerRecord,
-  type WorkerStatus
+  type WorkerStatus,
+  type WorkerTelemetryRecord
 } from '@tabgrid/protocol';
 import { openDatabase } from './db.js';
 
@@ -41,6 +47,42 @@ export interface MetricsQueryOptions {
   workerId?: string;
   jobId?: string;
   bucketMs?: number;
+  limit?: number;
+}
+
+export interface DiagnosticEventInput {
+  timestamp?: number;
+  source: string;
+  level: string;
+  category: string;
+  message: string;
+  stack?: string;
+  workerId?: string;
+  taskId?: string;
+  jobId?: string;
+  context?: Record<string, unknown>;
+}
+
+export interface DiagnosticEventRecord {
+  id: number;
+  timestamp: number;
+  source: string;
+  level: string;
+  category: string;
+  message: string;
+  stack?: string;
+  workerId?: string;
+  taskId?: string;
+  jobId?: string;
+  context?: Record<string, unknown>;
+}
+
+export interface DiagnosticsQueryOptions {
+  source?: string;
+  level?: string;
+  category?: string;
+  workerId?: string;
+  since?: number;
   limit?: number;
 }
 
@@ -74,6 +116,17 @@ interface WorkerRow {
   last_heartbeat_at: number;
   connected_at: number;
   user_agent: string | null;
+  telemetry_json: string | null;
+  goal_json: string | null;
+}
+
+interface WorkerTelemetryRow {
+  id: number;
+  worker_id: string;
+  sampled_at: number;
+  active_task_id: string | null;
+  telemetry_json: string;
+  goal_json: string | null;
 }
 
 interface TaskRow {
@@ -96,6 +149,9 @@ interface TaskRow {
   lease_expires_at: number | null;
   progress: number;
   progress_message: string | null;
+  checkpoint_json: string | null;
+  goal_json: string | null;
+  resumed_from_checkpoint: number;
   result_json: string | null;
   error: string | null;
   created_at: number;
@@ -131,13 +187,38 @@ interface ExecutionRow {
   error: string | null;
 }
 
+interface DiagnosticEventRow {
+  id: number;
+  timestamp: number;
+  source: string;
+  level: string;
+  category: string;
+  message: string;
+  stack: string | null;
+  worker_id: string | null;
+  task_id: string | null;
+  job_id: string | null;
+  context_json: string | null;
+}
+
 const DEFAULT_LEASE_MS = 60_000;
-const DEFAULT_WORKER_OFFLINE_MS = 45_000;
+const DEFAULT_WORKER_OFFLINE_MS = 90_000;
 const DEFAULT_TASK_MAX_ATTEMPTS = 3;
 const DEFAULT_TASK_TIMEOUT_MS = 300_000;
 const DEFAULT_RECENT_TASKS_LIMIT = 100;
+const MAX_SNAPSHOT_WORKERS = 500;
+const MAX_SNAPSHOT_JOBS = 200;
+const MAX_SNAPSHOT_BLOB_BYTES = 4_096;
+const MAX_TAGS = 64;
+const DEFAULT_WORKER_TELEMETRY_LIMIT = 100;
+const MAX_WORKER_TELEMETRY_SAMPLES = 500;
+const MAX_GLOBAL_WORKER_TELEMETRY_ROWS = 25_000;
+const MAX_GLOBAL_TASK_EXECUTION_ROWS = 100_000;
 const DEFAULT_METRICS_LIMIT = 50;
 const MAX_METRICS_LIMIT = 1_000;
+const DEFAULT_DIAGNOSTICS_LIMIT = 50;
+const MAX_DIAGNOSTICS_LIMIT = 500;
+const MAX_DIAGNOSTIC_EVENTS = 2_000;
 const MIN_RATE_WINDOW_MS = 1_000;
 
 function mergeTags(base?: string[], override?: string[]): string[] | undefined {
@@ -148,12 +229,18 @@ function mergeTags(base?: string[], override?: string[]): string[] | undefined {
   const out: string[] = [];
   for (const list of [base ?? [], override ?? []]) {
     for (const raw of list) {
+      if (out.length >= MAX_TAGS) {
+        break;
+      }
       const trimmed = raw.trim();
       const key = trimmed.toLowerCase();
       if (trimmed.length > 0 && !seen.has(key)) {
         seen.add(key);
         out.push(trimmed);
       }
+    }
+    if (out.length >= MAX_TAGS) {
+      break;
     }
   }
   return out.length > 0 ? out : undefined;
@@ -239,6 +326,28 @@ function mapWorkerRow(row: WorkerRow): WorkerRecord {
   if (row.user_agent !== null) {
     record.userAgent = row.user_agent;
   }
+  if (row.telemetry_json !== null) {
+    record.telemetry = JSON.parse(row.telemetry_json) as RunnerPerformanceTelemetry;
+  }
+  if (row.goal_json !== null) {
+    record.goal = JSON.parse(row.goal_json) as TaskGoalTelemetry;
+  }
+  return record;
+}
+
+function mapWorkerTelemetryRow(row: WorkerTelemetryRow): WorkerTelemetryRecord {
+  const record: WorkerTelemetryRecord = {
+    id: row.id,
+    workerId: row.worker_id,
+    sampledAt: row.sampled_at,
+    telemetry: JSON.parse(row.telemetry_json) as RunnerPerformanceTelemetry
+  };
+  if (row.goal_json !== null) {
+    record.goal = JSON.parse(row.goal_json) as TaskGoalTelemetry;
+  }
+  if (row.active_task_id !== null) {
+    record.activeTaskId = row.active_task_id;
+  }
   return record;
 }
 
@@ -277,6 +386,15 @@ function mapTaskRow(row: TaskRow): TaskRecord {
   if (row.progress_message !== null) {
     record.progressMessage = row.progress_message;
   }
+  if (row.checkpoint_json !== null) {
+    record.checkpoint = JSON.parse(row.checkpoint_json) as TaskCheckpoint;
+  }
+  if (row.goal_json !== null) {
+    record.goal = JSON.parse(row.goal_json) as TaskGoalTelemetry;
+  }
+  if (row.resumed_from_checkpoint !== 0) {
+    record.resumedFromCheckpoint = true;
+  }
   if (row.result_json !== null) {
     record.result = JSON.parse(row.result_json);
   }
@@ -314,6 +432,40 @@ function mapExecutionRow(row: ExecutionRow): ExecutionRecord {
   };
   if (row.error !== null) {
     record.error = row.error;
+  }
+  return record;
+}
+
+function mapDiagnosticRow(row: DiagnosticEventRow): DiagnosticEventRecord {
+  const record: DiagnosticEventRecord = {
+    id: row.id,
+    timestamp: row.timestamp,
+    source: row.source,
+    level: row.level,
+    category: row.category,
+    message: row.message
+  };
+  if (row.stack !== null) {
+    record.stack = row.stack;
+  }
+  if (row.worker_id !== null) {
+    record.workerId = row.worker_id;
+  }
+  if (row.task_id !== null) {
+    record.taskId = row.task_id;
+  }
+  if (row.job_id !== null) {
+    record.jobId = row.job_id;
+  }
+  if (row.context_json !== null) {
+    try {
+      const parsed = JSON.parse(row.context_json) as unknown;
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        record.context = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore malformed stored context JSON.
+    }
   }
   return record;
 }
@@ -454,8 +606,22 @@ function clampProgress(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
 
+function checkpointProgressOrZero(checkpointJson: string | null): number {
+  if (checkpointJson === null) {
+    return 0;
+  }
+  try {
+    const parsed = JSON.parse(checkpointJson) as Partial<TaskCheckpoint>;
+    return typeof parsed.progress === 'number' ? clampProgress(parsed.progress) : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function heartbeatIntervalFor(leaseDurationMs: number): number {
-  return Math.max(500, Math.min(15_000, Math.floor(leaseDurationMs / 3)));
+  const safeLease = Math.max(2, Math.floor(leaseDurationMs));
+  const candidate = Math.max(50, Math.min(15_000, Math.floor(safeLease / 3)));
+  return Math.min(candidate, Math.max(1, Math.floor(safeLease / 2)));
 }
 
 /**
@@ -532,25 +698,31 @@ export class GridStore {
 
   private readLeasedTaskByToken(
     workerId: string,
-    leaseToken: string
+    leaseToken: string,
+    now: number
   ): TaskRow | undefined {
     return this.db
       .prepare(
         `SELECT * FROM tasks
-         WHERE worker_id = ? AND lease_token = ? AND status = 'leased'`
+         WHERE worker_id = ?
+           AND lease_token = ?
+           AND status = 'leased'
+           AND (lease_expires_at IS NULL OR lease_expires_at >= ?)`
       )
-      .get(workerId, leaseToken) as TaskRow | undefined;
+      .get(workerId, leaseToken, now) as TaskRow | undefined;
   }
 
-  private findAnyLeasedTask(workerId: string): TaskRow | undefined {
+  private findAnyLeasedTask(workerId: string, now: number): TaskRow | undefined {
     return this.db
       .prepare(
         `SELECT * FROM tasks
-         WHERE worker_id = ? AND status = 'leased'
+         WHERE worker_id = ?
+           AND status = 'leased'
+           AND (lease_expires_at IS NULL OR lease_expires_at >= ?)
          ORDER BY started_at ASC, rowid ASC
          LIMIT 1`
       )
-      .get(workerId) as TaskRow | undefined;
+      .get(workerId, now) as TaskRow | undefined;
   }
 
   private leaseDurationFor(timeoutMs: number): number {
@@ -665,14 +837,22 @@ export class GridStore {
       const capabilitiesJson = JSON.stringify(input.capabilities);
 
       if (existing) {
-        const hasActiveLease =
+        const primaryLive =
           existing.active_task_id !== null &&
           existing.active_lease_token !== null &&
-          this.readLeasedTaskByToken(id, existing.active_lease_token)?.id ===
+          this.readLeasedTaskByToken(id, existing.active_lease_token, now)?.id ===
             existing.active_task_id;
+        const fallback = primaryLive ? undefined : this.findAnyLeasedTask(id, now);
+        const hasActiveLease = primaryLive || Boolean(fallback && fallback.lease_token !== null);
         const status: WorkerStatus = hasActiveLease ? 'busy' : 'online';
-        const activeTaskId = hasActiveLease ? existing.active_task_id : null;
-        const activeLeaseToken = hasActiveLease ? existing.active_lease_token : null;
+        const activeTaskId = primaryLive
+          ? existing.active_task_id
+          : fallback?.lease_token
+            ? fallback.id
+            : null;
+        const activeLeaseToken = primaryLive
+          ? existing.active_lease_token
+          : fallback?.lease_token ?? null;
 
         this.db
           .prepare(
@@ -731,6 +911,8 @@ export class GridStore {
       leaseToken?: string;
       progress?: number;
       progressMessage?: string;
+      telemetry?: RunnerPerformanceTelemetry;
+      goal?: TaskGoalTelemetry;
     } = {}
   ): { worker: WorkerRecord; leaseExpiresAt?: number; taskId?: string } | null {
     const now = Date.now();
@@ -749,12 +931,14 @@ export class GridStore {
       const existingLive =
         existing.active_task_id !== null &&
         existing.active_lease_token !== null &&
-        this.readLeasedTaskByToken(workerId, existing.active_lease_token)?.id ===
+        this.readLeasedTaskByToken(workerId, existing.active_lease_token, now)?.id ===
           existing.active_task_id;
       let hasLiveLease = existingLive;
+      const goalJson =
+        opts.goal !== undefined ? JSON.stringify(opts.goal) : undefined;
 
       if (opts.leaseToken !== undefined) {
-        const leased = this.readLeasedTaskByToken(workerId, opts.leaseToken);
+        const leased = this.readLeasedTaskByToken(workerId, opts.leaseToken, now);
         if (leased) {
           hasLiveLease = true;
           renewedTaskId = leased.id;
@@ -770,6 +954,8 @@ export class GridStore {
             opts.progressMessage !== undefined
               ? opts.progressMessage
               : leased.progress_message;
+          const nextTaskGoalJson =
+            goalJson !== undefined ? goalJson : leased.goal_json;
 
           this.db
             .prepare(
@@ -777,10 +963,11 @@ export class GridStore {
                SET lease_expires_at = ?,
                    progress = ?,
                    progress_message = ?,
+                   goal_json = ?,
                    updated_at = ?
                WHERE id = ?`
             )
-            .run(leaseExpiresAt, nextProgress, nextMessage, now, leased.id);
+            .run(leaseExpiresAt, nextProgress, nextMessage, nextTaskGoalJson, now, leased.id);
 
           if (opts.progress !== undefined || opts.progressMessage !== undefined) {
             events.push({
@@ -799,7 +986,7 @@ export class GridStore {
       }
 
       if (!hasLiveLease) {
-        const fallback = this.findAnyLeasedTask(workerId);
+        const fallback = this.findAnyLeasedTask(workerId, now);
         if (fallback && fallback.lease_token !== null) {
           hasLiveLease = true;
           activeTaskId = fallback.id;
@@ -815,6 +1002,12 @@ export class GridStore {
         opts.capabilities !== undefined
           ? JSON.stringify(opts.capabilities)
           : existing.capabilities_json;
+      const telemetryJson =
+        opts.telemetry !== undefined ? JSON.stringify(opts.telemetry) : undefined;
+      const nextWorkerTelemetryJson =
+        telemetryJson !== undefined ? telemetryJson : existing.telemetry_json;
+      const nextWorkerGoalJson =
+        goalJson !== undefined ? goalJson : existing.goal_json;
 
       this.db
         .prepare(
@@ -823,10 +1016,60 @@ export class GridStore {
                capabilities_json = ?,
                active_task_id = ?,
                active_lease_token = ?,
-               last_heartbeat_at = ?
+               last_heartbeat_at = ?,
+               telemetry_json = ?,
+               goal_json = ?
            WHERE id = ?`
         )
-        .run(nextStatus, nextCapsJson, activeTaskId, activeLeaseToken, now, workerId);
+        .run(
+          nextStatus,
+          nextCapsJson,
+          activeTaskId,
+          activeLeaseToken,
+          now,
+          nextWorkerTelemetryJson,
+          nextWorkerGoalJson,
+          workerId
+        );
+
+      if (opts.telemetry !== undefined && telemetryJson !== undefined) {
+        const sampledAt = Number.isFinite(opts.telemetry.sampledAt)
+          ? opts.telemetry.sampledAt
+          : now;
+        const telemetryTaskId = renewedTaskId ?? activeTaskId;
+
+        this.db
+          .prepare(
+            `INSERT INTO worker_telemetry (
+               worker_id, sampled_at, active_task_id, telemetry_json, goal_json
+             ) VALUES (?, ?, ?, ?, ?)`
+          )
+          .run(workerId, sampledAt, telemetryTaskId, telemetryJson, goalJson ?? null);
+
+        this.db
+          .prepare(
+            `DELETE FROM worker_telemetry
+             WHERE worker_id = ?
+               AND id NOT IN (
+                 SELECT id FROM worker_telemetry
+                 WHERE worker_id = ?
+                 ORDER BY id DESC
+                 LIMIT ?
+               )`
+          )
+          .run(workerId, workerId, MAX_WORKER_TELEMETRY_SAMPLES);
+
+        events.push({
+          type: 'worker.telemetry',
+          timestamp: now,
+          data: {
+            workerId,
+            telemetry: opts.telemetry,
+            ...(opts.goal !== undefined ? { goal: opts.goal } : {}),
+            ...(telemetryTaskId !== null ? { activeTaskId: telemetryTaskId } : {})
+          }
+        });
+      }
 
       const worker = mapWorkerRow(this.readWorkerRow(workerId)!);
       events.push({ type: 'worker.updated', timestamp: now, data: worker });
@@ -842,7 +1085,147 @@ export class GridStore {
     return result;
   }
 
+  getWorkerTelemetry(
+    workerId: string,
+    opts: { since?: number; limit?: number } = {}
+  ): WorkerTelemetryRecord[] {
+    const limit =
+      opts.limit !== undefined && Number.isFinite(opts.limit)
+        ? Math.min(MAX_WORKER_TELEMETRY_SAMPLES, Math.max(0, Math.floor(opts.limit)))
+        : DEFAULT_WORKER_TELEMETRY_LIMIT;
+    if (limit === 0) {
+      return [];
+    }
+
+    const since =
+      opts.since !== undefined && Number.isFinite(opts.since)
+        ? opts.since
+        : undefined;
+
+    const rows =
+      since !== undefined
+        ? (this.db
+            .prepare(
+              `SELECT * FROM worker_telemetry
+               WHERE worker_id = ? AND sampled_at >= ?
+               ORDER BY sampled_at DESC, id DESC
+               LIMIT ?`
+            )
+            .all(workerId, since, limit) as unknown as WorkerTelemetryRow[])
+        : (this.db
+            .prepare(
+              `SELECT * FROM worker_telemetry
+               WHERE worker_id = ?
+               ORDER BY sampled_at DESC, id DESC
+               LIMIT ?`
+            )
+            .all(workerId, limit) as unknown as WorkerTelemetryRow[]);
+
+    return rows.map(mapWorkerTelemetryRow);
+  }
+
+  private releaseWorkerLeasedTasks(
+    workerRow: WorkerRow,
+    workerId: string,
+    now: number,
+    requeueReason: string,
+    requeueError: string,
+    exhaustedError: string,
+    events: GridEvent[],
+    affectedJobs: Set<string>
+  ): number {
+    const activeTasks = this.db
+      .prepare(
+        `SELECT * FROM tasks WHERE worker_id = ? AND status = 'leased'`
+      )
+      .all(workerId) as unknown as TaskRow[];
+
+    let failedCount = 0;
+    for (const task of activeTasks) {
+      affectedJobs.add(task.job_id);
+      const execDurationMs =
+        task.started_at !== null ? Math.max(0, now - task.started_at) : 0;
+      if (task.attempts < task.max_attempts) {
+        this.recordExecution({
+          task,
+          workerRow,
+          workerId,
+          status: 'expired',
+          startedAt: task.started_at ?? now,
+          finishedAt: now,
+          durationMs: execDurationMs,
+          error: requeueError
+        });
+        const requeueProgress = checkpointProgressOrZero(task.checkpoint_json);
+        this.db
+          .prepare(
+            `UPDATE tasks
+             SET status = 'pending',
+                 worker_id = NULL,
+                 lease_token = NULL,
+                 lease_expires_at = NULL,
+                 progress = ?,
+                 progress_message = CASE WHEN checkpoint_json IS NOT NULL THEN progress_message ELSE NULL END,
+                 goal_json = CASE WHEN checkpoint_json IS NOT NULL THEN goal_json ELSE NULL END,
+                 duration_ms = NULL,
+                 error = ?,
+                 updated_at = ?,
+                 finished_at = NULL
+             WHERE id = ?`
+          )
+          .run(requeueProgress, requeueError, now, task.id);
+        events.push({
+          type: 'task.requeued',
+          timestamp: now,
+          data: { taskId: task.id, jobId: task.job_id, reason: requeueReason }
+        });
+      } else {
+        failedCount += 1;
+        this.recordExecution({
+          task,
+          workerRow,
+          workerId,
+          status: 'failed',
+          startedAt: task.started_at ?? now,
+          finishedAt: now,
+          durationMs: execDurationMs,
+          error: exhaustedError
+        });
+        this.db
+          .prepare(
+            `UPDATE tasks
+             SET status = 'failed',
+                 lease_token = NULL,
+                 lease_expires_at = NULL,
+                 error = ?,
+                 updated_at = ?,
+                 finished_at = ?
+             WHERE id = ?`
+          )
+          .run(exhaustedError, now, now, task.id);
+        events.push({
+          type: 'task.failed',
+          timestamp: now,
+          data: {
+            taskId: task.id,
+            jobId: task.job_id,
+            workerId,
+            error: exhaustedError,
+            requeued: false
+          }
+        });
+      }
+    }
+    return failedCount;
+  }
+
   setWorkerOffline(workerId: string): WorkerRecord | null {
+    return this.setWorkerOfflineWithEvents(workerId)?.worker ?? null;
+  }
+
+  setWorkerOfflineWithEvents(
+    workerId: string
+  ): { worker: WorkerRecord; events: GridEvent[] } | null {
     const now = Date.now();
     const events: GridEvent[] = [];
 
@@ -852,72 +1235,28 @@ export class GridStore {
         return null;
       }
 
-      const activeTasks = this.db
-        .prepare(
-          `SELECT * FROM tasks WHERE worker_id = ? AND status = 'leased'`
-        )
-        .all(workerId) as unknown as TaskRow[];
-
       const affectedJobs = new Set<string>();
-      for (const task of activeTasks) {
-        affectedJobs.add(task.job_id);
-        if (task.attempts < task.max_attempts) {
-          this.db
-            .prepare(
-              `UPDATE tasks
-               SET status = 'pending',
-                   worker_id = NULL,
-                   lease_token = NULL,
-                   lease_expires_at = NULL,
-                   progress = 0,
-                   progress_message = NULL,
-                   error = 'Worker went offline',
-                   updated_at = ?,
-                   finished_at = NULL
-               WHERE id = ?`
-            )
-            .run(now, task.id);
-          events.push({
-            type: 'task.requeued',
-            timestamp: now,
-            data: { taskId: task.id, jobId: task.job_id, reason: 'worker_offline' }
-          });
-        } else {
-          this.db
-            .prepare(
-              `UPDATE tasks
-               SET status = 'failed',
-                   lease_token = NULL,
-                   lease_expires_at = NULL,
-                   error = 'Worker went offline after maximum attempts',
-                   updated_at = ?,
-                   finished_at = ?
-               WHERE id = ?`
-            )
-            .run(now, now, task.id);
-          events.push({
-            type: 'task.failed',
-            timestamp: now,
-            data: {
-              taskId: task.id,
-              jobId: task.job_id,
-              workerId,
-              error: 'Worker went offline after maximum attempts',
-              requeued: false
-            }
-          });
-        }
-      }
+      const failedCount = this.releaseWorkerLeasedTasks(
+        existing,
+        workerId,
+        now,
+        'worker_offline',
+        'Worker went offline',
+        'Worker went offline after maximum attempts',
+        events,
+        affectedJobs
+      );
 
       this.db
         .prepare(
           `UPDATE workers
            SET status = 'offline',
                active_task_id = NULL,
-               active_lease_token = NULL
+               active_lease_token = NULL,
+               failed_tasks = failed_tasks + ?
            WHERE id = ?`
         )
-        .run(workerId);
+        .run(failedCount, workerId);
 
       for (const jobId of affectedJobs) {
         const updatedJob = this.recomputeJob(jobId, now);
@@ -935,8 +1274,11 @@ export class GridStore {
       return mapWorkerRow(this.readWorkerRow(workerId)!);
     });
 
+    if (!worker) {
+      return null;
+    }
     this.emitAll(events);
-    return worker;
+    return { worker, events };
   }
 
   listWorkers(): WorkerRecord[] {
@@ -1071,6 +1413,12 @@ export class GridStore {
   }
 
   cancelJob(jobId: string): JobRecord | null {
+    return this.cancelJobWithEvents(jobId)?.job ?? null;
+  }
+
+  cancelJobWithEvents(
+    jobId: string
+  ): { job: JobRecord; events: GridEvent[] } | null {
     const now = Date.now();
     const events: GridEvent[] = [];
 
@@ -1103,7 +1451,7 @@ export class GridStore {
           const updated = this.db
             .prepare(
               `UPDATE workers
-               SET status = 'online',
+               SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'online' END,
                    active_task_id = NULL,
                    active_lease_token = NULL
                WHERE id = ? AND active_lease_token = ?`
@@ -1134,7 +1482,7 @@ export class GridStore {
         .run(now, now, jobId);
 
       for (const workerId of releasedWorkers) {
-        const remaining = this.findAnyLeasedTask(workerId);
+        const remaining = this.findAnyLeasedTask(workerId, now);
         if (remaining && remaining.lease_token !== null) {
           this.db
             .prepare(
@@ -1161,13 +1509,16 @@ export class GridStore {
       return updatedJob;
     });
 
+    if (!job) {
+      return null;
+    }
     this.emitAll(events);
-    return job;
+    return { job, events };
   }
 
   claimTask(
     workerId: string,
-    opts: { allowConcurrent?: boolean } = {}
+    opts: { allowConcurrent?: boolean; preferredTaskId?: string } = {}
   ): LeaseGrant | null {
     const now = Date.now();
     const events: GridEvent[] = [];
@@ -1180,45 +1531,79 @@ export class GridStore {
 
       // Prevent a worker with a live lease from claiming a second overlapping task
       // unless concurrent multi-lane claiming is explicitly enabled.
-      const existingLease =
-        workerRow.status === 'busy' && workerRow.active_lease_token !== null
-          ? this.readLeasedTaskByToken(workerId, workerRow.active_lease_token)
+      const primaryLease =
+        workerRow.active_lease_token !== null
+          ? this.readLeasedTaskByToken(workerId, workerRow.active_lease_token, now)
           : undefined;
+      const existingLease = primaryLease ?? this.findAnyLeasedTask(workerId, now);
       if (existingLease && !opts.allowConcurrent) {
         return null;
       }
 
       const capabilities = JSON.parse(workerRow.capabilities_json) as DeviceCapabilities;
-      const candidates = this.db
-        .prepare(
-          `SELECT * FROM tasks
-           WHERE status = 'pending'
-           ORDER BY priority DESC, created_at ASC, rowid ASC`
-        )
-        .all() as unknown as TaskRow[];
-
+      const workerTagsSet = new Set(
+        capabilities.tags.map((tag) => tag.trim().toLowerCase())
+      );
       let bestRow: TaskRow | undefined;
-      let bestScore = -1;
-      let matchedPriority: number | undefined;
 
-      for (const row of candidates) {
-        if (matchedPriority !== undefined && row.priority < matchedPriority) {
-          break;
-        }
-        const requirements =
-          row.requirements_json !== null
-            ? (JSON.parse(row.requirements_json) as TaskRequirements)
-            : undefined;
-        const score = scoreWorkerFit(capabilities, requirements);
-        if (score >= 0) {
-          if (matchedPriority === undefined) {
-            matchedPriority = row.priority;
-            bestRow = row;
-            bestScore = score;
-          } else if (score > bestScore) {
-            bestRow = row;
-            bestScore = score;
+      const preferredId = opts.preferredTaskId?.trim();
+      if (preferredId) {
+        const preferred = this.readTaskRow(preferredId);
+        if (preferred && preferred.status === 'pending') {
+          const requirements =
+            preferred.requirements_json !== null
+              ? (JSON.parse(preferred.requirements_json) as TaskRequirements)
+              : undefined;
+          if (scoreWorkerFit(capabilities, requirements, workerTagsSet) >= 0) {
+            bestRow = preferred;
           }
+        }
+      }
+
+      if (!bestRow) {
+        const candidateStmt = this.db.prepare(
+          `SELECT id, priority, requirements_json FROM tasks
+           WHERE status = 'pending'
+           ORDER BY priority DESC, created_at ASC, seq ASC`
+        );
+
+        let bestCandidateId: string | undefined;
+        let bestScore = -1;
+        let matchedPriority: number | undefined;
+        const scoreCache = new Map<string, number>();
+
+        for (const row of candidateStmt.iterate() as IterableIterator<{
+          id: string;
+          priority: number;
+          requirements_json: string | null;
+        }>) {
+          if (matchedPriority !== undefined && row.priority < matchedPriority) {
+            break;
+          }
+          const cacheKey = row.requirements_json ?? '';
+          let score = scoreCache.get(cacheKey);
+          if (score === undefined) {
+            const requirements =
+              row.requirements_json !== null
+                ? (JSON.parse(row.requirements_json) as TaskRequirements)
+                : undefined;
+            score = scoreWorkerFit(capabilities, requirements, workerTagsSet);
+            scoreCache.set(cacheKey, score);
+          }
+          if (score >= 0) {
+            if (matchedPriority === undefined) {
+              matchedPriority = row.priority;
+              bestCandidateId = row.id;
+              bestScore = score;
+            } else if (score > bestScore) {
+              bestCandidateId = row.id;
+              bestScore = score;
+            }
+          }
+        }
+
+        if (bestCandidateId !== undefined) {
+          bestRow = this.readTaskRow(bestCandidateId);
         }
       }
 
@@ -1226,6 +1611,10 @@ export class GridStore {
         return null;
       }
 
+      const hasCheckpoint = bestRow.checkpoint_json !== null;
+      const resumeProgress = hasCheckpoint
+        ? checkpointProgressOrZero(bestRow.checkpoint_json)
+        : 0;
       const leaseToken = `lse_${randomUUID()}`;
       const leaseDurationMs = this.leaseDurationFor(bestRow.timeout_ms);
       const leaseExpiresAt = now + leaseDurationMs;
@@ -1238,15 +1627,29 @@ export class GridStore {
                worker_id = ?,
                lease_token = ?,
                lease_expires_at = ?,
-               progress = 0,
-               progress_message = NULL,
+               progress = ?,
+               progress_message = CASE WHEN ? THEN progress_message ELSE NULL END,
+               goal_json = CASE WHEN ? THEN goal_json ELSE NULL END,
+               duration_ms = NULL,
+               resumed_from_checkpoint = ?,
                started_at = ?,
                updated_at = ?
            WHERE id = ? AND status = 'pending'`
         )
-        .run(workerId, leaseToken, leaseExpiresAt, now, now, bestRow.id);
+        .run(
+          workerId,
+          leaseToken,
+          leaseExpiresAt,
+          resumeProgress,
+          hasCheckpoint ? 1 : 0,
+          hasCheckpoint ? 1 : 0,
+          hasCheckpoint ? 1 : 0,
+          now,
+          now,
+          bestRow.id
+        );
 
-      const keepActive = existingLease !== undefined;
+      const keepActive = primaryLease !== undefined;
       this.db
         .prepare(
           `UPDATE workers
@@ -1296,12 +1699,157 @@ export class GridStore {
     return grant;
   }
 
+  saveCheckpoint(
+    taskId: string,
+    sub: TaskCheckpointSubmission
+  ): { task: TaskRecord; checkpoint: TaskCheckpoint; leaseExpiresAt: number } | null {
+    if (
+      !Number.isSafeInteger(sub.seq) ||
+      sub.seq < 1 ||
+      sub.seq >= Number.MAX_SAFE_INTEGER
+    ) {
+      return null;
+    }
+
+    const now = Date.now();
+    const events: GridEvent[] = [];
+
+    const outcome = this.runInTransaction(() => {
+      const leased = this.readLeasedTaskByToken(sub.workerId, sub.leaseToken, now);
+      if (!leased || leased.id !== taskId) {
+        return null;
+      }
+
+      if (leased.checkpoint_json !== null) {
+        const existing = JSON.parse(leased.checkpoint_json) as TaskCheckpoint;
+        if (sub.seq <= existing.seq) {
+          return null;
+        }
+      }
+
+      const progress = clampProgress(sub.progress);
+      const checkpoint: TaskCheckpoint = {
+        taskId: leased.id,
+        jobId: leased.job_id,
+        seq: sub.seq,
+        progress,
+        state: sub.state,
+        ...(sub.unitsDone !== undefined ? { unitsDone: sub.unitsDone } : {}),
+        ...(sub.unitsTotal !== undefined ? { unitsTotal: sub.unitsTotal } : {}),
+        ...(sub.stage !== undefined ? { stage: sub.stage } : {}),
+        ...(sub.message !== undefined ? { message: sub.message } : {}),
+        savedAt: now,
+        workerId: sub.workerId
+      };
+
+      const hasGoalFields =
+        sub.unitsDone !== undefined ||
+        sub.unitsTotal !== undefined ||
+        sub.stage !== undefined ||
+        sub.message !== undefined;
+      let nextGoalJson = leased.goal_json;
+      if (hasGoalFields) {
+        const existingGoal =
+          leased.goal_json !== null
+            ? (JSON.parse(leased.goal_json) as TaskGoalTelemetry)
+            : undefined;
+        const nextGoal: TaskGoalTelemetry = {
+          ...(existingGoal ?? { progress }),
+          progress,
+          ...(sub.unitsDone !== undefined ? { unitsDone: sub.unitsDone } : {}),
+          ...(sub.unitsTotal !== undefined ? { unitsTotal: sub.unitsTotal } : {}),
+          ...(sub.stage !== undefined ? { stage: sub.stage } : {}),
+          ...(sub.message !== undefined ? { message: sub.message } : {})
+        };
+        nextGoalJson = JSON.stringify(nextGoal);
+      }
+
+      const leaseExpiresAt = now + this.leaseDurationFor(leased.timeout_ms);
+      const nextMessage =
+        sub.message !== undefined ? sub.message : leased.progress_message;
+
+      this.db
+        .prepare(
+          `UPDATE tasks
+           SET checkpoint_json = ?,
+               goal_json = ?,
+               progress = ?,
+               progress_message = ?,
+               lease_expires_at = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          JSON.stringify(checkpoint),
+          nextGoalJson,
+          progress,
+          nextMessage,
+          leaseExpiresAt,
+          now,
+          leased.id
+        );
+
+      const workerRow = this.readWorkerRow(sub.workerId);
+      if (workerRow) {
+        const keepActive =
+          workerRow.active_task_id !== null &&
+          workerRow.active_lease_token !== null &&
+          this.readLeasedTaskByToken(sub.workerId, workerRow.active_lease_token, now)?.id ===
+            workerRow.active_task_id;
+        const activeTaskId = keepActive ? workerRow.active_task_id : leased.id;
+        const activeLeaseToken = keepActive ? workerRow.active_lease_token : sub.leaseToken;
+        this.db
+          .prepare(
+            `UPDATE workers
+             SET status = 'busy',
+                 active_task_id = ?,
+                 active_lease_token = ?,
+                 last_heartbeat_at = ?
+             WHERE id = ?`
+          )
+          .run(activeTaskId, activeLeaseToken, now, sub.workerId);
+        if (workerRow.status !== 'busy') {
+          events.push({
+            type: 'worker.updated',
+            timestamp: now,
+            data: mapWorkerRow(this.readWorkerRow(sub.workerId)!)
+          });
+        }
+      }
+
+      const updatedTask = mapTaskRow(this.readTaskRow(leased.id)!);
+      events.push({
+        type: 'task.checkpointed',
+        timestamp: now,
+        data: {
+          taskId: leased.id,
+          jobId: leased.job_id,
+          workerId: sub.workerId,
+          seq: checkpoint.seq,
+          progress: checkpoint.progress,
+          ...(checkpoint.unitsDone !== undefined
+            ? { unitsDone: checkpoint.unitsDone }
+            : {}),
+          ...(checkpoint.unitsTotal !== undefined
+            ? { unitsTotal: checkpoint.unitsTotal }
+            : {}),
+          ...(checkpoint.stage !== undefined ? { stage: checkpoint.stage } : {})
+        }
+      });
+
+      return { task: updatedTask, checkpoint, leaseExpiresAt };
+    });
+
+    this.emitAll(events);
+    return outcome;
+  }
+
   completeTask(sub: TaskResultSubmission): TaskRecord | null {
     const now = Date.now();
     const events: GridEvent[] = [];
 
     const task = this.runInTransaction(() => {
-      const leased = this.readLeasedTaskByToken(sub.workerId, sub.leaseToken);
+      const leased = this.readLeasedTaskByToken(sub.workerId, sub.leaseToken, now);
       if (!leased) {
         return null;
       }
@@ -1343,12 +1891,12 @@ export class GridStore {
       if (workerRow) {
         const clearsActive = workerRow.active_lease_token === sub.leaseToken;
         if (clearsActive) {
-          const remaining = this.findAnyLeasedTask(sub.workerId);
+          const remaining = this.findAnyLeasedTask(sub.workerId, now);
           if (remaining && remaining.lease_token !== null) {
             this.db
               .prepare(
                 `UPDATE workers
-                 SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'busy' END,
+                 SET status = 'busy',
                      active_task_id = ?,
                      active_lease_token = ?,
                      completed_tasks = completed_tasks + 1,
@@ -1360,7 +1908,7 @@ export class GridStore {
             this.db
               .prepare(
                 `UPDATE workers
-                 SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'online' END,
+                 SET status = 'online',
                      active_task_id = NULL,
                      active_lease_token = NULL,
                      completed_tasks = completed_tasks + 1,
@@ -1370,14 +1918,33 @@ export class GridStore {
               .run(now, sub.workerId);
           }
         } else {
+          const primaryLive =
+            workerRow.active_task_id !== null &&
+            workerRow.active_lease_token !== null &&
+            this.readLeasedTaskByToken(sub.workerId, workerRow.active_lease_token, now)?.id ===
+              workerRow.active_task_id;
+          const remaining = primaryLive ? undefined : this.findAnyLeasedTask(sub.workerId, now);
+          const nextStatus: WorkerStatus =
+            primaryLive || (remaining && remaining.lease_token !== null) ? 'busy' : 'online';
+          const nextActiveTaskId = primaryLive
+            ? workerRow.active_task_id
+            : remaining?.lease_token
+              ? remaining.id
+              : null;
+          const nextActiveLeaseToken = primaryLive
+            ? workerRow.active_lease_token
+            : remaining?.lease_token ?? null;
           this.db
             .prepare(
               `UPDATE workers
-               SET completed_tasks = completed_tasks + 1,
+               SET status = ?,
+                   active_task_id = ?,
+                   active_lease_token = ?,
+                   completed_tasks = completed_tasks + 1,
                    last_heartbeat_at = ?
                WHERE id = ?`
             )
-            .run(now, sub.workerId);
+            .run(nextStatus, nextActiveTaskId, nextActiveLeaseToken, now, sub.workerId);
         }
         events.push({
           type: 'worker.updated',
@@ -1415,7 +1982,7 @@ export class GridStore {
     const events: GridEvent[] = [];
 
     const task = this.runInTransaction(() => {
-      const leased = this.readLeasedTaskByToken(sub.workerId, sub.leaseToken);
+      const leased = this.readLeasedTaskByToken(sub.workerId, sub.leaseToken, now);
       if (!leased) {
         return null;
       }
@@ -1426,6 +1993,7 @@ export class GridStore {
       const requeue = sub.retryable !== false && leased.attempts < leased.max_attempts;
 
       if (requeue) {
+        const requeueProgress = checkpointProgressOrZero(leased.checkpoint_json);
         this.db
           .prepare(
             `UPDATE tasks
@@ -1433,15 +2001,16 @@ export class GridStore {
                  worker_id = NULL,
                  lease_token = NULL,
                  lease_expires_at = NULL,
-                 progress = 0,
-                 progress_message = NULL,
+                 progress = ?,
+                 progress_message = CASE WHEN checkpoint_json IS NOT NULL THEN progress_message ELSE NULL END,
+                 goal_json = CASE WHEN checkpoint_json IS NOT NULL THEN goal_json ELSE NULL END,
                  error = ?,
                  updated_at = ?,
                  finished_at = NULL,
-                 duration_ms = ?
+                 duration_ms = NULL
              WHERE id = ?`
           )
-          .run(sub.error, now, durationMs, leased.id);
+          .run(requeueProgress, sub.error, now, leased.id);
       } else {
         this.db
           .prepare(
@@ -1473,12 +2042,12 @@ export class GridStore {
       if (workerRow) {
         const clearsActive = workerRow.active_lease_token === sub.leaseToken;
         if (clearsActive) {
-          const remaining = this.findAnyLeasedTask(sub.workerId);
+          const remaining = this.findAnyLeasedTask(sub.workerId, now);
           if (remaining && remaining.lease_token !== null) {
             this.db
               .prepare(
                 `UPDATE workers
-                 SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'busy' END,
+                 SET status = 'busy',
                      active_task_id = ?,
                      active_lease_token = ?,
                      failed_tasks = failed_tasks + 1,
@@ -1490,7 +2059,7 @@ export class GridStore {
             this.db
               .prepare(
                 `UPDATE workers
-                 SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'online' END,
+                 SET status = 'online',
                      active_task_id = NULL,
                      active_lease_token = NULL,
                      failed_tasks = failed_tasks + 1,
@@ -1500,14 +2069,33 @@ export class GridStore {
               .run(now, sub.workerId);
           }
         } else {
+          const primaryLive =
+            workerRow.active_task_id !== null &&
+            workerRow.active_lease_token !== null &&
+            this.readLeasedTaskByToken(sub.workerId, workerRow.active_lease_token, now)?.id ===
+              workerRow.active_task_id;
+          const remaining = primaryLive ? undefined : this.findAnyLeasedTask(sub.workerId, now);
+          const nextStatus: WorkerStatus =
+            primaryLive || (remaining && remaining.lease_token !== null) ? 'busy' : 'online';
+          const nextActiveTaskId = primaryLive
+            ? workerRow.active_task_id
+            : remaining?.lease_token
+              ? remaining.id
+              : null;
+          const nextActiveLeaseToken = primaryLive
+            ? workerRow.active_lease_token
+            : remaining?.lease_token ?? null;
           this.db
             .prepare(
               `UPDATE workers
-               SET failed_tasks = failed_tasks + 1,
+               SET status = ?,
+                   active_task_id = ?,
+                   active_lease_token = ?,
+                   failed_tasks = failed_tasks + 1,
                    last_heartbeat_at = ?
                WHERE id = ?`
             )
-            .run(now, sub.workerId);
+            .run(nextStatus, nextActiveTaskId, nextActiveLeaseToken, now, sub.workerId);
         }
         events.push({
           type: 'worker.updated',
@@ -1553,6 +2141,15 @@ export class GridStore {
   }
 
   reapExpired(): { expiredTasks: string[]; offlineWorkers: string[] } {
+    const { expiredTasks, offlineWorkers } = this.reapExpiredWithEvents();
+    return { expiredTasks, offlineWorkers };
+  }
+
+  reapExpiredWithEvents(): {
+    expiredTasks: string[];
+    offlineWorkers: string[];
+    events: GridEvent[];
+  } {
     const now = Date.now();
     const events: GridEvent[] = [];
 
@@ -1561,10 +2158,12 @@ export class GridStore {
         .prepare(
           `SELECT * FROM tasks
            WHERE status = 'leased'
-             AND lease_expires_at IS NOT NULL
-             AND lease_expires_at < ?`
+             AND (
+               (lease_expires_at IS NOT NULL AND lease_expires_at < ?)
+               OR (started_at IS NOT NULL AND timeout_ms IS NOT NULL AND started_at + timeout_ms < ?)
+             )`
         )
-        .all(now) as unknown as TaskRow[];
+        .all(now, now) as unknown as TaskRow[];
 
       const expiredTasks: string[] = [];
       const affectedJobs = new Set<string>();
@@ -1574,13 +2173,20 @@ export class GridStore {
         expiredTasks.push(task.id);
         affectedJobs.add(task.job_id);
 
+        const leaseExpired =
+          task.lease_expires_at !== null && task.lease_expires_at < now;
         const requeue = task.attempts < task.max_attempts;
         const execWorkerId = task.worker_id ?? 'unknown';
         const execWorkerRow =
           task.worker_id !== null ? this.readWorkerRow(task.worker_id) : undefined;
-        const execError = requeue
-          ? 'Lease expired'
-          : 'Lease expired after maximum attempts';
+        const execError = leaseExpired
+          ? requeue
+            ? 'Lease expired'
+            : 'Lease expired after maximum attempts'
+          : requeue
+            ? 'Task timeout exceeded'
+            : 'Task timeout exceeded after maximum attempts';
+        const requeueReason = leaseExpired ? 'lease_expired' : 'task_timeout';
         const execDurationMs =
           task.started_at !== null ? Math.max(0, now - task.started_at) : 0;
 
@@ -1596,6 +2202,7 @@ export class GridStore {
         });
 
         if (requeue) {
+          const requeueProgress = checkpointProgressOrZero(task.checkpoint_json);
           this.db
             .prepare(
               `UPDATE tasks
@@ -1603,21 +2210,23 @@ export class GridStore {
                    worker_id = NULL,
                    lease_token = NULL,
                    lease_expires_at = NULL,
-                   progress = 0,
-                   progress_message = NULL,
-                   error = 'Lease expired',
+                   progress = ?,
+                   progress_message = CASE WHEN checkpoint_json IS NOT NULL THEN progress_message ELSE NULL END,
+                   goal_json = CASE WHEN checkpoint_json IS NOT NULL THEN goal_json ELSE NULL END,
+                   duration_ms = NULL,
+                   error = ?,
                    updated_at = ?,
                    finished_at = NULL
                WHERE id = ?`
             )
-            .run(now, task.id);
+            .run(requeueProgress, execError, now, task.id);
           events.push({
             type: 'task.requeued',
             timestamp: now,
             data: {
               taskId: task.id,
               jobId: task.job_id,
-              reason: 'lease_expired'
+              reason: requeueReason
             }
           });
         } else {
@@ -1627,12 +2236,12 @@ export class GridStore {
                SET status = 'failed',
                    lease_token = NULL,
                    lease_expires_at = NULL,
-                   error = 'Lease expired after maximum attempts',
+                   error = ?,
                    updated_at = ?,
                    finished_at = ?
                WHERE id = ?`
             )
-            .run(now, now, task.id);
+            .run(execError, now, now, task.id);
           events.push({
             type: 'task.failed',
             timestamp: now,
@@ -1640,14 +2249,14 @@ export class GridStore {
               taskId: task.id,
               jobId: task.job_id,
               ...(task.worker_id !== null ? { workerId: task.worker_id } : {}),
-              error: 'Lease expired after maximum attempts',
+              error: execError,
               requeued: false
             }
           });
         }
 
         if (task.worker_id !== null && task.lease_token !== null) {
-          const remaining = this.findAnyLeasedTask(task.worker_id);
+          const remaining = this.findAnyLeasedTask(task.worker_id, now);
           const cleared = remaining && remaining.lease_token !== null
             ? this.db
                 .prepare(
@@ -1677,6 +2286,15 @@ export class GridStore {
                 .run(requeue ? 0 : 1, task.worker_id, task.lease_token);
           if (Number(cleared.changes) > 0) {
             releasedWorkers.add(task.worker_id);
+          } else if (!requeue) {
+            const failedUpdated = this.db
+              .prepare(
+                `UPDATE workers SET failed_tasks = failed_tasks + 1 WHERE id = ?`
+              )
+              .run(task.worker_id);
+            if (Number(failedUpdated.changes) > 0) {
+              releasedWorkers.add(task.worker_id);
+            }
           }
         }
       }
@@ -1684,22 +2302,57 @@ export class GridStore {
       const offlineCutoff = now - this.workerOfflineMs;
       const staleWorkers = this.db
         .prepare(
-          `SELECT id FROM workers
+          `SELECT * FROM workers
            WHERE status != 'offline' AND last_heartbeat_at < ?`
         )
-        .all(offlineCutoff) as unknown as Array<{ id: string }>;
+        .all(offlineCutoff) as unknown as WorkerRow[];
 
       const offlineWorkers: string[] = [];
       for (const stale of staleWorkers) {
         offlineWorkers.push(stale.id);
+        const failedCount = this.releaseWorkerLeasedTasks(
+          stale,
+          stale.id,
+          now,
+          'worker_offline',
+          'Worker went offline',
+          'Worker went offline after maximum attempts',
+          events,
+          affectedJobs
+        );
         this.db
-          .prepare(`UPDATE workers SET status = 'offline' WHERE id = ?`)
-          .run(stale.id);
+          .prepare(
+            `UPDATE workers
+             SET status = 'offline',
+                 active_task_id = NULL,
+                 active_lease_token = NULL,
+                 failed_tasks = failed_tasks + ?
+             WHERE id = ?`
+          )
+          .run(failedCount, stale.id);
         events.push({
           type: 'worker.offline',
           timestamp: now,
           data: { workerId: stale.id }
         });
+      }
+
+      const maxTelRow = this.db
+        .prepare(`SELECT id FROM worker_telemetry ORDER BY id DESC LIMIT 1 OFFSET ?`)
+        .get(MAX_GLOBAL_WORKER_TELEMETRY_ROWS) as { id: number } | undefined;
+      if (maxTelRow) {
+        this.db
+          .prepare(`DELETE FROM worker_telemetry WHERE id <= ?`)
+          .run(maxTelRow.id);
+      }
+
+      const maxExecRow = this.db
+        .prepare(`SELECT id FROM task_executions ORDER BY id DESC LIMIT 1 OFFSET ?`)
+        .get(MAX_GLOBAL_TASK_EXECUTION_ROWS) as { id: number } | undefined;
+      if (maxExecRow) {
+        this.db
+          .prepare(`DELETE FROM task_executions WHERE id <= ?`)
+          .run(maxExecRow.id);
       }
 
       const offlineSet = new Set(offlineWorkers);
@@ -1727,7 +2380,7 @@ export class GridStore {
     });
 
     this.emitAll(events);
-    return outcome;
+    return { ...outcome, events };
   }
 
   getSnapshot(): ClusterSnapshot {
@@ -1776,17 +2429,50 @@ export class GridStore {
 
     const recentRows = this.db
       .prepare(
-        `SELECT * FROM tasks
+        `SELECT
+           id, job_id, task_key, seq, executor, entrypoint,
+           CASE WHEN length(CAST(payload_json AS BLOB)) <= ? THEN payload_json ELSE '{}' END AS payload_json,
+           assets_json, requirements_json, status, priority, attempts, max_attempts, timeout_ms,
+           worker_id, lease_token, lease_expires_at, progress, progress_message,
+           CASE WHEN checkpoint_json IS NULL OR length(CAST(checkpoint_json AS BLOB)) <= ? THEN checkpoint_json ELSE NULL END AS checkpoint_json,
+           goal_json, resumed_from_checkpoint,
+           CASE WHEN result_json IS NULL OR length(CAST(result_json AS BLOB)) <= ? THEN result_json ELSE NULL END AS result_json,
+           error, created_at, updated_at, started_at, finished_at, duration_ms
+         FROM tasks
          ORDER BY updated_at DESC, rowid DESC
          LIMIT ?`
       )
-      .all(this.recentTasksLimit) as unknown as TaskRow[];
+      .all(
+        MAX_SNAPSHOT_BLOB_BYTES,
+        MAX_SNAPSHOT_BLOB_BYTES,
+        MAX_SNAPSHOT_BLOB_BYTES,
+        this.recentTasksLimit
+      ) as unknown as TaskRow[];
+
+    const workerRows = this.db
+      .prepare(
+        `SELECT * FROM workers
+         ORDER BY
+           CASE status WHEN 'busy' THEN 0 WHEN 'online' THEN 1 ELSE 2 END,
+           last_heartbeat_at DESC,
+           id ASC
+         LIMIT ?`
+      )
+      .all(MAX_SNAPSHOT_WORKERS) as unknown as WorkerRow[];
+
+    const jobRows = this.db
+      .prepare(
+        `SELECT * FROM jobs
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(MAX_SNAPSHOT_JOBS) as unknown as JobRow[];
 
     return {
       timestamp: now,
       stats,
-      workers: this.listWorkers(),
-      jobs: this.listJobs(),
+      workers: workerRows.map(mapWorkerRow),
+      jobs: jobRows.map(mapJobRow),
       recentTasks: recentRows.map(mapTaskRow)
     };
   }
@@ -1846,19 +2532,46 @@ export class GridStore {
     }
 
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM task_executions
-         ${whereSql}
-         ORDER BY finished_at DESC, id DESC`
-      )
-      .all(...params) as unknown as ExecutionRow[];
 
+    let rawSpanMs = 0;
+    if (since !== undefined && until !== undefined && until > since) {
+      rawSpanMs = until - since;
+    } else if (since !== undefined) {
+      rawSpanMs = Math.max(0, (until ?? generatedAt) - since);
+    } else if (opts.bucketMs === undefined || !Number.isFinite(opts.bucketMs) || opts.bucketMs <= 0) {
+      const bounds = this.db
+        .prepare(
+          `SELECT MIN(started_at) AS min_started, MAX(finished_at) AS max_finished
+           FROM task_executions
+           ${whereSql}`
+        )
+        .get(...params) as unknown as {
+          min_started: number | null;
+          max_finished: number | null;
+        };
+      if (bounds.min_started !== null && bounds.max_finished !== null) {
+        rawSpanMs = Math.max(0, bounds.max_finished - bounds.min_started);
+      }
+    }
+
+    const bucketMs =
+      opts.bucketMs !== undefined && Number.isFinite(opts.bucketMs) && opts.bucketMs > 0
+        ? Math.max(1, Math.floor(opts.bucketMs))
+        : chooseBucketMs(rawSpanMs);
+
+    const execStmt = this.db.prepare(
+      `SELECT * FROM task_executions
+       ${whereSql}
+       ORDER BY finished_at DESC, id DESC`
+    );
+
+    let totalExecutions = 0;
     let totalCompleted = 0;
     let totalFailed = 0;
     let totalExpired = 0;
     let totalComputeMs = 0;
     const allCompletedDurations: number[] = [];
+    const recent: ExecutionRecord[] = [];
 
     let minStarted = Infinity;
     let maxFinished = -Infinity;
@@ -1886,10 +2599,27 @@ export class GridStore {
       completedDurations: number[];
     }
 
+    interface BucketAcc {
+      bucketStart: number;
+      bucketEnd: number;
+      completed: number;
+      failed: number;
+      expired: number;
+      completedDurationSum: number;
+      totalComputeMs: number;
+      byWorker: Record<string, number>;
+    }
+
     const byDevice = new Map<string, DeviceAcc>();
     const byExecutor = new Map<ExecutorKind, ExecutorAcc>();
+    const byBucket = new Map<number, BucketAcc>();
 
-    for (const row of rows) {
+    for (const row of execStmt.iterate(...params) as IterableIterator<ExecutionRow>) {
+      totalExecutions += 1;
+      if (recent.length < limit) {
+        recent.push(mapExecutionRow(row));
+      }
+
       if (row.started_at < minStarted) {
         minStarted = row.started_at;
       }
@@ -1940,56 +2670,6 @@ export class GridStore {
       }
       exec.totalComputeMs += row.duration_ms;
 
-      if (row.status === 'completed') {
-        totalCompleted += 1;
-        dev.completed += 1;
-        exec.completed += 1;
-        allCompletedDurations.push(row.duration_ms);
-        dev.completedDurations.push(row.duration_ms);
-        exec.completedDurations.push(row.duration_ms);
-      } else if (row.status === 'failed') {
-        totalFailed += 1;
-        dev.failed += 1;
-        exec.failed += 1;
-      } else {
-        totalExpired += 1;
-        dev.expired += 1;
-        exec.expired += 1;
-      }
-    }
-
-    const totalExecutions = rows.length;
-    const summaryDurations = summarizeDurations(allCompletedDurations);
-
-    let rawSpanMs = 0;
-    if (since !== undefined && until !== undefined && until > since) {
-      rawSpanMs = until - since;
-    } else if (since !== undefined) {
-      rawSpanMs = Math.max(0, (until ?? generatedAt) - since);
-    } else if (totalExecutions > 0) {
-      rawSpanMs = Math.max(0, maxFinished - minStarted);
-    }
-    const rateWindowMinutes =
-      Math.max(rawSpanMs, MIN_RATE_WINDOW_MS) / 60_000;
-
-    const bucketMs =
-      opts.bucketMs !== undefined && Number.isFinite(opts.bucketMs) && opts.bucketMs > 0
-        ? Math.max(1, Math.floor(opts.bucketMs))
-        : chooseBucketMs(rawSpanMs);
-
-    interface BucketAcc {
-      bucketStart: number;
-      bucketEnd: number;
-      completed: number;
-      failed: number;
-      expired: number;
-      completedDurationSum: number;
-      totalComputeMs: number;
-      byWorker: Record<string, number>;
-    }
-
-    const byBucket = new Map<number, BucketAcc>();
-    for (const row of rows) {
       const bucketStart = Math.floor(row.finished_at / bucketMs) * bucketMs;
       let bucket = byBucket.get(bucketStart);
       if (!bucket) {
@@ -2001,21 +2681,42 @@ export class GridStore {
           expired: 0,
           completedDurationSum: 0,
           totalComputeMs: 0,
-          byWorker: {}
+          byWorker: Object.create(null) as Record<string, number>
         };
         byBucket.set(bucketStart, bucket);
       }
       bucket.totalComputeMs += row.duration_ms;
+
       if (row.status === 'completed') {
+        totalCompleted += 1;
+        dev.completed += 1;
+        exec.completed += 1;
+        allCompletedDurations.push(row.duration_ms);
+        dev.completedDurations.push(row.duration_ms);
+        exec.completedDurations.push(row.duration_ms);
         bucket.completed += 1;
         bucket.completedDurationSum += row.duration_ms;
         bucket.byWorker[row.worker_id] = (bucket.byWorker[row.worker_id] ?? 0) + 1;
       } else if (row.status === 'failed') {
+        totalFailed += 1;
+        dev.failed += 1;
+        exec.failed += 1;
         bucket.failed += 1;
       } else {
+        totalExpired += 1;
+        dev.expired += 1;
+        exec.expired += 1;
         bucket.expired += 1;
       }
     }
+
+    const summaryDurations = summarizeDurations(allCompletedDurations);
+
+    if (since === undefined && totalExecutions > 0) {
+      rawSpanMs = Math.max(0, maxFinished - minStarted);
+    }
+    const rateWindowMinutes =
+      Math.max(rawSpanMs, MIN_RATE_WINDOW_MS) / 60_000;
 
     const devices: DeviceMetrics[] = Array.from(byDevice.values())
       .map((dev) => {
@@ -2089,8 +2790,70 @@ export class GridStore {
         byWorker: bucket.byWorker
       }));
 
-    const recent: ExecutionRecord[] =
-      limit > 0 ? rows.slice(0, limit).map(mapExecutionRow) : [];
+    const diagClauses: string[] = ["category = 'boot_failure'"];
+    const diagParams: Array<string | number> = [];
+    if (since !== undefined) {
+      diagClauses.push('timestamp >= ?');
+      diagParams.push(since);
+    }
+    if (until !== undefined) {
+      diagClauses.push('timestamp <= ?');
+      diagParams.push(until);
+    }
+    if (workerId !== undefined) {
+      diagClauses.push('worker_id = ?');
+      diagParams.push(workerId);
+    }
+    const diagWhereSql = diagClauses.join(' AND ');
+    const bootCountRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count, MAX(timestamp) AS last_failure_at
+         FROM diagnostic_events
+         WHERE ${diagWhereSql}`
+      )
+      .get(...diagParams) as unknown as {
+        count: number;
+        last_failure_at: number | null;
+      };
+    let lastBuildVersion: string | undefined;
+    if (bootCountRow.count > 0) {
+      const latestBootRow = this.db
+        .prepare(
+          `SELECT context_json
+           FROM diagnostic_events
+           WHERE ${diagWhereSql}
+           ORDER BY timestamp DESC, id DESC
+           LIMIT 1`
+        )
+        .get(...diagParams) as unknown as { context_json: string | null } | undefined;
+      if (latestBootRow?.context_json) {
+        try {
+          const parsedCtx = JSON.parse(latestBootRow.context_json) as unknown;
+          if (
+            typeof parsedCtx === 'object' &&
+            parsedCtx !== null &&
+            !Array.isArray(parsedCtx) &&
+            typeof (parsedCtx as Record<string, unknown>).buildVersion === 'string'
+          ) {
+            const trimmed = (
+              (parsedCtx as Record<string, unknown>).buildVersion as string
+            ).trim();
+            if (trimmed.length > 0) {
+              lastBuildVersion = trimmed;
+            }
+          }
+        } catch {
+          // Ignore malformed context JSON.
+        }
+      }
+    }
+    const bootFailures: BootFailuresSummary = {
+      count: bootCountRow.count,
+      ...(bootCountRow.last_failure_at !== null
+        ? { lastFailureAt: bootCountRow.last_failure_at }
+        : {}),
+      ...(lastBuildVersion !== undefined ? { lastBuildVersion } : {})
+    };
 
     return {
       generatedAt,
@@ -2111,7 +2874,129 @@ export class GridStore {
       devices,
       executors,
       timeline,
-      recent
+      recent,
+      bootFailures
     };
+  }
+
+  /**
+   * Inserts a structured diagnostic event and trims the table to keep at most
+   * the 2000 most recent rows.
+   */
+  recordDiagnostic(input: DiagnosticEventInput): DiagnosticEventRecord {
+    const timestamp =
+      input.timestamp !== undefined && Number.isFinite(input.timestamp) && input.timestamp >= 0
+        ? Math.floor(input.timestamp)
+        : Date.now();
+    const contextJson =
+      input.context !== undefined ? JSON.stringify(input.context) : null;
+
+    return this.runInTransaction(() => {
+      const res = this.db
+        .prepare(
+          `INSERT INTO diagnostic_events (
+             timestamp, source, level, category, message,
+             stack, worker_id, task_id, job_id, context_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          timestamp,
+          input.source,
+          input.level,
+          input.category,
+          input.message,
+          input.stack ?? null,
+          input.workerId ?? null,
+          input.taskId ?? null,
+          input.jobId ?? null,
+          contextJson
+        );
+
+      const insertedId = Number(res.lastInsertRowid);
+
+      this.db
+        .prepare(
+          `DELETE FROM diagnostic_events
+           WHERE id NOT IN (
+             SELECT id FROM diagnostic_events
+             ORDER BY id DESC
+             LIMIT ?
+           )`
+        )
+        .run(MAX_DIAGNOSTIC_EVENTS);
+
+      const row = this.db
+        .prepare('SELECT * FROM diagnostic_events WHERE id = ?')
+        .get(insertedId) as unknown as DiagnosticEventRow | undefined;
+
+      if (row) {
+        return mapDiagnosticRow(row);
+      }
+
+      const fallback: DiagnosticEventRecord = {
+        id: insertedId,
+        timestamp,
+        source: input.source,
+        level: input.level,
+        category: input.category,
+        message: input.message
+      };
+      if (input.stack !== undefined) fallback.stack = input.stack;
+      if (input.workerId !== undefined) fallback.workerId = input.workerId;
+      if (input.taskId !== undefined) fallback.taskId = input.taskId;
+      if (input.jobId !== undefined) fallback.jobId = input.jobId;
+      if (input.context !== undefined) fallback.context = input.context;
+      return fallback;
+    });
+  }
+
+  /**
+   * Queries recent diagnostic events ordered newest-first.
+   * `limit` defaults to 50 and is clamped to `0..500`.
+   */
+  listDiagnostics(opts: DiagnosticsQueryOptions = {}): DiagnosticEventRecord[] {
+    const limit =
+      opts.limit !== undefined && Number.isFinite(opts.limit)
+        ? Math.min(MAX_DIAGNOSTICS_LIMIT, Math.max(0, Math.floor(opts.limit)))
+        : DEFAULT_DIAGNOSTICS_LIMIT;
+    if (limit === 0) {
+      return [];
+    }
+
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (opts.source !== undefined && opts.source.trim().length > 0) {
+      clauses.push('source = ?');
+      params.push(opts.source.trim());
+    }
+    if (opts.level !== undefined && opts.level.trim().length > 0) {
+      clauses.push('level = ?');
+      params.push(opts.level.trim());
+    }
+    if (opts.category !== undefined && opts.category.trim().length > 0) {
+      clauses.push('category = ?');
+      params.push(opts.category.trim());
+    }
+    if (opts.workerId !== undefined && opts.workerId.trim().length > 0) {
+      clauses.push('worker_id = ?');
+      params.push(opts.workerId.trim());
+    }
+    if (opts.since !== undefined && Number.isFinite(opts.since)) {
+      clauses.push('timestamp >= ?');
+      params.push(opts.since);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM diagnostic_events
+         ${whereSql}
+         ORDER BY timestamp DESC, id DESC
+         LIMIT ?`
+      )
+      .all(...params, limit) as unknown as DiagnosticEventRow[];
+
+    return rows.map(mapDiagnosticRow);
   }
 }

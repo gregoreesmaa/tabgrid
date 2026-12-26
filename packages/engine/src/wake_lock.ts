@@ -24,6 +24,7 @@ interface DocumentLike {
 export class WakeLockManager {
   private enabled = false;
   private sentinel: WakeLockSentinelLike | null = null;
+  private acquirePromise: Promise<boolean> | null = null;
   private visibilityListenerAttached = false;
 
   private readonly onSentinelRelease = (): void => {
@@ -59,33 +60,44 @@ export class WakeLockManager {
     this.visibilityListenerAttached = false;
   }
 
-  private async acquire(): Promise<boolean> {
+  private acquire(): Promise<boolean> {
     if (this.isActive()) {
-      return true;
+      return Promise.resolve(true);
+    }
+    if (this.acquirePromise) {
+      return this.acquirePromise;
     }
     const nav = (globalThis as { navigator?: NavigatorWithWakeLock }).navigator;
-    if (typeof nav?.wakeLock?.request !== 'function') {
-      return false;
+    const wakeLock = nav?.wakeLock;
+    if (typeof wakeLock?.request !== 'function') {
+      return Promise.resolve(false);
     }
 
-    try {
-      const sentinel = await nav.wakeLock.request('screen');
-      if (!this.enabled) {
-        // disable() was called while request('screen') was in flight.
-        try {
-          await sentinel.release();
-        } catch {
-          // Ignore release failures.
+    const promise = (async (): Promise<boolean> => {
+      try {
+        const sentinel = await wakeLock.request('screen');
+        if (!this.enabled) {
+          // disable() was called while request('screen') was in flight.
+          try {
+            await sentinel.release();
+          } catch {
+            // Ignore release failures.
+          }
+          return false;
         }
+        this.sentinel = sentinel;
+        sentinel.addEventListener?.('release', this.onSentinelRelease);
+        return this.isActive();
+      } catch {
+        this.sentinel = null;
         return false;
+      } finally {
+        this.acquirePromise = null;
       }
-      this.sentinel = sentinel;
-      sentinel.addEventListener?.('release', this.onSentinelRelease);
-      return this.isActive();
-    } catch {
-      this.sentinel = null;
-      return false;
-    }
+    })();
+
+    this.acquirePromise = promise;
+    return promise;
   }
 
   async enable(): Promise<boolean> {

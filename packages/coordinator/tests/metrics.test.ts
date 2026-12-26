@@ -62,6 +62,7 @@ describe('GridStore historical metrics', () => {
     expect(snap.executors).toEqual([]);
     expect(snap.timeline).toEqual([]);
     expect(snap.recent).toEqual([]);
+    expect(snap.bootFailures).toEqual({ count: 0 });
   });
 
   it('tracks completed, failed, and expired attempts across multiple devices with exact percentiles and shareOfWorkPct', () => {
@@ -262,100 +263,108 @@ describe('GridStore historical metrics', () => {
   });
 
   it('filters by since, until, workerId, jobId, and limit and builds timeline byWorker buckets', () => {
-    const base = Date.now();
-    const wA = store.registerWorker({
-      id: 'w-a',
-      name: 'Node A',
-      capabilities: makeCaps({ platform: 'windows' })
+    const bucketStore = new GridStore(':memory:', {
+      defaultLeaseMs: 120_000,
+      workerOfflineMs: 120_000
     });
-    const wB = store.registerWorker({
-      id: 'w-b',
-      name: 'Node B',
-      capabilities: makeCaps({ platform: 'linux' })
-    });
+    try {
+      const base = Date.now();
+      const wA = bucketStore.registerWorker({
+        id: 'w-a',
+        name: 'Node A',
+        capabilities: makeCaps({ platform: 'windows' })
+      });
+      const wB = bucketStore.registerWorker({
+        id: 'w-b',
+        name: 'Node B',
+        capabilities: makeCaps({ platform: 'linux' })
+      });
 
-    store.createJob({
-      id: 'j-1',
-      name: 'Job 1',
-      tasks: [
-        { id: 't1', executor: 'builtin-demo', payload: {}, priority: 10 },
-        { id: 't2', executor: 'builtin-demo', payload: {}, priority: 9 },
-        { id: 't3', executor: 'builtin-demo', payload: {}, priority: 8 }
-      ]
-    });
-    store.createJob({
-      id: 'j-2',
-      name: 'Job 2',
-      tasks: [{ id: 't4', executor: 'js-module', payload: {}, priority: 1 }]
-    });
+      bucketStore.createJob({
+        id: 'j-1',
+        name: 'Job 1',
+        tasks: [
+          { id: 't1', executor: 'builtin-demo', payload: {}, priority: 10 },
+          { id: 't2', executor: 'builtin-demo', payload: {}, priority: 9 },
+          { id: 't3', executor: 'builtin-demo', payload: {}, priority: 8 }
+        ]
+      });
+      bucketStore.createJob({
+        id: 'j-2',
+        name: 'Job 2',
+        tasks: [{ id: 't4', executor: 'js-module', payload: {}, priority: 1 }]
+      });
 
-    // Bucket 1 [base, base + 60_000): wA completes t1 (100ms) and wB completes t2 (200ms).
-    const l1 = store.claimTask(wA.id)!;
-    const l2 = store.claimTask(wB.id)!;
-    vi.advanceTimersByTime(10_000);
-    store.completeTask({ workerId: wA.id, leaseToken: l1.leaseToken, result: 'a1', durationMs: 100 });
-    vi.advanceTimersByTime(15_000);
-    store.completeTask({ workerId: wB.id, leaseToken: l2.leaseToken, result: 'b1', durationMs: 200 });
+      // Bucket 1 [base, base + 60_000): wA completes t1 (100ms) and wB completes t2 (200ms).
+      const l1 = bucketStore.claimTask(wA.id)!;
+      const l2 = bucketStore.claimTask(wB.id)!;
+      vi.advanceTimersByTime(10_000);
+      bucketStore.completeTask({ workerId: wA.id, leaseToken: l1.leaseToken, result: 'a1', durationMs: 100 });
+      vi.advanceTimersByTime(15_000);
+      bucketStore.completeTask({ workerId: wB.id, leaseToken: l2.leaseToken, result: 'b1', durationMs: 200 });
 
-    // Bucket 2 [base + 60_000, base + 120_000): wA completes t3 (300ms) and wB completes t4 (500ms).
-    const l3 = store.claimTask(wA.id)!;
-    const l4 = store.claimTask(wB.id)!;
-    vi.advanceTimersByTime(45_000); // now = base + 70_000
-    store.completeTask({ workerId: wA.id, leaseToken: l3.leaseToken, result: 'a2', durationMs: 300 });
-    vi.advanceTimersByTime(10_000); // now = base + 80_000
-    store.completeTask({ workerId: wB.id, leaseToken: l4.leaseToken, result: 'b2', durationMs: 500 });
+      // Bucket 2 [base + 60_000, base + 120_000): wA completes t3 (300ms) and wB completes t4 (500ms).
+      const l3 = bucketStore.claimTask(wA.id)!;
+      const l4 = bucketStore.claimTask(wB.id)!;
+      vi.advanceTimersByTime(45_000); // now = base + 70_000
+      bucketStore.completeTask({ workerId: wA.id, leaseToken: l3.leaseToken, result: 'a2', durationMs: 300 });
+      vi.advanceTimersByTime(10_000); // now = base + 80_000
+      bucketStore.completeTask({ workerId: wB.id, leaseToken: l4.leaseToken, result: 'b2', durationMs: 500 });
 
-    const full = store.getMetrics({ bucketMs: 60_000, limit: 2 });
-    expect(full.recent).toHaveLength(2);
-    expect(full.recent.map((r) => r.taskId)).toEqual(['t4', 't3']);
-    expect(full.timeline).toHaveLength(2);
-    expect(full.timeline[0]).toEqual({
-      bucketStart: base,
-      bucketEnd: base + 60_000,
-      completed: 2,
-      failed: 0,
-      expired: 0,
-      avgDurationMs: 150,
-      totalComputeMs: 300,
-      byWorker: { 'w-a': 1, 'w-b': 1 }
-    });
-    expect(full.timeline[1]).toEqual({
-      bucketStart: base + 60_000,
-      bucketEnd: base + 120_000,
-      completed: 2,
-      failed: 0,
-      expired: 0,
-      avgDurationMs: 400,
-      totalComputeMs: 800,
-      byWorker: { 'w-a': 1, 'w-b': 1 }
-    });
+      const full = bucketStore.getMetrics({ bucketMs: 60_000, limit: 2 });
+      expect(full.recent).toHaveLength(2);
+      expect(full.recent.map((r) => r.taskId)).toEqual(['t4', 't3']);
+      expect(full.timeline).toHaveLength(2);
+      expect(full.timeline[0]).toEqual({
+        bucketStart: base,
+        bucketEnd: base + 60_000,
+        completed: 2,
+        failed: 0,
+        expired: 0,
+        avgDurationMs: 150,
+        totalComputeMs: 300,
+        byWorker: { 'w-a': 1, 'w-b': 1 }
+      });
+      expect(full.timeline[1]).toEqual({
+        bucketStart: base + 60_000,
+        bucketEnd: base + 120_000,
+        completed: 2,
+        failed: 0,
+        expired: 0,
+        avgDurationMs: 400,
+        totalComputeMs: 800,
+        byWorker: { 'w-a': 1, 'w-b': 1 }
+      });
 
-    // Time window filter (second bucket only).
-    const secondWindow = store.getMetrics({
-      since: base + 60_000,
-      until: base + 120_000,
-      bucketMs: 60_000
-    });
-    expect(secondWindow.summary.completed).toBe(2);
-    expect(secondWindow.timeline).toHaveLength(1);
-    expect(secondWindow.recent.map((r) => r.taskId)).toEqual(['t4', 't3']);
+      // Time window filter (second bucket only).
+      const secondWindow = bucketStore.getMetrics({
+        since: base + 60_000,
+        until: base + 120_000,
+        bucketMs: 60_000
+      });
+      expect(secondWindow.summary.completed).toBe(2);
+      expect(secondWindow.timeline).toHaveLength(1);
+      expect(secondWindow.recent.map((r) => r.taskId)).toEqual(['t4', 't3']);
 
-    // Worker filter.
-    const onlyA = store.getMetrics({ workerId: 'w-a' });
-    expect(onlyA.summary.totalExecutions).toBe(2);
-    expect(onlyA.devices).toHaveLength(1);
-    expect(onlyA.devices[0]!.workerId).toBe('w-a');
-    expect(onlyA.devices[0]!.shareOfWorkPct).toBe(100);
+      // Worker filter.
+      const onlyA = bucketStore.getMetrics({ workerId: 'w-a' });
+      expect(onlyA.summary.totalExecutions).toBe(2);
+      expect(onlyA.devices).toHaveLength(1);
+      expect(onlyA.devices[0]!.workerId).toBe('w-a');
+      expect(onlyA.devices[0]!.shareOfWorkPct).toBe(100);
 
-    // Combined jobId + workerId filter.
-    const job2B = store.getMetrics({ jobId: 'j-2', workerId: 'w-b' });
-    expect(job2B.summary.totalExecutions).toBe(1);
-    expect(job2B.recent[0]!.taskId).toBe('t4');
+      // Combined jobId + workerId filter.
+      const job2B = bucketStore.getMetrics({ jobId: 'j-2', workerId: 'w-b' });
+      expect(job2B.summary.totalExecutions).toBe(1);
+      expect(job2B.recent[0]!.taskId).toBe('t4');
 
-    // limit = 0 omits recent rows while keeping summary intact.
-    const noRecent = store.getMetrics({ limit: 0 });
-    expect(noRecent.summary.totalExecutions).toBe(4);
-    expect(noRecent.recent).toEqual([]);
+      // limit = 0 omits recent rows while keeping summary intact.
+      const noRecent = bucketStore.getMetrics({ limit: 0 });
+      expect(noRecent.summary.totalExecutions).toBe(4);
+      expect(noRecent.recent).toEqual([]);
+    } finally {
+      bucketStore.close();
+    }
   });
 
   it('persists task_executions across GridStore reopen on a file-backed SQLite database', () => {
@@ -489,5 +498,80 @@ describe('GET /api/metrics HTTP endpoint', () => {
 
     const badLimit = await fetch(`${baseUrl}/api/metrics?limit=-3`);
     expect(badLimit.status).toBe(400);
+  });
+
+  it('ingests boot_failure diagnostics, filters by category, and aggregates bootFailures on GET /api/metrics', async () => {
+    const baseTs = Date.now();
+    const olderBoot = await fetch(`${baseUrl}/api/diagnostics`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: 'ui',
+        level: 'error',
+        category: 'boot_failure',
+        message: 'Old UI boot failure',
+        timestamp: baseTs - 120_000,
+        context: { buildVersion: '0.1.0-1111111111111111' }
+      })
+    });
+    expect(olderBoot.status).toBe(201);
+
+    const recentBoot = await fetch(`${baseUrl}/api/diagnostics`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: 'ui',
+        level: 'error',
+        category: 'boot_failure',
+        message: 'Recent UI boot failure',
+        timestamp: baseTs - 10_000,
+        workerId: 'w-boot-1',
+        context: { buildVersion: '0.1.0-abcdef0123456789' }
+      })
+    });
+    expect(recentBoot.status).toBe(201);
+
+    const otherDiag = await fetch(`${baseUrl}/api/diagnostics`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: 'ui',
+        level: 'error',
+        category: 'render_crash',
+        message: 'Unrelated crash',
+        timestamp: baseTs - 5_000
+      })
+    });
+    expect(otherDiag.status).toBe(201);
+
+    const diagRes = await fetch(`${baseUrl}/api/diagnostics?category=boot_failure`);
+    expect(diagRes.status).toBe(200);
+    const diagBody = (await diagRes.json()) as {
+      events: Array<{ category: string; message: string; context?: { buildVersion?: string } }>;
+    };
+    expect(diagBody.events).toHaveLength(2);
+    expect(diagBody.events.every((e) => e.category === 'boot_failure')).toBe(true);
+    expect(diagBody.events[0]?.message).toBe('Recent UI boot failure');
+
+    const fullMetrics = (await (await fetch(`${baseUrl}/api/metrics`)).json()) as MetricsSnapshot;
+    expect(fullMetrics.bootFailures).toEqual({
+      count: 2,
+      lastFailureAt: baseTs - 10_000,
+      lastBuildVersion: '0.1.0-abcdef0123456789'
+    });
+
+    const windowedMetrics = (await (
+      await fetch(`${baseUrl}/api/metrics?since=${baseTs - 30_000}`)
+    ).json()) as MetricsSnapshot;
+    expect(windowedMetrics.bootFailures).toEqual({
+      count: 1,
+      lastFailureAt: baseTs - 10_000,
+      lastBuildVersion: '0.1.0-abcdef0123456789'
+    });
+
+    const emptyWindow = (await (
+      await fetch(`${baseUrl}/api/metrics?since=${baseTs + 10_000}`)
+    ).json()) as MetricsSnapshot;
+    expect(emptyWindow.bootFailures).toEqual({ count: 0 });
   });
 });

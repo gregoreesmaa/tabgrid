@@ -1,6 +1,11 @@
-import { For, Show, createEffect, createMemo, createSignal } from 'solid-js';
-import type { DeviceCapabilities, TaskRecord } from '@tabgrid/protocol';
-import { formatBytes, formatDuration, formatPercent, parseTagsInput } from '../utils/format';
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
+import type {
+  DeviceCapabilities,
+  RunnerPerformanceTelemetry,
+  TaskGoalTelemetry,
+  TaskRecord
+} from '@tabgrid/protocol';
+import { formatDuration, formatPercent, formatRelativeTime, parseTagsInput } from '../utils/format';
 import { ThroughputSparkline, type ThroughputSample } from './ThroughputSparkline';
 
 export type { ThroughputSample };
@@ -10,6 +15,7 @@ export type NodeLifecycleState =
   | 'subscribing'
   | 'online'
   | 'busy'
+  | 'reconnecting'
   | 'paused'
   | 'draining'
   | 'error';
@@ -19,6 +25,14 @@ export interface ActiveTaskView {
   progress: number;
   message?: string;
   startedAt: number;
+}
+
+export interface RecentRunView {
+  key: string;
+  executor: string;
+  status: 'completed' | 'failed';
+  durationMs?: number;
+  finishedAt: number;
 }
 
 export interface VolunteerHeroProps {
@@ -31,13 +45,18 @@ export interface VolunteerHeroProps {
   wakeLockActive: boolean;
   tagsInput: string;
   coordinatorUrl: string;
+  httpsUrl?: string | null;
   activeTasks: ActiveTaskView[];
+  recentRuns?: RecentRunView[];
   completedCount: number;
   failedCount: number;
   avgDurationMs: number | null;
   errorMessage: string | null;
   capabilities?: DeviceCapabilities | null;
   throughputSamples?: ThroughputSample[];
+  reconnectAttempts?: number;
+  lastTelemetry?: RunnerPerformanceTelemetry | null;
+  lastGoal?: TaskGoalTelemetry | null;
   defaultSettingsOpen?: boolean;
   onDeviceNameChange: (name: string) => void;
   onConcurrencyChange: (value: number) => void;
@@ -53,22 +72,22 @@ export interface VolunteerHeroProps {
 
 const CONCURRENCY_OPTIONS = [1, 2, 4, 6, 8] as const;
 const MAX_LOCAL_SAMPLES = 24;
-const TABULAR_NUMS = { 'font-variant-numeric': 'tabular-nums' } as const;
 
-function statusBadgeClass(status: NodeLifecycleState): string {
+function statusPillClasses(status: NodeLifecycleState): string {
   switch (status) {
     case 'online':
     case 'busy':
-      return 'badge-success';
+      return 'border-ok/25 bg-ok/10 text-ok';
     case 'subscribing':
-      return 'badge-accent';
+      return 'border-accent/25 bg-accent/10 text-accent';
     case 'paused':
     case 'draining':
-      return 'badge-warning';
+    case 'reconnecting':
+      return 'border-warn/25 bg-warn/10 text-warn';
     case 'error':
-      return 'badge-danger';
+      return 'border-err/25 bg-err/10 text-err';
     default:
-      return 'badge-muted';
+      return 'border-border bg-elevated text-muted';
   }
 }
 
@@ -81,6 +100,8 @@ function statusLabel(status: NodeLifecycleState): string {
     case 'online':
     case 'busy':
       return 'Active · Receiving Tasks';
+    case 'reconnecting':
+      return 'Reconnecting...';
     case 'paused':
       return 'Paused';
     case 'draining':
@@ -90,48 +111,21 @@ function statusLabel(status: NodeLifecycleState): string {
   }
 }
 
-function formatPlatformLabel(platform: string): string {
-  const lower = platform.trim().toLowerCase();
-  switch (lower) {
-    case 'macos':
-    case 'mac':
-      return 'macOS';
-    case 'ios':
-      return 'iOS';
-    case 'ipados':
-      return 'iPadOS';
-    case 'windows':
-    case 'win32':
-      return 'Windows';
-    case 'linux':
-      return 'Linux';
-    case 'android':
-      return 'Android';
-    case 'chromeos':
-      return 'ChromeOS';
-    default:
-      return platform ? platform.charAt(0).toUpperCase() + platform.slice(1) : 'Browser';
-  }
-}
-
-function formatDeviceSummary(caps?: DeviceCapabilities | null): string | null {
+function formatIdleSummary(caps?: DeviceCapabilities | null): string | null {
   if (!caps) {
     return null;
   }
   const parts: string[] = [];
-  if (caps.platform) {
-    parts.push(formatPlatformLabel(caps.platform));
+  if (caps.cores > 0) {
+    parts.push(`${caps.cores} ${caps.cores === 1 ? 'core' : 'cores'}`);
   }
   if (caps.webgpu) {
     parts.push(caps.shaderF16 ? 'WebGPU FP16' : 'WebGPU');
   } else {
     parts.push('CPU Mode');
   }
-  if (caps.cores > 0) {
-    parts.push(`${caps.cores} ${caps.cores === 1 ? 'core' : 'cores'}`);
-  }
-  if (caps.diskAvailableBytes && caps.diskAvailableBytes > 0) {
-    parts.push(`${formatBytes(caps.diskAvailableBytes)} free`);
+  if (caps.memoryGb > 0) {
+    parts.push(`${caps.memoryGb} GiB`);
   }
   if (caps.npu) {
     parts.push('WebNN NPU');
@@ -139,117 +133,148 @@ function formatDeviceSummary(caps?: DeviceCapabilities | null): string | null {
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
-function joinWithAnd(items: string[]): string {
-  if (items.length <= 1) {
-    return items[0] ?? '';
+function formatActiveSummary(
+  completedCount: number,
+  avgDurationMs: number | null,
+  networkRttMs: number | undefined,
+  failedCount: number
+): string {
+  const parts: string[] = [`${completedCount} done`];
+  if (avgDurationMs !== null && Number.isFinite(avgDurationMs)) {
+    parts.push(`${formatDuration(avgDurationMs)} avg`);
   }
-  if (items.length === 2) {
-    return `${items[0]} and ${items[1]}`;
+  if (typeof networkRttMs === 'number' && Number.isFinite(networkRttMs)) {
+    parts.push(`${Math.round(networkRttMs)} ms RTT`);
   }
-  return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+  if (failedCount > 0) {
+    parts.push(`${failedCount} failed`);
+  }
+  return parts.join(' · ');
 }
 
-function formatContributionPitch(caps?: DeviceCapabilities | null): string | null {
-  if (!caps) {
+function getLanHttpsUpgradeUrl(serverHttpsUrl?: string | null): string | null {
+  if (typeof window === 'undefined' || window.isSecureContext !== false) {
     return null;
   }
-  const highlights: string[] = [];
-  if (caps.cores > 0) {
-    highlights.push(`${caps.cores} ${caps.cores === 1 ? 'core' : 'cores'}`);
-  }
-  if (caps.webgpu) {
-    highlights.push(caps.shaderF16 ? 'WebGPU FP16' : 'WebGPU');
-  }
-  if (caps.npu) {
-    highlights.push('WebNN NPU');
-  }
-  if (caps.memoryGb > 0) {
-    highlights.push(`${caps.memoryGb} GiB RAM`);
-  }
-  if (highlights.length === 0) {
+  const loc = window.location;
+  if (!loc || loc.protocol !== 'http:') {
     return null;
   }
-  return `Ready to contribute ${joinWithAnd(highlights)} to the grid`;
-}
-
-function compactUrlLabel(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    return parsed.host || rawUrl;
-  } catch {
-    return rawUrl || 'Not configured';
+  const rawHost = (loc.hostname || '').trim();
+  const lower = rawHost.toLowerCase();
+  if (
+    !lower ||
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '::1' ||
+    lower === '[::1]' ||
+    lower.endsWith('.localhost')
+  ) {
+    return null;
   }
+  if (serverHttpsUrl !== undefined) {
+    if (!serverHttpsUrl || !serverHttpsUrl.trim()) {
+      return null;
+    }
+    try {
+      const parsed = new URL(serverHttpsUrl.trim());
+      if (parsed.protocol !== 'https:') {
+        return null;
+      }
+      return parsed.href.replace(/\/+$/, '');
+    } catch {
+      return null;
+    }
+  }
+  const hostForUrl =
+    rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+  return `https://${hostForUrl}:8443`;
 }
 
-function HeartbeatRing(props: { status: NodeLifecycleState }) {
+function formatHeapLabel(telemetry: RunnerPerformanceTelemetry): string | null {
+  if (typeof telemetry.heapUsedMb !== 'number' || !Number.isFinite(telemetry.heapUsedMb)) {
+    return null;
+  }
+  const used =
+    telemetry.heapUsedMb >= 100
+      ? telemetry.heapUsedMb.toFixed(0)
+      : telemetry.heapUsedMb.toFixed(1);
+  if (
+    typeof telemetry.heapTotalMb === 'number' &&
+    Number.isFinite(telemetry.heapTotalMb) &&
+    telemetry.heapTotalMb > 0
+  ) {
+    return `${used} / ${telemetry.heapTotalMb.toFixed(0)} MB`;
+  }
+  return `${used} MB`;
+}
+
+function formatGoalEta(etaMs?: number): string | null {
+  if (typeof etaMs !== 'number' || !Number.isFinite(etaMs) || etaMs < 0) {
+    return null;
+  }
+  if (etaMs < 1000) {
+    return '<1s';
+  }
+  if (etaMs < 60_000) {
+    return `${Math.ceil(etaMs / 1000)}s`;
+  }
+  const mins = Math.floor(etaMs / 60_000);
+  const secs = Math.round((etaMs % 60_000) / 1000);
+  return secs > 0 && secs < 60 ? `${mins}m ${secs}s` : `${mins + (secs === 60 ? 1 : 0)}m`;
+}
+
+function formatGoalLine(goal: TaskGoalTelemetry): string {
+  const parts: string[] = [];
+  if (typeof goal.unitsDone === 'number' && typeof goal.unitsTotal === 'number') {
+    const suffix = goal.unitLabel ? ` ${goal.unitLabel}` : '';
+    parts.push(`${goal.unitsDone}/${goal.unitsTotal}${suffix}`);
+  } else {
+    parts.push(formatPercent(goal.progress));
+  }
+  const eta = formatGoalEta(goal.etaMs);
+  if (eta) {
+    parts.push(`ETA ${eta}`);
+  }
+  return parts.join(' · ');
+}
+
+function clampProgressPct(progress: number): number {
+  if (!Number.isFinite(progress)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, Math.round(progress * 100)));
+}
+
+function StatusRing(props: { status: NodeLifecycleState }) {
   const isRunning = () => props.status === 'online' || props.status === 'busy';
-  const isSubscribing = () => props.status === 'subscribing';
+  const isSpinning = () =>
+    props.status === 'subscribing' || props.status === 'reconnecting';
 
   return (
     <span
-      class={`tg-heartbeat-ring ${isRunning() ? 'tg-heartbeat-ring--active' : ''}`}
+      class="relative inline-flex h-3 w-3 shrink-0 items-center justify-center"
       aria-hidden="true"
-      style={{
-        display: 'inline-flex',
-        'align-items': 'center',
-        'justify-content': 'center',
-        width: '14px',
-        height: '14px',
-        'flex-shrink': '0'
-      }}
     >
       <Show
         when={isRunning()}
         fallback={
           <Show
-            when={isSubscribing()}
-            fallback={<span class="status-dot" />}
-          >
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
-              <circle
-                cx="8"
-                cy="8"
-                r="5.5"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-opacity="0.28"
+            when={isSpinning()}
+            fallback={
+              <span
+                class={`inline-flex h-2 w-2 rounded-full ${
+                  props.status === 'idle' ? 'bg-dim' : 'bg-current'
+                }`}
               />
-              <path
-                d="M13.5 8A5.5 5.5 0 0 0 8 2.5"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-              >
-                <animateTransform
-                  attributeName="transform"
-                  type="rotate"
-                  from="0 8 8"
-                  to="360 8 8"
-                  dur="0.8s"
-                  repeatCount="indefinite"
-                />
-              </path>
-            </svg>
+            }
+          >
+            <span class="inline-block h-2.5 w-2.5 animate-spin rounded-full border-[1.5px] border-current border-t-transparent" />
           </Show>
         }
       >
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-          <circle cx="8" cy="8" r="4" fill="currentColor" opacity="0.28">
-            <animate
-              attributeName="r"
-              values="3.5;7.2;3.5"
-              dur={props.status === 'busy' ? '1.15s' : '2.1s'}
-              repeatCount="indefinite"
-            />
-            <animate
-              attributeName="opacity"
-              values="0.55;0;0.55"
-              dur={props.status === 'busy' ? '1.15s' : '2.1s'}
-              repeatCount="indefinite"
-            />
-          </circle>
-          <circle cx="8" cy="8" r="3.4" fill="currentColor" />
-        </svg>
+        <span class="absolute inline-flex h-2.5 w-2.5 animate-pulse-ring rounded-full bg-current opacity-60" />
+        <span class="relative inline-flex h-2 w-2 rounded-full bg-current" />
       </Show>
     </span>
   );
@@ -258,8 +283,19 @@ function HeartbeatRing(props: { status: NodeLifecycleState }) {
 export function VolunteerHero(props: VolunteerHeroProps) {
   const [urlDraft, setUrlDraft] = createSignal(props.coordinatorUrl);
   const [tagDraft, setTagDraft] = createSignal('');
-  const [settingsOpen, setSettingsOpen] = createSignal(Boolean(props.defaultSettingsOpen));
   const [localSamples, setLocalSamples] = createSignal<ThroughputSample[]>([]);
+  const [nowMs, setNowMs] = createSignal(Date.now());
+
+  createEffect(() => {
+    if ((props.recentRuns?.length ?? 0) === 0) {
+      return;
+    }
+    setNowMs(Date.now());
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    onCleanup(() => clearInterval(timer));
+  });
 
   let prevCompleted = props.completedCount;
   let prevTimestamp = Date.now();
@@ -269,10 +305,17 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   });
 
   createEffect(() => {
+    if (props.throughputSamples !== undefined) {
+      return;
+    }
     const completed = props.completedCount;
     const activeLanes = props.activeTasks.length;
     const avgMs = props.avgDurationMs ?? 0;
     const now = Date.now();
+    if (completed < prevCompleted) {
+      prevCompleted = completed;
+      prevTimestamp = now;
+    }
     const deltaCompleted = Math.max(0, completed - prevCompleted);
     const elapsedMin = Math.max(1 / 60, (now - prevTimestamp) / 60_000);
     const estimatedRate =
@@ -308,17 +351,47 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   });
 
   const tags = createMemo(() => parseTagsInput(props.tagsInput));
-  const deviceSummary = createMemo(() => formatDeviceSummary(props.capabilities));
-  const contributionPitch = createMemo(() => formatContributionPitch(props.capabilities));
+  const idleSummary = createMemo(() => formatIdleSummary(props.capabilities));
   const sparklineSamples = createMemo(() => props.throughputSamples ?? localSamples());
+  const lanHttpsUrl = createMemo(() => getLanHttpsUpgradeUrl(props.httpsUrl));
 
   const isActive = () => props.status === 'online' || props.status === 'busy';
 
   const isSubscribed = () =>
     props.status === 'online' ||
     props.status === 'busy' ||
+    props.status === 'reconnecting' ||
     props.status === 'paused' ||
     props.status === 'draining';
+
+  const summaryLine = createMemo(() => {
+    if (isSubscribed()) {
+      return formatActiveSummary(
+        props.completedCount,
+        props.avgDurationMs,
+        props.lastTelemetry?.networkRttMs,
+        props.failedCount
+      );
+    }
+    return idleSummary() ?? 'Share idle browser compute with the grid';
+  });
+
+  const reconnectAttemptCount = () =>
+    typeof props.reconnectAttempts === 'number' && props.reconnectAttempts > 0
+      ? props.reconnectAttempts
+      : 1;
+
+  const showErrorBanner = () =>
+    props.status === 'error' || Boolean(props.errorMessage);
+
+  const hasOverlays = () =>
+    props.status === 'draining' ||
+    props.status === 'reconnecting' ||
+    showErrorBanner() ||
+    props.activeTasks.length > 0;
+
+  const showPerfGoalStrip = () =>
+    Boolean(props.lastTelemetry || props.lastGoal);
 
   const commitTagDraft = () => {
     const incoming = parseTagsInput(tagDraft());
@@ -347,410 +420,281 @@ export function VolunteerHero(props: VolunteerHeroProps) {
 
   const wakeLockCaption = () => {
     if (!props.wakeLockSupported) {
-      return 'Unsupported in browser';
+      return 'Unsupported';
     }
     if (props.wakeLockActive) {
-      return 'Active · screen awake';
+      return 'Active · awake';
     }
-    return props.wakeLockEnabled ? 'Armed · keeps screen awake' : 'Off';
+    return props.wakeLockEnabled ? 'Armed' : 'Off';
   };
 
   return (
     <section
-      class={`panel tg-hero-panel${isActive() ? ' tg-hero-panel--active is-running' : ''}`}
+      class={`tg-hero-panel rounded-2xl border bg-surface p-6 sm:p-8 transition-colors duration-300 ${
+        isActive()
+          ? 'tg-hero-panel--active border-ok/35 ring-1 ring-ok/15'
+          : 'border-border'
+      }`}
       data-node-state={props.status}
       data-status={props.status}
       aria-label="Volunteer Node Controls"
     >
-      <div class="hero-top">
-        <div style={{ 'min-width': '0', flex: '1 1 260px' }}>
-          <div style={{ display: 'flex', 'align-items': 'center', gap: '10px', 'flex-wrap': 'wrap' }}>
-            <h2 class="panel-title">This Device (Volunteer Node)</h2>
-            <span class={`badge tg-status-badge ${statusBadgeClass(props.status)}`} data-testid="node-status">
-              <HeartbeatRing status={props.status} />
-              <span>{statusLabel(props.status)}</span>
-            </span>
-          </div>
-          <Show
-            when={props.status === 'idle' && contributionPitch()}
-            fallback={
-              <p class="panel-subtitle" style={{ 'margin-top': '4px' }}>
-                <Show
-                  when={deviceSummary()}
-                  fallback={<span>Share this tab&apos;s idle compute with the grid.</span>}
-                >
-                  {(summary) => (
-                    <span class="tg-device-summary" style={TABULAR_NUMS}>
-                      {summary()}
-                    </span>
-                  )}
-                </Show>
-                <Show when={props.workerId}>
-                  <span class="mono" style={{ 'margin-left': '8px', 'font-size': '0.78rem', color: 'var(--text-dim)' }}>
-                    ID: {props.workerId}
-                  </span>
-                </Show>
-              </p>
-            }
-          >
-            {(pitch) => (
-              <p class="panel-subtitle tg-contribution-pitch" style={{ 'margin-top': '4px', ...TABULAR_NUMS }}>
-                <span>{pitch()}</span>
-                <Show when={props.workerId}>
-                  <span class="mono" style={{ 'margin-left': '8px', 'font-size': '0.78rem', color: 'var(--text-dim)' }}>
-                    ID: {props.workerId}
-                  </span>
-                </Show>
-              </p>
-            )}
-          </Show>
-        </div>
+      <h2 class="sr-only">This Device (Volunteer Node)</h2>
 
-        <div class="hero-actions tg-hero-actions">
+      {/* Centered above-the-fold centerpiece */}
+      <div class="mx-auto flex max-w-xl flex-col items-center text-center">
+        {/* Status ring + concise pill */}
+        <span
+          class={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium tracking-tight transition-colors ${statusPillClasses(
+            props.status
+          )}`}
+          data-testid="node-status"
+        >
+          <StatusRing status={props.status} />
+          <span>{statusLabel(props.status)}</span>
+        </span>
+
+        {/* Single primary action isolation */}
+        <div class="mt-6 flex flex-wrap items-center justify-center gap-3">
           <Show when={props.status === 'idle' || props.status === 'error'}>
             <button
               type="button"
-              class="btn btn-primary btn-lg tg-subscribe-btn"
+              class="inline-flex min-h-12 cursor-pointer items-center justify-center gap-2.5 rounded-xl bg-accent-strong px-8 py-3 text-[15px] font-semibold tracking-[-0.01em] text-canvas transition-all duration-150 hover:brightness-110 active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent light:text-white"
               onClick={() => props.onSubscribe()}
-              style={{
-                'min-height': '46px',
-                'box-shadow': '0 6px 22px rgba(56, 189, 248, 0.28)'
-              }}
             >
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polygon points="4 2.5 13 8 4 13.5 4 2.5" fill="currentColor" />
+              <svg
+                class="h-3.5 w-3.5 shrink-0"
+                viewBox="0 0 16 16"
+                fill="currentColor"
+                aria-hidden="true"
+              >
+                <polygon points="4 2.5 13 8 4 13.5 4 2.5" />
               </svg>
               <span>Subscribe to Tasks</span>
             </button>
           </Show>
 
           <Show when={props.status === 'subscribing'}>
-            <button type="button" class="btn btn-primary btn-lg tg-subscribe-btn" disabled>
-              Connecting...
-            </button>
-          </Show>
-
-          <Show when={props.status === 'paused'}>
             <button
               type="button"
-              class="btn btn-primary btn-lg tg-subscribe-btn"
-              onClick={() => props.onResume()}
+              disabled
+              class="inline-flex min-h-12 cursor-not-allowed items-center justify-center gap-2.5 rounded-xl border border-accent/25 bg-accent/10 px-8 py-3 text-[15px] font-semibold tracking-[-0.01em] text-accent opacity-80"
             >
-              Resume Tasks
+              <span
+                class="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent"
+                aria-hidden="true"
+              />
+              <span>Subscribing...</span>
             </button>
           </Show>
 
           <Show when={props.status === 'online' || props.status === 'busy'}>
             <button
               type="button"
-              class="btn btn-warning"
+              class="inline-flex min-h-12 cursor-pointer items-center justify-center gap-2 rounded-xl border border-border-strong bg-elevated px-7 py-3 text-[15px] font-semibold tracking-[-0.01em] text-ink transition-colors hover:bg-subtle active:scale-[0.985]"
               onClick={() => props.onPause()}
             >
               Pause
             </button>
-          </Show>
-
-          <Show when={isSubscribed() && props.status !== 'draining'}>
             <button
               type="button"
-              class="btn btn-danger"
+              class="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-xl px-4 py-2.5 text-sm font-medium text-muted transition-colors hover:bg-err/10 hover:text-err active:scale-[0.985]"
               onClick={() => props.onDrain()}
             >
               Drain &amp; Stop
             </button>
           </Show>
 
-          <Show when={props.status === 'draining'}>
-            <button type="button" class="btn btn-warning" disabled>
-              Draining...
+          <Show when={props.status === 'paused'}>
+            <button
+              type="button"
+              class="inline-flex min-h-12 cursor-pointer items-center justify-center gap-2 rounded-xl bg-accent-strong px-8 py-3 text-[15px] font-semibold tracking-[-0.01em] text-canvas transition-all duration-150 hover:brightness-110 active:scale-[0.985] light:text-white"
+              onClick={() => props.onResume()}
+            >
+              Resume
             </button>
             <button
               type="button"
-              class="btn btn-danger"
+              class="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-xl px-4 py-2.5 text-sm font-medium text-muted transition-colors hover:bg-err/10 hover:text-err active:scale-[0.985]"
+              onClick={() => props.onStop()}
+            >
+              Force Stop
+            </button>
+          </Show>
+
+          <Show when={props.status === 'draining' || props.status === 'reconnecting'}>
+            <button
+              type="button"
+              class="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-xl border border-border-strong bg-elevated px-6 py-2.5 text-sm font-medium text-muted transition-colors hover:border-err/40 hover:bg-err/10 hover:text-err active:scale-[0.985]"
               onClick={() => props.onStop()}
             >
               Force Stop
             </button>
           </Show>
         </div>
-      </div>
 
-      <Show when={props.status === 'draining'}>
-        <div
-          class="alert tg-draining-banner"
-          role="status"
-          style={{
-            'margin-top': '12px',
-            background: 'var(--warning-soft)',
-            'border-color': 'rgba(251, 191, 36, 0.42)',
-            color: '#fde68a',
-            display: 'flex',
-            'align-items': 'center',
-            gap: '8px'
-          }}
-        >
-          <span
-            aria-hidden="true"
-            style={{
-              width: '8px',
-              height: '8px',
-              'border-radius': '50%',
-              background: 'var(--warning)',
-              'flex-shrink': '0'
-            }}
-          />
-          <span>Finishing in-flight task before disconnecting...</span>
-        </div>
-      </Show>
+        {/* Single 1-line summary */}
+        <p class="mt-4 max-w-full text-sm text-muted tabular-nums">
+          {summaryLine()}
+        </p>
 
-      <Show when={props.errorMessage}>
-        <div class="alert alert-danger" role="alert" style={{ 'margin-top': '12px' }}>
-          {props.errorMessage}
-        </div>
-      </Show>
-
-      {/* Primary controls: concurrency, wake lock, capability tags */}
-      <div
-        class="hero-controls tg-hero-controls"
-        style={{
-          'grid-template-columns': 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))',
-          'align-items': 'start'
-        }}
-      >
-        {/* Segmented Concurrency Selector */}
-        <div class="field">
-          <span class="field-label">Concurrency (Lanes)</span>
-          <div
-            class="tg-segmented"
-            role="group"
-            aria-label="Concurrency"
-            style={{
-              display: 'grid',
-              'grid-template-columns': `repeat(${CONCURRENCY_OPTIONS.length}, minmax(0, 1fr))`,
-              gap: '4px',
-              padding: '3px',
-              'border-radius': 'var(--radius-sm)',
-              background: 'var(--surface-muted)',
-              border: '1px solid var(--border)'
-            }}
+        {/* Persistent mini-receipt for last 3 completed/failed local runs */}
+        <Show when={(props.recentRuns?.length ?? 0) > 0}>
+          <ul
+            class="mt-2.5 flex w-full max-w-md flex-col gap-1 text-xs tabular-nums"
+            aria-label="Recent task runs"
+            data-testid="recent-local-runs"
           >
-            <For each={CONCURRENCY_OPTIONS}>
-              {(value) => {
-                const selected = () => props.concurrency === value;
-                return (
-                  <button
-                    type="button"
-                    class={`tg-segmented-btn ${selected() ? 'active' : ''}`}
-                    aria-pressed={selected()}
-                    onClick={() => props.onConcurrencyChange(value)}
-                    style={{
-                      appearance: 'none',
-                      border: selected()
-                        ? '1px solid rgba(56, 189, 248, 0.45)'
-                        : '1px solid transparent',
-                      background: selected() ? 'var(--accent-soft)' : 'transparent',
-                      color: selected() ? 'var(--accent)' : 'var(--text-muted)',
-                      padding: '6px 0',
-                      'border-radius': '6px',
-                      'font-weight': '700',
-                      'font-size': '0.88rem',
-                      cursor: 'pointer',
-                      ...TABULAR_NUMS
-                    }}
+            <For each={(props.recentRuns ?? []).slice(0, 3)}>
+              {(run) => (
+                <li class="flex items-center justify-center gap-1.5 truncate font-mono text-[11px] text-muted">
+                  <span
+                    class={run.status === 'completed' ? 'text-ok' : 'text-err'}
+                    aria-hidden="true"
                   >
-                    {value}
-                  </button>
-                );
-              }}
-            </For>
-          </div>
-        </div>
-
-        {/* Ergonomic Screen Wake Lock Toggle Switch */}
-        <div class="field">
-          <span class="field-label">Screen Wake Lock</span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={props.wakeLockEnabled}
-            aria-label="Screen Wake Lock"
-            disabled={!props.wakeLockSupported}
-            onClick={() => props.onWakeLockToggle(!props.wakeLockEnabled)}
-            class={`toggle-row tg-wakelock-switch ${props.wakeLockActive ? 'is-active' : ''}`}
-            style={{
-              width: '100%',
-              opacity: props.wakeLockSupported ? '1' : '0.6',
-              cursor: props.wakeLockSupported ? 'pointer' : 'not-allowed',
-              'text-align': 'left'
-            }}
-          >
-            <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '8px', 'min-width': '0' }}>
-              <span
-                aria-hidden="true"
-                style={{
-                  width: '8px',
-                  height: '8px',
-                  'border-radius': '50%',
-                  background: props.wakeLockActive
-                    ? 'var(--success)'
-                    : props.wakeLockEnabled && props.wakeLockSupported
-                      ? 'var(--accent)'
-                      : 'var(--text-dim)',
-                  'flex-shrink': '0'
-                }}
-              />
-              <span style={{ 'font-size': '0.86rem', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }}>
-                {wakeLockCaption()}
-              </span>
-            </span>
-            <span
-              aria-hidden="true"
-              style={{
-                position: 'relative',
-                width: '36px',
-                height: '20px',
-                'border-radius': '999px',
-                background:
-                  props.wakeLockEnabled && props.wakeLockSupported
-                    ? props.wakeLockActive
-                      ? 'var(--success)'
-                      : 'var(--accent-strong)'
-                    : 'var(--border-strong)',
-                transition: 'background 140ms ease',
-                'flex-shrink': '0'
-              }}
-            >
-              <span
-                style={{
-                  position: 'absolute',
-                  top: '2px',
-                  left: props.wakeLockEnabled && props.wakeLockSupported ? '18px' : '2px',
-                  width: '16px',
-                  height: '16px',
-                  'border-radius': '50%',
-                  background: '#f8fafc',
-                  transition: 'left 140ms ease'
-                }}
-              />
-            </span>
-          </button>
-        </div>
-
-        {/* Interactive Capability Tag Chips */}
-        <div class="field" style={{ 'grid-column': 'span 1' }}>
-          <span class="field-label">Capability Tags</span>
-          <div
-            class="tg-tag-editor"
-            style={{
-              display: 'flex',
-              'flex-wrap': 'wrap',
-              'align-items': 'center',
-              gap: '6px',
-              padding: '5px 8px',
-              'min-height': '38px',
-              background: 'var(--surface-muted)',
-              border: '1px solid var(--border)',
-              'border-radius': 'var(--radius-sm)'
-            }}
-          >
-            <For each={tags()}>
-              {(tag) => (
-                <span
-                  class="badge badge-accent tg-tag-chip"
-                  style={{ 'padding-right': '4px', gap: '4px' }}
-                >
-                  <span>{tag}</span>
-                  <button
-                    type="button"
-                    aria-label={`Remove tag ${tag}`}
-                    onClick={() => removeTag(tag)}
-                    style={{
-                      appearance: 'none',
-                      border: 'none',
-                      background: 'transparent',
-                      color: 'inherit',
-                      cursor: 'pointer',
-                      padding: '0 3px',
-                      'line-height': '1',
-                      'font-size': '0.9rem',
-                      opacity: '0.85'
-                    }}
-                  >
-                    ×
-                  </button>
-                </span>
+                    {run.status === 'completed' ? '\u2713' : '\u2715'}
+                  </span>
+                  <span class="sr-only">{run.status}</span>
+                  <span class="truncate text-ink">{run.key}</span>
+                  <Show when={run.durationMs !== undefined && Number.isFinite(run.durationMs)}>
+                    <span class="shrink-0 text-dim">
+                      · {formatDuration(run.durationMs)}
+                    </span>
+                  </Show>
+                  <span class="shrink-0 text-dim">
+                    · {formatRelativeTime(run.finishedAt, nowMs())}
+                  </span>
+                </li>
               )}
             </For>
-            <input
-              type="text"
-              aria-label="Add capability tag"
-              value={tagDraft()}
-              placeholder={tags().length === 0 ? 'Add tag (e.g. lan-fast)' : 'Add tag...'}
-              onInput={(e) => setTagDraft(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ',') {
-                  e.preventDefault();
-                  commitTagDraft();
-                } else if (e.key === 'Backspace' && tagDraft() === '' && tags().length > 0) {
-                  removeTag(tags()[tags().length - 1]);
-                }
-              }}
-              onBlur={() => {
-                if (tagDraft().trim().length > 0) {
-                  commitTagDraft();
-                }
-              }}
-              style={{
-                flex: '1 1 90px',
-                'min-width': '80px',
-                border: 'none',
-                background: 'transparent',
-                padding: '2px 4px',
-                'font-size': '0.85rem',
-                outline: 'none',
-                color: 'var(--text)'
-              }}
-            />
-          </div>
-        </div>
+          </ul>
+        </Show>
+
+        {/* Direct 1-tap HTTPS upgrade link on plain LAN HTTP */}
+        <Show when={lanHttpsUrl()}>
+          {(url) => (
+            <a
+              href={url()}
+              class="mt-3 inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-full border border-accent/25 bg-accent/10 px-3.5 py-1.5 text-xs text-muted transition-colors hover:border-accent/45 hover:bg-accent/15 hover:text-ink"
+            >
+              <span>Unlock WebGPU &amp; OPFS:</span>
+              <strong class="font-semibold text-accent">
+                Open {url()} &rarr;
+              </strong>
+            </a>
+          )}
+        </Show>
       </div>
 
-      {/* Collapsible Connection Settings */}
-      <div
-        class="tg-connection-settings"
-        style={{
-          'margin-top': '12px',
-          'border-top': '1px solid var(--border)',
-          'padding-top': '10px'
-        }}
+      {/* Contextual overlays (rendered only when relevant) */}
+      <Show when={hasOverlays()}>
+        <div class="mx-auto mt-5 flex w-full max-w-xl flex-col gap-3">
+          <Show when={props.status === 'reconnecting'}>
+            <div
+              class="flex items-center gap-2.5 rounded-xl border border-warn/30 bg-warn/10 px-4 py-2.5 text-sm text-warn"
+              role="status"
+            >
+              <span
+                class="relative inline-flex h-2.5 w-2.5 shrink-0 items-center justify-center"
+                aria-hidden="true"
+              >
+                <span class="absolute inline-flex h-2.5 w-2.5 animate-pulse-ring rounded-full bg-warn opacity-60" />
+                <span class="relative inline-flex h-2 w-2 rounded-full bg-warn" />
+              </span>
+              <span>
+                Connection lost – in-flight work ceased. Waiting to resubscribe (attempt{' '}
+                {reconnectAttemptCount()})...
+              </span>
+            </div>
+          </Show>
+
+          <Show when={props.status === 'draining'}>
+            <div
+              class="flex items-center gap-2.5 rounded-xl border border-warn/30 bg-warn/10 px-4 py-2.5 text-sm text-warn"
+              role="status"
+            >
+              <span
+                class="h-2 w-2 shrink-0 rounded-full bg-warn"
+                aria-hidden="true"
+              />
+              <span>Finishing in-flight task before disconnecting...</span>
+            </div>
+          </Show>
+
+          <Show when={showErrorBanner()}>
+            <div
+              class="rounded-xl border border-err/30 bg-err/10 px-4 py-2.5 text-sm text-err"
+              role="alert"
+            >
+              {props.errorMessage ?? 'Unable to connect to the coordinator.'}
+            </div>
+          </Show>
+
+          <Show when={props.activeTasks.length > 0}>
+            <div class="flex flex-col gap-2.5">
+              <For each={props.activeTasks}>
+                {(entry) => {
+                  const pct = () => clampProgressPct(entry.progress);
+                  return (
+                    <div class="rounded-xl border border-border bg-elevated/80 px-4 py-3 text-left">
+                      <div class="flex items-center justify-between gap-3">
+                        <div class="flex min-w-0 items-center gap-2">
+                          <span class="truncate font-mono text-xs font-medium text-ink">
+                            {entry.task.key}
+                          </span>
+                          <span class="shrink-0 rounded-md bg-accent/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-accent">
+                            {entry.task.executor}
+                          </span>
+                        </div>
+                        <span class="shrink-0 font-mono text-xs font-semibold text-ink tabular-nums">
+                          {formatPercent(entry.progress)}
+                        </span>
+                      </div>
+
+                      <div
+                        class="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-subtle"
+                        role="progressbar"
+                        aria-label="Task progress"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={pct()}
+                      >
+                        <div
+                          class="h-full rounded-full bg-accent transition-[width] duration-200"
+                          style={{ width: `${Math.max(2, pct())}%` }}
+                        />
+                      </div>
+
+                      <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted tabular-nums">
+                        <span class="truncate">
+                          {entry.message || `Job: ${entry.task.jobId}`}
+                        </span>
+                        <Show when={entry.task.goal}>
+                          {(goal) => (
+                            <span class="shrink-0 font-mono text-[11px] text-dim">
+                              {formatGoalLine(goal())}
+                            </span>
+                          )}
+                        </Show>
+                      </div>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+        </div>
+      </Show>
+
+      {/* Single collapsed disclosure for settings and live telemetry */}
+      <details
+        class="group mx-auto mt-6 w-full max-w-2xl border-t border-border pt-4"
+        open={props.defaultSettingsOpen ? true : undefined}
       >
-        <button
-          type="button"
-          class="tg-settings-toggle"
-          aria-expanded={settingsOpen()}
-          aria-controls="tg-connection-settings-panel"
-          onClick={() => setSettingsOpen((open) => !open)}
-          style={{
-            appearance: 'none',
-            border: 'none',
-            background: 'transparent',
-            padding: '4px 0',
-            width: '100%',
-            display: 'flex',
-            'flex-wrap': 'wrap',
-            'align-items': 'center',
-            'justify-content': 'space-between',
-            gap: '8px',
-            cursor: 'pointer',
-            color: 'var(--text-muted)',
-            'font-size': '0.82rem',
-            'font-weight': '600'
-          }}
-        >
-          <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px' }}>
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg px-1 py-1 text-xs font-medium text-muted transition-colors hover:text-ink [&::-webkit-details-marker]:hidden">
+          <span class="inline-flex items-center gap-2">
             <svg
-              width="12"
-              height="12"
+              class="h-3.5 w-3.5 text-dim transition-transform duration-150 group-open:rotate-90"
               viewBox="0 0 16 16"
               fill="none"
               stroke="currentColor"
@@ -758,169 +702,367 @@ export function VolunteerHero(props: VolunteerHeroProps) {
               stroke-linecap="round"
               stroke-linejoin="round"
               aria-hidden="true"
-              style={{
-                transform: settingsOpen() ? 'rotate(90deg)' : 'rotate(0deg)',
-                transition: 'transform 140ms ease'
-              }}
             >
               <path d="M6 3.5L10.5 8 6 12.5" />
             </svg>
-            <span>Connection Settings</span>
+            <span>Settings &amp; Live Telemetry</span>
           </span>
-          <span class="mono" style={{ 'font-size': '0.76rem', color: 'var(--text-dim)' }}>
-            {props.deviceName || 'Auto name'} · {compactUrlLabel(props.coordinatorUrl)}
+          <span class="truncate font-mono text-[11px] text-dim tabular-nums">
+            {props.concurrency} {props.concurrency === 1 ? 'lane' : 'lanes'} ·{' '}
+            {props.deviceName || 'Auto name'}
           </span>
-        </button>
+        </summary>
 
-        <Show when={settingsOpen()}>
-          <div
-            id="tg-connection-settings-panel"
-            style={{
-              display: 'grid',
-              'grid-template-columns': 'repeat(auto-fit, minmax(min(240px, 100%), 1fr))',
-              gap: '12px',
-              'margin-top': '10px',
-              padding: '12px',
-              'border-radius': 'var(--radius-sm)',
-              background: 'var(--surface-muted)',
-              border: '1px solid var(--border)'
-            }}
-          >
-            <label class="field">
-              <span class="field-label">Device Name</span>
+        <div class="mt-4 animate-panel-in space-y-4">
+          {/* Primary node settings */}
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {/* Segmented Concurrency selector */}
+            <div class="flex flex-col gap-1.5">
+              <span class="text-[11px] font-medium uppercase tracking-wider text-dim">
+                Concurrency
+              </span>
+              <div
+                class="grid grid-cols-5 gap-1 rounded-xl border border-border bg-subtle p-1"
+                role="group"
+                aria-label="Concurrency"
+              >
+                <For each={CONCURRENCY_OPTIONS}>
+                  {(value) => {
+                    const selected = () => props.concurrency === value;
+                    return (
+                      <button
+                        type="button"
+                        aria-pressed={selected()}
+                        onClick={() => props.onConcurrencyChange(value)}
+                        class={`cursor-pointer rounded-lg border py-1.5 text-xs font-semibold tabular-nums transition-colors ${
+                          selected()
+                            ? 'border-accent/40 bg-accent/15 text-accent'
+                            : 'border-transparent bg-transparent text-muted hover:bg-elevated hover:text-ink'
+                        }`}
+                      >
+                        {value}
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+            </div>
+
+            {/* Screen Wake Lock toggle switch */}
+            <div class="flex flex-col gap-1.5">
+              <span class="text-[11px] font-medium uppercase tracking-wider text-dim">
+                Screen Wake Lock
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={props.wakeLockEnabled}
+                aria-label="Screen Wake Lock"
+                disabled={!props.wakeLockSupported}
+                onClick={() => props.onWakeLockToggle(!props.wakeLockEnabled)}
+                class={`flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl border border-border bg-subtle px-3 py-1.5 text-left transition-colors ${
+                  props.wakeLockSupported
+                    ? 'cursor-pointer hover:border-border-strong hover:bg-elevated'
+                    : 'cursor-not-allowed opacity-60'
+                }`}
+              >
+                <span class="inline-flex min-w-0 items-center gap-2">
+                  <span
+                    class={`h-2 w-2 shrink-0 rounded-full ${
+                      props.wakeLockActive
+                        ? 'bg-ok'
+                        : props.wakeLockEnabled && props.wakeLockSupported
+                          ? 'bg-accent'
+                          : 'bg-dim'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span class="truncate text-xs text-ink">
+                    {wakeLockCaption()}
+                  </span>
+                </span>
+                <span
+                  class={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                    props.wakeLockEnabled && props.wakeLockSupported
+                      ? props.wakeLockActive
+                        ? 'bg-ok'
+                        : 'bg-accent-strong'
+                      : 'bg-border-strong'
+                  }`}
+                  aria-hidden="true"
+                >
+                  <span
+                    class={`inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                      props.wakeLockEnabled && props.wakeLockSupported
+                        ? 'translate-x-[18px]'
+                        : 'translate-x-0.5'
+                    }`}
+                  />
+                </span>
+              </button>
+            </div>
+
+            {/* Interactive Capability Tag chips */}
+            <div class="flex flex-col gap-1.5 sm:col-span-2 lg:col-span-1">
+              <span class="text-[11px] font-medium uppercase tracking-wider text-dim">
+                Capability Tags
+              </span>
+              <div class="flex min-h-[38px] flex-wrap items-center gap-1.5 rounded-xl border border-border bg-subtle px-2.5 py-1.5 focus-within:border-accent/50">
+                <For each={tags()}>
+                  {(tag) => (
+                    <span class="inline-flex items-center gap-1 rounded-md border border-accent/25 bg-accent/10 py-0.5 pl-2 pr-1 text-[11px] font-medium text-accent">
+                      <span>{tag}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove tag ${tag}`}
+                        onClick={() => removeTag(tag)}
+                        class="cursor-pointer rounded px-0.5 text-xs leading-none opacity-80 transition-opacity hover:opacity-100"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  )}
+                </For>
+                <input
+                  type="text"
+                  aria-label="Add capability tag"
+                  value={tagDraft()}
+                  placeholder={tags().length === 0 ? 'Add tag...' : 'Add...'}
+                  onInput={(e) => setTagDraft(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ',') {
+                      e.preventDefault();
+                      commitTagDraft();
+                    } else if (
+                      e.key === 'Backspace' &&
+                      tagDraft() === '' &&
+                      tags().length > 0
+                    ) {
+                      removeTag(tags()[tags().length - 1]);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (tagDraft().trim().length > 0) {
+                      commitTagDraft();
+                    }
+                  }}
+                  class="min-w-[72px] flex-1 bg-transparent px-1 py-0.5 text-base sm:text-xs text-ink placeholder:text-dim focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Device Name & Coordinator URL form */}
+          <div class="grid grid-cols-1 gap-4 rounded-xl border border-border bg-subtle/60 p-4 sm:grid-cols-2">
+            <label class="flex flex-col gap-1.5">
+              <span class="text-[11px] font-medium uppercase tracking-wider text-dim">
+                Device Name
+              </span>
               <input
                 type="text"
-                class="input"
                 value={props.deviceName}
                 placeholder="e.g. M3-Air, Steam-Deck"
                 onInput={(e) => props.onDeviceNameChange(e.currentTarget.value)}
+                class="min-h-[38px] w-full rounded-lg border border-border bg-surface px-3 py-1.5 text-base sm:text-xs text-ink placeholder:text-dim focus:border-accent/50 focus:outline-none"
               />
             </label>
 
             <form
-              class="field"
+              class="flex flex-col gap-1.5"
               onSubmit={(e) => {
                 e.preventDefault();
                 props.onCoordinatorUrlApply(urlDraft().trim());
               }}
             >
-              <span class="field-label">Coordinator URL</span>
-              <div class="input-row">
+              <span class="text-[11px] font-medium uppercase tracking-wider text-dim">
+                Coordinator URL
+              </span>
+              <div class="flex items-center gap-2">
                 <input
                   type="url"
-                  class="input mono"
                   value={urlDraft()}
                   placeholder="http://127.0.0.1:8765"
                   onInput={(e) => setUrlDraft(e.currentTarget.value)}
+                  class="min-h-[38px] min-w-0 flex-1 rounded-lg border border-border bg-surface px-3 py-1.5 font-mono text-base sm:text-xs text-ink placeholder:text-dim focus:border-accent/50 focus:outline-none"
                 />
-                <button type="submit" class="btn btn-sm">
+                <button
+                  type="submit"
+                  class="min-h-[38px] shrink-0 cursor-pointer rounded-lg border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition-colors hover:bg-surface"
+                >
                   Connect
                 </button>
               </div>
             </form>
-          </div>
-        </Show>
-      </div>
 
-      {/* Active Task Progress Bars */}
-      <Show when={props.activeTasks.length > 0}>
-        <div class="stack-md tg-active-tasks" style={{ 'margin-top': '16px' }}>
-          <For each={props.activeTasks}>
-            {(entry) => (
-              <div class="active-task" style={{ 'margin-top': '0' }}>
-                <div class="active-task-header">
-                  <div>
-                    <strong>Active Task:</strong>{' '}
-                    <span class="mono">{entry.task.key}</span>{' '}
-                    <span class="badge badge-accent">{entry.task.executor}</span>
-                  </div>
-                  <span class="mono tabular-nums" style={TABULAR_NUMS}>
-                    {formatPercent(entry.progress)}
-                  </span>
+            <Show when={props.workerId}>
+              <div class="sm:col-span-2 font-mono text-[11px] text-dim">
+                Worker ID: <span class="text-muted">{props.workerId}</span>
+              </div>
+            </Show>
+          </div>
+
+          {/* Live ThroughputSparkline & counters */}
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
+            <div class="grid grid-cols-2 gap-2.5 sm:col-span-5">
+              <div class="rounded-xl border border-border bg-subtle/60 px-3 py-2.5">
+                <div class="text-[10px] font-medium uppercase tracking-wider text-dim">
+                  Completed
                 </div>
-                <div
-                  class="progress-track"
-                  role="progressbar"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={Math.round(entry.progress * 100)}
-                >
-                  <div
-                    class="progress-fill"
-                    style={{ width: `${Math.max(2, Math.round(entry.progress * 100))}%` }}
-                  />
-                </div>
-                <div class="job-meta" style={{ 'margin-top': '6px' }}>
-                  <span>Job: {entry.task.jobId}</span>
-                  <Show when={entry.message}>
-                    <span>{entry.message}</span>
-                  </Show>
+                <div class="mt-0.5 text-lg font-semibold text-ok tabular-nums">
+                  {props.completedCount}
                 </div>
               </div>
-            )}
-          </For>
-        </div>
-      </Show>
+              <div class="rounded-xl border border-border bg-subtle/60 px-3 py-2.5">
+                <div class="text-[10px] font-medium uppercase tracking-wider text-dim">
+                  Failed
+                </div>
+                <div
+                  class={`mt-0.5 text-lg font-semibold tabular-nums ${
+                    props.failedCount > 0 ? 'text-err' : 'text-ink'
+                  }`}
+                >
+                  {props.failedCount}
+                </div>
+              </div>
+              <div class="rounded-xl border border-border bg-subtle/60 px-3 py-2.5">
+                <div class="text-[10px] font-medium uppercase tracking-wider text-dim">
+                  Active
+                </div>
+                <div
+                  class={`mt-0.5 text-lg font-semibold tabular-nums ${
+                    props.activeTasks.length > 0 ? 'text-accent' : 'text-ink'
+                  }`}
+                >
+                  {props.activeTasks.length}
+                </div>
+              </div>
+              <div class="rounded-xl border border-border bg-subtle/60 px-3 py-2.5">
+                <div class="text-[10px] font-medium uppercase tracking-wider text-dim">
+                  Avg Latency
+                </div>
+                <div class="mt-0.5 text-lg font-semibold text-ink tabular-nums">
+                  {props.avgDurationMs !== null ? formatDuration(props.avgDurationMs) : '-'}
+                </div>
+              </div>
+            </div>
 
-      {/* Live Telemetry Strip */}
-      <div
-        class="tg-telemetry-strip"
-        style={{
-          display: 'flex',
-          'flex-wrap': 'wrap',
-          gap: '12px',
-          'margin-top': '16px',
-          'align-items': 'stretch'
-        }}
-      >
-        <div class="stat-box" style={{ flex: '1 1 110px', 'min-width': '0' }}>
-          <div class="stat-label">Completed</div>
-          <div class="stat-value tabular-nums" style={{ ...TABULAR_NUMS, color: 'var(--success)' }}>
-            {props.completedCount}
+            <div class="flex flex-col justify-between rounded-xl border border-border bg-subtle/60 px-3.5 py-2.5 sm:col-span-7">
+              <ThroughputSparkline
+                samples={sparklineSamples()}
+                height={52}
+                label="Throughput"
+              />
+            </div>
           </div>
+
+          {/* Performance & Goal telemetry strip */}
+          <Show when={showPerfGoalStrip()}>
+            <div
+              class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-border bg-subtle/60 px-3.5 py-2.5 text-xs tabular-nums"
+              data-testid="perf-goal-strip"
+            >
+              <Show when={props.lastTelemetry}>
+                {(tel) => {
+                  const heap = () => formatHeapLabel(tel());
+                  return (
+                    <>
+                      <Show
+                        when={
+                          typeof tel().networkRttMs === 'number' &&
+                          Number.isFinite(tel().networkRttMs)
+                        }
+                      >
+                        <span class="inline-flex items-center gap-1.5 font-mono">
+                          <span class="text-dim">RTT</span>
+                          <strong class="font-semibold text-ink">
+                            {Math.round(tel().networkRttMs!)} ms
+                          </strong>
+                        </span>
+                      </Show>
+                      <Show when={heap()}>
+                        {(heapText) => (
+                          <span class="inline-flex items-center gap-1.5 font-mono">
+                            <span class="text-dim">Heap</span>
+                            <strong class="font-semibold text-ink">
+                              {heapText()}
+                            </strong>
+                          </span>
+                        )}
+                      </Show>
+                      <Show
+                        when={
+                          typeof tel().cpuLoadPct === 'number' &&
+                          Number.isFinite(tel().cpuLoadPct)
+                        }
+                      >
+                        <span class="inline-flex items-center gap-1.5 font-mono">
+                          <span class="text-dim">CPU</span>
+                          <strong class="font-semibold text-ink">
+                            {Math.round(tel().cpuLoadPct!)}%
+                          </strong>
+                        </span>
+                      </Show>
+                    </>
+                  );
+                }}
+              </Show>
+
+              <Show when={props.lastGoal}>
+                {(goal) => {
+                  const hasUnits = () =>
+                    typeof goal().unitsDone === 'number' &&
+                    typeof goal().unitsTotal === 'number';
+                  const etaText = () => formatGoalEta(goal().etaMs);
+                  return (
+                    <span class="ml-auto inline-flex flex-wrap items-center gap-1.5 font-mono text-ink">
+                      <span class="text-dim">Goal</span>
+                      <Show when={goal().stage}>
+                        <span class="rounded-md border border-accent/25 bg-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-accent">
+                          {goal().stage}
+                        </span>
+                      </Show>
+                      <Show
+                        when={hasUnits()}
+                        fallback={
+                          <strong class="font-semibold">
+                            {formatPercent(goal().progress)}
+                          </strong>
+                        }
+                      >
+                        <strong class="font-semibold">
+                          {goal().unitsDone} / {goal().unitsTotal}
+                          {goal().unitLabel ? ` ${goal().unitLabel}` : ''}
+                        </strong>
+                      </Show>
+                      <Show
+                        when={
+                          typeof goal().unitsPerSec === 'number' &&
+                          Number.isFinite(goal().unitsPerSec) &&
+                          goal().unitsPerSec! > 0
+                        }
+                      >
+                        <span class="text-muted">
+                          {goal().unitsPerSec! >= 10
+                            ? Math.round(goal().unitsPerSec!)
+                            : goal().unitsPerSec!.toFixed(1)}{' '}
+                          {goal().unitLabel ? `${goal().unitLabel}/s` : 'units/s'}
+                        </span>
+                      </Show>
+                      <Show when={etaText()}>
+                        {(eta) => (
+                          <span class="rounded-md border border-border bg-elevated px-1.5 py-0.5 text-[11px] text-muted">
+                            ETA {eta()}
+                          </span>
+                        )}
+                      </Show>
+                    </span>
+                  );
+                }}
+              </Show>
+            </div>
+          </Show>
         </div>
-        <div class="stat-box" style={{ flex: '1 1 110px', 'min-width': '0' }}>
-          <div class="stat-label">Failed</div>
-          <div
-            class="stat-value tabular-nums"
-            style={{
-              ...TABULAR_NUMS,
-              color: props.failedCount > 0 ? 'var(--danger)' : 'var(--text)'
-            }}
-          >
-            {props.failedCount}
-          </div>
-        </div>
-        <div class="stat-box" style={{ flex: '1 1 110px', 'min-width': '0' }}>
-          <div class="stat-label">Active Tasks</div>
-          <div class="stat-value tabular-nums" style={{ ...TABULAR_NUMS, color: props.activeTasks.length > 0 ? 'var(--accent)' : 'var(--text)' }}>
-            {props.activeTasks.length}
-          </div>
-        </div>
-        <div class="stat-box" style={{ flex: '1 1 120px', 'min-width': '0' }}>
-          <div class="stat-label">Avg Latency</div>
-          <div class="stat-value tabular-nums" style={TABULAR_NUMS}>
-            {props.avgDurationMs !== null ? formatDuration(props.avgDurationMs) : '-'}
-          </div>
-        </div>
-        <div
-          class="stat-box tg-sparkline-box"
-          style={{
-            flex: '2 1 220px',
-            'min-width': '0',
-            display: 'flex',
-            'flex-direction': 'column',
-            'justify-content': 'space-between',
-            gap: '4px'
-          }}
-        >
-          <ThroughputSparkline
-            samples={sparklineSamples()}
-            height={52}
-            label="Throughput"
-          />
-        </div>
-      </div>
+      </details>
     </section>
   );
 }

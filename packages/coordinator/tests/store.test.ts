@@ -1,8 +1,15 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DeviceCapabilities, GridEvent } from '@tabgrid/protocol';
+import type {
+  DeviceCapabilities,
+  GridEvent,
+  RunnerPerformanceTelemetry,
+  TaskGoalTelemetry
+} from '@tabgrid/protocol';
+import { initSchema } from '../src/db.js';
 import { GridStore } from '../src/store.js';
 
 function makeCaps(overrides: Partial<DeviceCapabilities> = {}): DeviceCapabilities {
@@ -615,5 +622,994 @@ describe('GridStore', () => {
     const afterSecond = store.getWorker(worker.id)!;
     expect(afterSecond.status).toBe('online');
     expect(afterSecond.activeTaskId).toBeUndefined();
+  });
+
+  it('saves monotonic checkpoints, validates leases, updates goal/lease, and preserves checkpoints on requeue', () => {
+    const worker = store.registerWorker({ id: 'w-ckpt', capabilities: makeCaps() });
+    store.createJob({
+      name: 'Checkpoint Job',
+      tasks: [
+        { id: 't-ckpt', executor: 'js-module', payload: { total: 100 }, maxAttempts: 4 },
+        { id: 't-no-goal', executor: 'js-module', payload: {}, maxAttempts: 2 }
+      ]
+    });
+
+    const g1 = store.claimTask(worker.id)!;
+    expect(g1.task.id).toBe('t-ckpt');
+    expect(g1.task.resumedFromCheckpoint).toBeUndefined();
+    expect(g1.task.checkpoint).toBeUndefined();
+
+    // Reject bad worker, token, taskId, or non-finite seq.
+    expect(
+      store.saveCheckpoint('t-ckpt', {
+        workerId: 'wrong-worker',
+        leaseToken: g1.leaseToken,
+        seq: 1,
+        progress: 0.25,
+        state: { step: 25 }
+      })
+    ).toBeNull();
+    expect(
+      store.saveCheckpoint('t-ckpt', {
+        workerId: worker.id,
+        leaseToken: 'lse_bad',
+        seq: 1,
+        progress: 0.25,
+        state: { step: 25 }
+      })
+    ).toBeNull();
+    expect(
+      store.saveCheckpoint('t-no-goal', {
+        workerId: worker.id,
+        leaseToken: g1.leaseToken,
+        seq: 1,
+        progress: 0.25,
+        state: { step: 25 }
+      })
+    ).toBeNull();
+    expect(
+      store.saveCheckpoint('t-ckpt', {
+        workerId: worker.id,
+        leaseToken: g1.leaseToken,
+        seq: Number.NaN,
+        progress: 0.25,
+        state: { step: 25 }
+      })
+    ).toBeNull();
+
+    // Seed richer goal fields via heartbeat first so checkpoint merging can be verified.
+    store.heartbeatWorker(worker.id, {
+      leaseToken: g1.leaseToken,
+      goal: {
+        progress: 0.1,
+        unitsDone: 10,
+        unitsTotal: 100,
+        unitLabel: 'shards',
+        unitsPerSec: 4,
+        etaMs: 22_500,
+        stage: 'init'
+      }
+    });
+
+    vi.advanceTimersByTime(5_000);
+    const saved1 = store.saveCheckpoint('t-ckpt', {
+      workerId: worker.id,
+      leaseToken: g1.leaseToken,
+      seq: 1,
+      progress: 0.35,
+      state: { cursor: 35, acc: [1, 2, 3] },
+      unitsDone: 35,
+      unitsTotal: 100,
+      stage: 'map',
+      message: 'saved shard 35'
+    })!;
+
+    expect(saved1.checkpoint).toEqual({
+      taskId: 't-ckpt',
+      jobId: g1.task.jobId,
+      seq: 1,
+      progress: 0.35,
+      state: { cursor: 35, acc: [1, 2, 3] },
+      unitsDone: 35,
+      unitsTotal: 100,
+      stage: 'map',
+      message: 'saved shard 35',
+      savedAt: Date.now(),
+      workerId: worker.id
+    });
+    expect(saved1.leaseExpiresAt).toBe(g1.leaseExpiresAt + 5_000);
+    expect(saved1.task.progress).toBe(0.35);
+    expect(saved1.task.progressMessage).toBe('saved shard 35');
+    expect(saved1.task.checkpoint).toEqual(saved1.checkpoint);
+    expect(saved1.task.goal).toEqual({
+      progress: 0.35,
+      unitsDone: 35,
+      unitsTotal: 100,
+      unitLabel: 'shards',
+      unitsPerSec: 4,
+      etaMs: 22_500,
+      stage: 'map',
+      message: 'saved shard 35'
+    });
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'task.checkpointed' &&
+          e.data.taskId === 't-ckpt' &&
+          e.data.seq === 1 &&
+          e.data.progress === 0.35 &&
+          e.data.unitsDone === 35 &&
+          e.data.unitsTotal === 100 &&
+          e.data.stage === 'map'
+      )
+    ).toBe(true);
+
+    // Reject duplicate and stale sequence numbers.
+    expect(
+      store.saveCheckpoint('t-ckpt', {
+        workerId: worker.id,
+        leaseToken: g1.leaseToken,
+        seq: 1,
+        progress: 0.4,
+        state: { cursor: 40 }
+      })
+    ).toBeNull();
+    expect(
+      store.saveCheckpoint('t-ckpt', {
+        workerId: worker.id,
+        leaseToken: g1.leaseToken,
+        seq: 0,
+        progress: 0.1,
+        state: { cursor: 10 }
+      })
+    ).toBeNull();
+
+    // Monotonic higher seq succeeds; omitted goal fields do not wipe existing goal fields.
+    vi.advanceTimersByTime(1_000);
+    const saved2 = store.saveCheckpoint('t-ckpt', {
+      workerId: worker.id,
+      leaseToken: g1.leaseToken,
+      seq: 2,
+      progress: 0.5,
+      state: { cursor: 50 }
+    })!;
+    expect(saved2.checkpoint.seq).toBe(2);
+    expect(saved2.task.progress).toBe(0.5);
+    expect(saved2.task.checkpoint?.state).toEqual({ cursor: 50 });
+    expect(saved2.task.goal?.unitsDone).toBe(35);
+
+    // 1) failTask (requeue) preserves checkpoint and progress.
+    const failedRequeue = store.failTask({
+      workerId: worker.id,
+      leaseToken: g1.leaseToken,
+      error: 'transient failure',
+      retryable: true
+    })!;
+    expect(failedRequeue.status).toBe('pending');
+    expect(failedRequeue.progress).toBe(0.5);
+    expect(failedRequeue.checkpoint?.seq).toBe(2);
+    expect(failedRequeue.checkpoint?.state).toEqual({ cursor: 50 });
+
+    // 2) setWorkerOffline (requeue) preserves checkpoint and progress.
+    const g2 = store.claimTask(worker.id, { preferredTaskId: 't-ckpt' })!;
+    expect(g2.task.resumedFromCheckpoint).toBe(true);
+    expect(g2.task.checkpoint?.seq).toBe(2);
+    expect(g2.task.progress).toBe(0.5);
+    store.saveCheckpoint('t-ckpt', {
+      workerId: worker.id,
+      leaseToken: g2.leaseToken,
+      seq: 3,
+      progress: 0.7,
+      state: { cursor: 70 },
+      stage: 'reduce'
+    });
+    store.setWorkerOffline(worker.id);
+    const afterOffline = store.getTask('t-ckpt')!;
+    expect(afterOffline.status).toBe('pending');
+    expect(afterOffline.progress).toBe(0.7);
+    expect(afterOffline.checkpoint?.seq).toBe(3);
+    expect(afterOffline.checkpoint?.state).toEqual({ cursor: 70 });
+
+    // 3) reapExpired (requeue) preserves checkpoint and progress.
+    store.heartbeatWorker(worker.id);
+    const g3 = store.claimTask(worker.id, { preferredTaskId: 't-ckpt' })!;
+    vi.advanceTimersByTime(11_000);
+    const reaped = store.reapExpired();
+    expect(reaped.expiredTasks).toEqual(['t-ckpt']);
+    const afterExpire = store.getTask('t-ckpt')!;
+    expect(afterExpire.status).toBe('pending');
+    expect(afterExpire.progress).toBe(0.7);
+    expect(afterExpire.checkpoint?.seq).toBe(3);
+    expect(afterExpire.checkpoint?.state).toEqual({ cursor: 70 });
+
+    // Late checkpoint with expired lease token is rejected.
+    expect(
+      store.saveCheckpoint('t-ckpt', {
+        workerId: worker.id,
+        leaseToken: g3.leaseToken,
+        seq: 4,
+        progress: 0.8,
+        state: { cursor: 80 }
+      })
+    ).toBeNull();
+
+    // Checkpoint without goal fields on a task with no prior goal leaves goal undefined.
+    const gNoGoal = store.claimTask(worker.id, { preferredTaskId: 't-no-goal' })!;
+    const noGoalSaved = store.saveCheckpoint('t-no-goal', {
+      workerId: worker.id,
+      leaseToken: gNoGoal.leaseToken,
+      seq: 1,
+      progress: 0.2,
+      state: { ok: true }
+    })!;
+    expect(noGoalSaved.task.goal).toBeUndefined();
+    expect(noGoalSaved.task.checkpoint?.state).toEqual({ ok: true });
+  });
+
+  it('resumes preferredTaskId when pending and compatible, and falls back gracefully otherwise', () => {
+    const cpuA = store.registerWorker({
+      id: 'w-cpu-a',
+      capabilities: makeCaps({ webgpu: false })
+    });
+    const cpuB = store.registerWorker({
+      id: 'w-cpu-b',
+      capabilities: makeCaps({ webgpu: false })
+    });
+
+    store.createJob({
+      name: 'Preferred Resume Job',
+      tasks: [
+        { id: 't-high', executor: 'js-module', payload: {}, priority: 100 },
+        { id: 't-low-ckpt', executor: 'js-module', payload: {}, priority: 1, maxAttempts: 3 },
+        {
+          id: 't-gpu-only',
+          executor: 'webgpu-compute',
+          payload: {},
+          requirements: { webgpu: true },
+          priority: 50
+        }
+      ]
+    });
+
+    // Claim t-low-ckpt first via preferredTaskId (beating higher-priority t-high), save checkpoint, and requeue.
+    const initial = store.claimTask(cpuA.id, { preferredTaskId: 't-low-ckpt' })!;
+    expect(initial.task.id).toBe('t-low-ckpt');
+    expect(initial.task.resumedFromCheckpoint).toBeUndefined();
+    store.saveCheckpoint('t-low-ckpt', {
+      workerId: cpuA.id,
+      leaseToken: initial.leaseToken,
+      seq: 1,
+      progress: 0.6,
+      state: { chunk: 6 }
+    });
+    store.setWorkerOffline(cpuA.id);
+    store.heartbeatWorker(cpuA.id);
+
+    // Preferred pending task with checkpoint is prioritized over t-high and marks resumedFromCheckpoint: true.
+    const resumed = store.claimTask(cpuA.id, { preferredTaskId: 't-low-ckpt' })!;
+    expect(resumed.task.id).toBe('t-low-ckpt');
+    expect(resumed.task.resumedFromCheckpoint).toBe(true);
+    expect(resumed.task.progress).toBe(0.6);
+    expect(resumed.task.checkpoint?.state).toEqual({ chunk: 6 });
+
+    // While cpuA holds t-low-ckpt, cpuB requesting the same preferredTaskId falls back to t-high.
+    const fallbackClaimed = store.claimTask(cpuB.id, { preferredTaskId: 't-low-ckpt' })!;
+    expect(fallbackClaimed.task.id).toBe('t-high');
+    expect(fallbackClaimed.task.resumedFromCheckpoint).toBeUndefined();
+
+    // Completing t-high and requesting an incompatible GPU preferredTaskId or unknown ID returns null cleanly.
+    store.completeTask({ workerId: cpuB.id, leaseToken: fallbackClaimed.leaseToken, result: 'ok' });
+    expect(store.claimTask(cpuB.id, { preferredTaskId: 't-gpu-only' })).toBeNull();
+    expect(store.claimTask(cpuB.id, { preferredTaskId: 't-missing' })).toBeNull();
+  });
+
+  it('records runner telemetry and goal on heartbeat, queries newest-first, and ring-trims to 500 samples per worker', () => {
+    const workerA = store.registerWorker({ id: 'w-tel-a', capabilities: makeCaps() });
+    const workerB = store.registerWorker({ id: 'w-tel-b', capabilities: makeCaps() });
+
+    store.createJob({
+      name: 'Telemetry Job',
+      tasks: [{ id: 't-tel', executor: 'builtin-demo', payload: {} }]
+    });
+    const grant = store.claimTask(workerA.id)!;
+
+    const baseTime = Date.now();
+    const sampleTelemetry = (i: number): RunnerPerformanceTelemetry => ({
+      sampledAt: baseTime + i * 1_000,
+      cpuLoadPct: i % 100,
+      heapUsedMb: 120 + (i % 20),
+      heapTotalMb: 512,
+      activeLanes: 1,
+      maxLanes: 2,
+      tasksPerMin: 12,
+      avgTaskMs: 250,
+      p95TaskMs: 400,
+      networkRttMs: 18,
+      connectionState: 'connected',
+      batteryLevel: 0.85,
+      batteryCharging: true
+    });
+    const goal: TaskGoalTelemetry = {
+      progress: 0.65,
+      unitsDone: 65,
+      unitsTotal: 100,
+      unitLabel: 'tiles',
+      unitsPerSec: 10,
+      etaMs: 3_500,
+      stage: 'render',
+      message: 'tile 65/100'
+    };
+
+    // Record telemetry on idle workerB first to ensure per-worker ring trim isolation.
+    const bTel = sampleTelemetry(1);
+    store.heartbeatWorker(workerB.id, { telemetry: bTel });
+
+    // Record 505 telemetry samples for workerA (with goal attached to the last sample).
+    for (let i = 0; i < 504; i++) {
+      store.heartbeatWorker(workerA.id, {
+        leaseToken: grant.leaseToken,
+        telemetry: sampleTelemetry(i)
+      });
+    }
+    const latestTel = sampleTelemetry(504);
+    const latestHb = store.heartbeatWorker(workerA.id, {
+      leaseToken: grant.leaseToken,
+      telemetry: latestTel,
+      goal
+    })!;
+
+    expect(latestHb.worker.telemetry).toEqual(latestTel);
+    expect(latestHb.worker.goal).toEqual(goal);
+    expect(store.getWorker(workerA.id)?.telemetry).toEqual(latestTel);
+    expect(store.getWorker(workerA.id)?.goal).toEqual(goal);
+    expect(store.getTask('t-tel')?.goal).toEqual(goal);
+
+    // Plain keepalive heartbeat without telemetry/goal leaves stored snapshots intact.
+    const keepalive = store.heartbeatWorker(workerA.id, { leaseToken: grant.leaseToken })!;
+    expect(keepalive.worker.telemetry).toEqual(latestTel);
+    expect(keepalive.worker.goal).toEqual(goal);
+
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'worker.telemetry' &&
+          e.data.workerId === workerA.id &&
+          e.data.activeTaskId === 't-tel' &&
+          e.data.goal?.unitsDone === 65
+      )
+    ).toBe(true);
+
+    // Default limit is 100, newest-first.
+    const defaultPage = store.getWorkerTelemetry(workerA.id);
+    expect(defaultPage).toHaveLength(100);
+    expect(defaultPage[0]?.sampledAt).toBe(baseTime + 504_000);
+    expect(defaultPage[0]?.activeTaskId).toBe('t-tel');
+    expect(defaultPage[0]?.goal).toEqual(goal);
+    expect(defaultPage[99]?.sampledAt).toBe(baseTime + 405_000);
+
+    // Ring-trimmed to exactly 500 samples (samples 5..504 retained).
+    const allA = store.getWorkerTelemetry(workerA.id, { limit: 1_000 });
+    expect(allA).toHaveLength(500);
+    expect(allA[0]?.sampledAt).toBe(baseTime + 504_000);
+    expect(allA[499]?.sampledAt).toBe(baseTime + 5_000);
+
+    // since filter and limit: 0.
+    const recentSince = store.getWorkerTelemetry(workerA.id, {
+      since: baseTime + 502_000,
+      limit: 10
+    });
+    expect(recentSince.map((r) => r.sampledAt)).toEqual([
+      baseTime + 504_000,
+      baseTime + 503_000,
+      baseTime + 502_000
+    ]);
+    expect(store.getWorkerTelemetry(workerA.id, { limit: 0 })).toEqual([]);
+
+    // workerB telemetry is untouched and has activeTaskId omitted when idle.
+    const telB = store.getWorkerTelemetry(workerB.id);
+    expect(telB).toHaveLength(1);
+    expect(telB[0]?.telemetry).toEqual(bTel);
+    expect(telB[0]?.activeTaskId).toBeUndefined();
+    expect(telB[0]?.goal).toBeUndefined();
+  });
+
+  it('idempotently migrates an existing legacy SQLite database without losing data', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tabgrid-migrate-'));
+    const dbPath = join(dir, 'legacy.db');
+    try {
+      // Create legacy schema lacking checkpoint_json, goal_json, resumed_from_checkpoint,
+      // worker telemetry_json/goal_json, and worker_telemetry table.
+      const legacy = new DatabaseSync(dbPath);
+      const now = Date.now();
+      legacy.exec(`
+        CREATE TABLE jobs (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT,
+          metadata_json TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'failed', 'cancelled')),
+          priority REAL NOT NULL DEFAULT 0,
+          total_tasks INTEGER NOT NULL,
+          pending_tasks INTEGER NOT NULL,
+          leased_tasks INTEGER NOT NULL,
+          completed_tasks INTEGER NOT NULL,
+          failed_tasks INTEGER NOT NULL,
+          cancelled_tasks INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          finished_at INTEGER
+        );
+        CREATE TABLE workers (
+          id TEXT PRIMARY KEY,
+          name TEXT,
+          status TEXT NOT NULL CHECK (status IN ('online', 'busy', 'offline')),
+          capabilities_json TEXT NOT NULL,
+          active_task_id TEXT,
+          active_lease_token TEXT,
+          completed_tasks INTEGER NOT NULL DEFAULT 0,
+          failed_tasks INTEGER NOT NULL DEFAULT 0,
+          last_heartbeat_at INTEGER NOT NULL,
+          connected_at INTEGER NOT NULL,
+          user_agent TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          task_key TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          executor TEXT NOT NULL CHECK (executor IN ('js-module', 'wasm-kernel', 'webgpu-compute', 'builtin-demo')),
+          entrypoint TEXT,
+          payload_json TEXT NOT NULL,
+          assets_json TEXT NOT NULL,
+          requirements_json TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'leased', 'completed', 'failed', 'cancelled')),
+          priority REAL NOT NULL DEFAULT 0,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 3,
+          timeout_ms INTEGER NOT NULL DEFAULT 300000,
+          worker_id TEXT REFERENCES workers(id) ON DELETE SET NULL,
+          lease_token TEXT,
+          lease_expires_at INTEGER,
+          progress REAL NOT NULL DEFAULT 0,
+          progress_message TEXT,
+          result_json TEXT,
+          error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          started_at INTEGER,
+          finished_at INTEGER,
+          duration_ms REAL
+        );
+        CREATE TABLE task_executions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id TEXT NOT NULL,
+          job_id TEXT NOT NULL,
+          task_key TEXT NOT NULL,
+          executor TEXT NOT NULL CHECK (executor IN ('js-module', 'wasm-kernel', 'webgpu-compute', 'builtin-demo')),
+          worker_id TEXT NOT NULL,
+          worker_name TEXT NOT NULL,
+          platform TEXT NOT NULL,
+          gpu_renderer TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('completed', 'failed', 'expired')),
+          attempt INTEGER NOT NULL,
+          started_at INTEGER NOT NULL,
+          finished_at INTEGER NOT NULL,
+          duration_ms REAL NOT NULL,
+          error TEXT
+        );
+      `);
+      legacy
+        .prepare(
+          `INSERT INTO jobs (
+             id, name, status, priority, total_tasks, pending_tasks, leased_tasks,
+             completed_tasks, failed_tasks, cancelled_tasks, created_at, updated_at
+           ) VALUES ('j-leg', 'Legacy Job', 'pending', 0, 1, 1, 0, 0, 0, 0, ?, ?)`
+        )
+        .run(now, now);
+      legacy
+        .prepare(
+          `INSERT INTO workers (
+             id, name, status, capabilities_json, completed_tasks, failed_tasks,
+             last_heartbeat_at, connected_at
+           ) VALUES ('w-leg', 'Legacy Worker', 'online', ?, 3, 0, ?, ?)`
+        )
+        .run(JSON.stringify(makeCaps()), now, now);
+      legacy
+        .prepare(
+          `INSERT INTO tasks (
+             id, job_id, task_key, seq, executor, payload_json, assets_json,
+             status, priority, attempts, max_attempts, timeout_ms, progress,
+             created_at, updated_at
+           ) VALUES ('t-leg', 'j-leg', 'k-0', 0, 'builtin-demo', '{"v":1}', '[]', 'pending', 0, 0, 3, 60000, 0, ?, ?)`
+        )
+        .run(now, now);
+
+      // Run initSchema twice on legacy DB to verify idempotency.
+      initSchema(legacy);
+      initSchema(legacy);
+
+      const taskCols = (
+        legacy.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(taskCols).toContain('checkpoint_json');
+      expect(taskCols).toContain('goal_json');
+      expect(taskCols).toContain('resumed_from_checkpoint');
+
+      const workerCols = (
+        legacy.prepare('PRAGMA table_info(workers)').all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(workerCols).toContain('telemetry_json');
+      expect(workerCols).toContain('goal_json');
+      legacy.close();
+
+      // Open via GridStore and verify legacy data + new checkpoint/telemetry features work seamlessly.
+      const migrated = new GridStore(dbPath, { defaultLeaseMs: 10_000 });
+      expect(migrated.getJob('j-leg')?.name).toBe('Legacy Job');
+      expect(migrated.getWorker('w-leg')?.completedTasks).toBe(3);
+      expect(migrated.getTask('t-leg')?.payload).toEqual({ v: 1 });
+      expect(migrated.getTask('t-leg')?.resumedFromCheckpoint).toBeUndefined();
+
+      const grant = migrated.claimTask('w-leg')!;
+      expect(grant.task.id).toBe('t-leg');
+      migrated.saveCheckpoint('t-leg', {
+        workerId: 'w-leg',
+        leaseToken: grant.leaseToken,
+        seq: 1,
+        progress: 0.4,
+        state: { step: 4 }
+      });
+      migrated.heartbeatWorker('w-leg', {
+        leaseToken: grant.leaseToken,
+        telemetry: {
+          sampledAt: now + 1_000,
+          activeLanes: 1,
+          maxLanes: 1,
+          tasksPerMin: 2,
+          avgTaskMs: 100,
+          connectionState: 'connected'
+        }
+      });
+      migrated.close();
+
+      const reopened = new GridStore(dbPath);
+      expect(reopened.getTask('t-leg')?.checkpoint?.state).toEqual({ step: 4 });
+      expect(reopened.getWorkerTelemetry('w-leg')).toHaveLength(1);
+      reopened.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects expired leases before reapExpired, preserves offline status in cancelJob, and records failures on secondary lane expiry and offline release', () => {
+    const worker = store.registerWorker({ id: 'w-reg', capabilities: makeCaps() });
+    const { job: job1 } = store.createJob({
+      id: 'j-reg-1',
+      name: 'Primary',
+      tasks: [{ id: 't-p1', executor: 'builtin-demo', payload: {}, maxAttempts: 1 }]
+    });
+    const { job: job2 } = store.createJob({
+      id: 'j-reg-2',
+      name: 'Secondary',
+      tasks: [{ id: 't-s2', executor: 'builtin-demo', payload: {}, maxAttempts: 1 }]
+    });
+
+    const g1 = store.claimTask(worker.id, { preferredTaskId: 't-p1' })!;
+    const g2 = store.claimTask(worker.id, { allowConcurrent: true, preferredTaskId: 't-s2' })!;
+
+    // Keep lane 1 alive while lane 2 expires.
+    vi.advanceTimersByTime(6_000);
+    store.heartbeatWorker(worker.id, { leaseToken: g1.leaseToken });
+    vi.advanceTimersByTime(5_000); // g2 expired at +10_000; g1 expires at +16_000.
+
+    // Expired lease rejected before reaper runs.
+    const expiredHb = store.heartbeatWorker(worker.id, {
+      leaseToken: g2.leaseToken,
+      progress: 0.9
+    })!;
+    expect(expiredHb.leaseExpiresAt).toBeUndefined();
+    expect(expiredHb.taskId).toBeUndefined();
+    expect(store.getTask('t-s2')?.progress).toBe(0);
+    expect(
+      store.saveCheckpoint('t-s2', {
+        workerId: worker.id,
+        leaseToken: g2.leaseToken,
+        seq: 1,
+        progress: 0.5,
+        state: {}
+      })
+    ).toBeNull();
+    expect(
+      store.completeTask({ workerId: worker.id, leaseToken: g2.leaseToken, result: 1 })
+    ).toBeNull();
+    expect(
+      store.failTask({ workerId: worker.id, leaseToken: g2.leaseToken, error: 'late' })
+    ).toBeNull();
+
+    // Reaping expired secondary lane increments failed_tasks even though cleared.changes === 0.
+    const reaped = store.reapExpired();
+    expect(reaped.expiredTasks).toEqual(['t-s2']);
+    expect(store.getTask('t-s2')?.status).toBe('failed');
+    expect(store.getWorker(worker.id)?.failedTasks).toBe(1);
+    expect(store.getJob(job2.id)?.status).toBe('failed');
+
+    // Mark worker offline while holding t-p1 (attempts === max_attempts): records execution + increments failed_tasks.
+    store.setWorkerOffline(worker.id);
+    expect(store.getTask('t-p1')?.status).toBe('failed');
+    expect(store.getWorker(worker.id)?.failedTasks).toBe(2);
+    const metrics = store.getMetrics({ workerId: worker.id });
+    expect(metrics.summary.expired).toBe(1);
+    expect(metrics.summary.failed).toBe(1);
+    expect(store.getJob(job1.id)?.status).toBe('failed');
+
+    // cancelJob preserves offline status when releasing a worker's active_lease_token.
+    const wOff = store.registerWorker({ id: 'w-stay-off', capabilities: makeCaps() });
+    const { job: jobCancel } = store.createJob({
+      id: 'j-stay-off',
+      name: 'Stay Offline',
+      tasks: [{ id: 't-stay-off', executor: 'builtin-demo', payload: {} }]
+    });
+    store.claimTask(wOff.id, { preferredTaskId: 't-stay-off' });
+    // Simulate a reaper-marked offline worker that still holds active_lease_token.
+    (store as unknown as { db: DatabaseSync }).db
+      .prepare(`UPDATE workers SET status = 'offline' WHERE id = ?`)
+      .run(wOff.id);
+    store.cancelJob(jobCancel.id);
+    expect(store.getWorker(wOff.id)?.status).toBe('offline');
+    expect(store.getWorker(wOff.id)?.activeTaskId).toBeUndefined();
+  });
+
+  it('Round 2 regressions: offline restoration, default timeouts, expired findAnyLeasedTask, requeue cleanup, null-proto byWorker, id-DESC pruning, and snapshot capping', () => {
+    // 1) Default workerOfflineMs >= defaultLeaseMs (90s >= 60s).
+    const defaultStore = new GridStore(':memory:');
+    try {
+      const wDef = defaultStore.registerWorker({ id: 'w-def', capabilities: makeCaps() });
+      defaultStore.createJob({
+        id: 'j-def',
+        name: 'Default Timeout',
+        tasks: [{ id: 't-def', executor: 'builtin-demo', payload: {} }]
+      });
+      defaultStore.claimTask(wDef.id);
+      vi.advanceTimersByTime(65_000);
+      const reaped = defaultStore.reapExpired();
+      expect(reaped.expiredTasks).toEqual(['t-def']);
+      expect(reaped.offlineWorkers).toEqual([]);
+      expect(defaultStore.getWorker('w-def')?.status).toBe('online');
+    } finally {
+      defaultStore.close();
+    }
+
+    // 2) Offline worker submitting valid saveCheckpoint / completeTask / failTask restores status.
+    const wRestore = store.registerWorker({ id: 'w-restore', capabilities: makeCaps() });
+    store.createJob({
+      id: 'j-restore',
+      name: 'Restore Status',
+      tasks: [
+        { id: 't-r1', executor: 'builtin-demo', payload: {}, priority: 10 },
+        { id: 't-r2', executor: 'builtin-demo', payload: {}, priority: 5 }
+      ]
+    });
+    const lr1 = store.claimTask(wRestore.id)!;
+    const lr2 = store.claimTask(wRestore.id, { allowConcurrent: true })!;
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    db.prepare(`UPDATE workers SET status = 'offline' WHERE id = ?`).run(wRestore.id);
+    const ckpt = store.saveCheckpoint('t-r1', {
+      workerId: wRestore.id,
+      leaseToken: lr1.leaseToken,
+      seq: 1,
+      progress: 0.4,
+      state: { ok: true }
+    });
+    expect(ckpt).not.toBeNull();
+    expect(store.getWorker(wRestore.id)?.status).toBe('busy');
+
+    // Reject invalid / MAX_SAFE_INTEGER checkpoint seq directly in GridStore.
+    expect(
+      store.saveCheckpoint('t-r1', {
+        workerId: wRestore.id,
+        leaseToken: lr1.leaseToken,
+        seq: 0,
+        progress: 0.5,
+        state: {}
+      })
+    ).toBeNull();
+    expect(
+      store.saveCheckpoint('t-r1', {
+        workerId: wRestore.id,
+        leaseToken: lr1.leaseToken,
+        seq: Number.MAX_SAFE_INTEGER,
+        progress: 0.5,
+        state: {}
+      })
+    ).toBeNull();
+
+    // Secondary lane completion while marked offline restores busy (primary still live).
+    db.prepare(`UPDATE workers SET status = 'offline' WHERE id = ?`).run(wRestore.id);
+    expect(
+      store.completeTask({ workerId: wRestore.id, leaseToken: lr2.leaseToken, result: 'ok' })
+    ).not.toBeNull();
+    expect(store.getWorker(wRestore.id)?.status).toBe('busy');
+
+    // Primary lane fail while marked offline restores online (no remaining live leases).
+    db.prepare(`UPDATE workers SET status = 'offline' WHERE id = ?`).run(wRestore.id);
+    expect(
+      store.failTask({
+        workerId: wRestore.id,
+        leaseToken: lr1.leaseToken,
+        error: 'done',
+        retryable: false
+      })
+    ).not.toBeNull();
+    expect(store.getWorker(wRestore.id)?.status).toBe('online');
+
+    // 3) findAnyLeasedTask ignores expired leases on registerWorker and claimTask.
+    const wExp = store.registerWorker({ id: 'w-exp-find', capabilities: makeCaps() });
+    store.createJob({
+      id: 'j-exp-find',
+      name: 'Expired Lease Find',
+      tasks: [{ id: 't-ef1', executor: 'builtin-demo', payload: {} }]
+    });
+    store.claimTask(wExp.id);
+    vi.advanceTimersByTime(11_000);
+    const reReg = store.registerWorker({ id: 'w-exp-find', capabilities: makeCaps() });
+    expect(reReg.status).toBe('online');
+    expect(reReg.activeTaskId).toBeUndefined();
+    store.createJob({
+      id: 'j-exp-find-2',
+      name: 'Fresh Task',
+      tasks: [{ id: 't-ef2', executor: 'builtin-demo', payload: {} }]
+    });
+    expect(store.claimTask(wExp.id)?.task.id).toBe('t-ef2');
+
+    // 4) Requeue clears goal_json (when no checkpoint) & duration_ms, and setWorkerOffline records execution.
+    const wReq = store.registerWorker({ id: 'w-req', capabilities: makeCaps() });
+    store.createJob({
+      id: 'j-req',
+      name: 'Requeue Cleanup',
+      tasks: [{ id: 't-req', executor: 'builtin-demo', payload: {}, maxAttempts: 3 }]
+    });
+    const lReq1 = store.claimTask(wReq.id, { preferredTaskId: 't-req' })!;
+    store.heartbeatWorker(wReq.id, {
+      leaseToken: lReq1.leaseToken,
+      goal: { progress: 0.5, stage: 'half' }
+    });
+    const afterFail = store.failTask({
+      workerId: wReq.id,
+      leaseToken: lReq1.leaseToken,
+      error: 'retry me',
+      durationMs: 77
+    })!;
+    expect(afterFail.status).toBe('pending');
+    expect(afterFail.goal).toBeUndefined();
+    expect(afterFail.durationMs).toBeUndefined();
+
+    const lReq2 = store.claimTask(wReq.id, { preferredTaskId: 't-req' })!;
+    store.heartbeatWorker(wReq.id, {
+      leaseToken: lReq2.leaseToken,
+      goal: { progress: 0.3, stage: 'retry' }
+    });
+    store.setWorkerOffline(wReq.id);
+    const afterOffline = store.getTask('t-req')!;
+    expect(afterOffline.status).toBe('pending');
+    expect(afterOffline.goal).toBeUndefined();
+    expect(afterOffline.durationMs).toBeUndefined();
+    const reqMetrics = store.getMetrics({ workerId: wReq.id });
+    expect(reqMetrics.summary.failed).toBe(1);
+    expect(reqMetrics.summary.expired).toBe(1);
+
+    // 5) getMetrics uses null-prototype byWorker (safe for workerId = "__proto__" / "toString").
+    for (const weirdId of ['__proto__', 'toString']) {
+      store.registerWorker({ id: weirdId, capabilities: makeCaps() });
+      const { tasks } = store.createJob({
+        name: `weird-${weirdId}`,
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      });
+      const gl = store.claimTask(weirdId, { preferredTaskId: tasks[0]!.id })!;
+      store.completeTask({ workerId: weirdId, leaseToken: gl.leaseToken, result: 'ok', durationMs: 5 });
+    }
+    const weirdMetrics = store.getMetrics({ bucketMs: 60_000 });
+    const latestBucket = weirdMetrics.timeline[weirdMetrics.timeline.length - 1]!;
+    expect(Object.getPrototypeOf(latestBucket.byWorker)).toBeNull();
+    expect(latestBucket.byWorker['__proto__']).toBe(1);
+    expect(latestBucket.byWorker['toString']).toBe(1);
+
+    // 6) Retention pruning orders by id DESC (spoofed future timestamps cannot pin old rows).
+    const wPrune = store.registerWorker({ id: 'w-prune', capabilities: makeCaps() });
+    store.heartbeatWorker(wPrune.id, {
+      telemetry: {
+        sampledAt: Number.MAX_SAFE_INTEGER,
+        activeLanes: 0,
+        maxLanes: 1,
+        tasksPerMin: 0,
+        avgTaskMs: 0,
+        connectionState: 'connected'
+      }
+    });
+    for (let i = 0; i < 500; i++) {
+      store.heartbeatWorker(wPrune.id, {
+        telemetry: {
+          sampledAt: 1_000 + i,
+          activeLanes: 0,
+          maxLanes: 1,
+          tasksPerMin: i,
+          avgTaskMs: 0,
+          connectionState: 'connected'
+        }
+      });
+    }
+    const keptTelemetry = store.getWorkerTelemetry(wPrune.id, { limit: 1_000 });
+    expect(keptTelemetry).toHaveLength(500);
+    expect(keptTelemetry.some((s) => s.sampledAt === Number.MAX_SAFE_INTEGER)).toBe(false);
+
+    store.recordDiagnostic({
+      timestamp: Number.MAX_SAFE_INTEGER,
+      source: 'ui',
+      level: 'warn',
+      category: 'pinned_attempt',
+      message: 'should be evicted'
+    });
+    for (let i = 0; i < 2000; i++) {
+      store.recordDiagnostic({
+        timestamp: 2_000 + i,
+        source: 'engine',
+        level: 'info',
+        category: 'normal',
+        message: `n-${i}`
+      });
+    }
+    expect(store.listDiagnostics({ source: 'ui' })).toHaveLength(0);
+
+    // 7) getSnapshot omits huge result/payload/checkpoint blobs.
+    const wBig = store.registerWorker({ id: 'w-big', capabilities: makeCaps() });
+    const huge = 'x'.repeat(8_192);
+    store.createJob({
+      id: 'j-big',
+      name: 'Big Blobs',
+      tasks: [{ id: 't-big', executor: 'builtin-demo', payload: { blob: huge } }]
+    });
+    const gBig = store.claimTask(wBig.id, { preferredTaskId: 't-big' })!;
+    store.saveCheckpoint('t-big', {
+      workerId: wBig.id,
+      leaseToken: gBig.leaseToken,
+      seq: 1,
+      progress: 0.5,
+      state: { blob: huge }
+    });
+    store.completeTask({ workerId: wBig.id, leaseToken: gBig.leaseToken, result: { blob: huge } });
+    const snapBig = store.getSnapshot();
+    const bigTask = snapBig.recentTasks.find((t) => t.id === 't-big')!;
+    expect(bigTask.payload).toEqual({});
+    expect(bigTask.checkpoint).toBeUndefined();
+    expect(bigTask.result).toBeUndefined();
+  });
+
+  it('Round 3: releases offline worker leases, enforces total timeoutMs, fixes small heartbeatIntervalMs, caps tags/snapshot, and caches claimTask fit scoring', () => {
+    // 1) heartbeatIntervalMs is strictly < leaseDurationMs even for small timeoutMs.
+    const wSmall = store.registerWorker({ id: 'w-small-hb', capabilities: makeCaps() });
+    store.createJob({
+      id: 'j-small-hb',
+      name: 'Small Timeout',
+      tasks: [
+        { id: 't-small-100', executor: 'builtin-demo', payload: {}, timeoutMs: 100 },
+        { id: 't-small-1000', executor: 'builtin-demo', payload: {}, timeoutMs: 1_000 }
+      ]
+    });
+    const g100 = store.claimTask(wSmall.id, { preferredTaskId: 't-small-100' })!;
+    expect(g100.heartbeatIntervalMs).toBeGreaterThan(0);
+    expect(g100.heartbeatIntervalMs).toBeLessThan(100);
+    store.completeTask({ workerId: wSmall.id, leaseToken: g100.leaseToken, result: 1 });
+
+    const g1000 = store.claimTask(wSmall.id, { preferredTaskId: 't-small-1000' })!;
+    expect(g1000.heartbeatIntervalMs).toBeGreaterThan(0);
+    expect(g1000.heartbeatIntervalMs).toBeLessThan(1_000);
+    store.completeTask({ workerId: wSmall.id, leaseToken: g1000.leaseToken, result: 2 });
+
+    // 2) reapExpiredWithEvents enforces total timeoutMs even when heartbeats renew the lease.
+    const wTo = store.registerWorker({ id: 'w-total-to', capabilities: makeCaps() });
+    store.createJob({
+      id: 'j-total-to',
+      name: 'Total Timeout',
+      tasks: [{ id: 't-total-to', executor: 'builtin-demo', payload: {}, timeoutMs: 5_000, maxAttempts: 2 }]
+    });
+    const gTo = store.claimTask(wTo.id, { preferredTaskId: 't-total-to' })!;
+    vi.advanceTimersByTime(3_000);
+    store.heartbeatWorker(wTo.id, { leaseToken: gTo.leaseToken });
+    vi.advanceTimersByTime(3_000);
+    // Lease was renewed (expires at +8s), yet started_at + timeout_ms (+5s) has passed (+6s).
+    const reapedTo = store.reapExpiredWithEvents();
+    expect(reapedTo.expiredTasks).toContain('t-total-to');
+    expect(store.getTask('t-total-to')?.status).toBe('pending');
+    expect(store.getTask('t-total-to')?.error).toBe('Task timeout exceeded');
+    expect(store.getWorker(wTo.id)?.status).toBe('online');
+
+    // 3) mergeTags caps merged tags at 64.
+    const { tasks: cappedTasks } = store.createJob({
+      id: 'j-tag-cap',
+      name: 'Tag Cap',
+      defaultRequirements: { tags: Array.from({ length: 50 }, (_, i) => `base-${i}`) },
+      tasks: [
+        {
+          id: 't-tag-cap',
+          executor: 'builtin-demo',
+          payload: {},
+          requirements: { tags: Array.from({ length: 30 }, (_, i) => `ovr-${i}`) }
+        }
+      ]
+    });
+    expect(cappedTasks[0]!.requirements!.tags).toHaveLength(64);
+
+    // 4) reapExpiredWithEvents releases still-leased tasks when marking a stale worker offline.
+    const longLeaseStore = new GridStore(':memory:', {
+      defaultLeaseMs: 120_000,
+      workerOfflineMs: 10_000
+    });
+    try {
+      const wStale = longLeaseStore.registerWorker({ id: 'w-stale', capabilities: makeCaps() });
+      longLeaseStore.createJob({
+        id: 'j-stale',
+        name: 'Stale Worker Lease',
+        tasks: [{ id: 't-stale', executor: 'builtin-demo', payload: {}, maxAttempts: 2, timeoutMs: 120_000 }]
+      });
+      longLeaseStore.claimTask(wStale.id, { preferredTaskId: 't-stale' });
+      vi.advanceTimersByTime(15_000);
+      const reapedStale = longLeaseStore.reapExpiredWithEvents();
+      expect(reapedStale.offlineWorkers).toEqual(['w-stale']);
+      expect(longLeaseStore.getWorker('w-stale')?.status).toBe('offline');
+      expect(longLeaseStore.getWorker('w-stale')?.activeTaskId).toBeUndefined();
+      expect(longLeaseStore.getWorker('w-stale')?.activeLeaseToken).toBeUndefined();
+      expect(longLeaseStore.getTask('t-stale')?.status).toBe('pending');
+      expect(longLeaseStore.getTask('t-stale')?.leaseToken).toBeUndefined();
+    } finally {
+      longLeaseStore.close();
+    }
+
+    // 5) idx_worker_telemetry_worker_id index, global retention cap, and UTF-8 BLOB byte check in getSnapshot().
+    const dir = mkdtempSync(join(tmpdir(), 'tabgrid-r3-'));
+    const dbPath = join(dir, 'r3.db');
+    try {
+      const db = new DatabaseSync(dbPath);
+      initSchema(db);
+      const indexes = db
+        .prepare(`PRAGMA index_list(worker_telemetry)`)
+        .all() as Array<{ name: string }>;
+      expect(indexes.some((idx) => idx.name === 'idx_worker_telemetry_worker_id')).toBe(true);
+
+      db.exec('BEGIN');
+      const insTel = db.prepare(
+        `INSERT INTO worker_telemetry (worker_id, sampled_at, active_task_id, telemetry_json, goal_json)
+         VALUES (?, ?, NULL, '{}', NULL)`
+      );
+      for (let i = 0; i < 25_005; i++) {
+        insTel.run(`w-${i % 100}`, 1_000 + i);
+      }
+      db.exec('COMMIT');
+      db.close();
+
+      const retainedStore = new GridStore(dbPath);
+      try {
+        retainedStore.reapExpiredWithEvents();
+        const checkDb = new DatabaseSync(dbPath);
+        const countRow = checkDb
+          .prepare('SELECT COUNT(*) AS cnt FROM worker_telemetry')
+          .get() as { cnt: number };
+        expect(countRow.cnt).toBe(25_000);
+        checkDb.close();
+
+        // Multi-byte UTF-8 payload (2000 chars * 3 bytes = 6000 bytes > 4096) is omitted from snapshot.
+        const wUtf8 = retainedStore.registerWorker({ id: 'w-utf8', capabilities: makeCaps() });
+        const multibyte = '\u4e2d'.repeat(2_000);
+        retainedStore.createJob({
+          id: 'j-utf8',
+          name: 'UTF8 Snapshot',
+          tasks: [{ id: 't-utf8', executor: 'builtin-demo', payload: { text: multibyte } }]
+        });
+        const snapUtf8 = retainedStore.getSnapshot();
+        expect(snapUtf8.recentTasks.find((t) => t.id === 't-utf8')?.payload).toEqual({});
+        expect(wUtf8.id).toBe('w-utf8');
+      } finally {
+        retainedStore.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

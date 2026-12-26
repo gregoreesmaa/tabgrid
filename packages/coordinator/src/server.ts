@@ -1,19 +1,37 @@
-import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   validateCapabilities,
+  validateCheckpointSubmission,
   validateJobSpec,
   validateProgressUpdate,
+  validateRunnerTelemetry,
   validateTaskFailure,
+  validateTaskGoalTelemetry,
   validateTaskSubmission,
-  type GridEvent
+  validateWorkerReloadRequest,
+  type ClusterSnapshot,
+  type GridEvent,
+  type TaskRecord,
+  type WorkerRecord,
+  type WorkerReloadResponse
 } from '@tabgrid/protocol';
-import { serveStaticFile } from './assets.js';
+import { serveStaticFile, type ServeStaticOptions } from './assets.js';
 import { SseBroker } from './sse.js';
-import type { GridStore } from './store.js';
+import type { DiagnosticEventInput, GridStore } from './store.js';
+
+export interface CoordinatorTlsOptions {
+  certPath?: string;
+  keyPath?: string;
+  cert?: string | Buffer;
+  key?: string | Buffer;
+  httpsPort?: number;
+}
 
 export interface CoordinatorServerOptions {
   store: GridStore;
@@ -27,18 +45,41 @@ export interface CoordinatorServerOptions {
   sseKeepaliveMs?: number;
   /** Maximum JSON request body size in bytes (default 16 MiB). */
   maxBodyBytes?: number;
+  /** Maximum concurrent SSE clients (default 256). */
+  sseMaxClients?: number;
+  /** Maximum queued SSE writable bytes per client before disconnecting (default 2 MiB). */
+  sseMaxBufferedBytes?: number;
+  /** Trust X-Forwarded-Proto headers from a reverse proxy (default false). */
+  trustProxy?: boolean;
+  /** Optional TLS configuration to serve HTTPS alongside HTTP. */
+  tls?: CoordinatorTlsOptions;
 }
 
 export interface CoordinatorServer {
   readonly server: http.Server;
+  readonly httpsServer?: https.Server;
   readonly broker: SseBroker;
   readonly url: string;
+  readonly httpsUrl?: string;
   start(port?: number, host?: string): Promise<string>;
   stop(): Promise<void>;
 }
 
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_REAPER_INTERVAL_MS = 5_000;
+const MAX_SNAPSHOT_BLOB_BYTES = 4_096;
+const ALLOWED_DIAGNOSTIC_SOURCES = new Set([
+  'ui',
+  'cli',
+  'engine',
+  'executor',
+  'coordinator'
+]);
+const ALLOWED_DIAGNOSTIC_LEVELS = new Set(['info', 'warn', 'error']);
+const MAX_DIAGNOSTIC_CATEGORY_LEN = 128;
+const MAX_DIAGNOSTIC_MESSAGE_LEN = 4096;
+const MAX_DIAGNOSTIC_STACK_LEN = 16384;
+const MAX_DIAGNOSTIC_CONTEXT_LEN = 16384;
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const JOIN_BUNDLE_CANDIDATES = [
   path.join(MODULE_DIR, 'join-bundle.mjs'),
@@ -46,25 +87,191 @@ const JOIN_BUNDLE_CANDIDATES = [
 ];
 const SAFE_HOST_PATTERN = /^[A-Za-z0-9._:\-[\]]+$/;
 
-function requestOrigin(req: IncomingMessage): string {
-  const forwardedProto = req.headers['x-forwarded-proto'];
-  const rawProto = Array.isArray(forwardedProto)
-    ? forwardedProto[0]
-    : typeof forwardedProto === 'string'
-      ? forwardedProto.split(',')[0]
-      : undefined;
-  const candidateProto = rawProto?.trim().toLowerCase();
-  const proto = candidateProto === 'https' || candidateProto === 'http' ? candidateProto : 'http';
+let joinBundleCache: {
+  path: string;
+  mtimeMs: number;
+  size: number;
+  content: string;
+} | null = null;
+
+function sanitizeTaskForPublic(task: TaskRecord): TaskRecord {
+  if (!('leaseToken' in task)) {
+    return task;
+  }
+  const { leaseToken: _secret, ...rest } = task;
+  return rest;
+}
+
+function sanitizeWorkerForPublic(worker: WorkerRecord): WorkerRecord {
+  if (!('activeLeaseToken' in worker)) {
+    return worker;
+  }
+  const { activeLeaseToken: _secret, ...rest } = worker;
+  return rest;
+}
+
+function serializedByteLength(value: unknown): number {
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? 0 : Buffer.byteLength(serialized, 'utf8');
+  } catch {
+    return MAX_SNAPSHOT_BLOB_BYTES + 1;
+  }
+}
+
+function sanitizeRecentTaskForPublic(task: TaskRecord): TaskRecord {
+  const base = sanitizeTaskForPublic(task);
+  let next: TaskRecord | undefined;
+
+  if (base.result !== undefined && serializedByteLength(base.result) > MAX_SNAPSHOT_BLOB_BYTES) {
+    const { result: _omitted, ...rest } = next ?? base;
+    next = rest;
+  }
+
+  if (serializedByteLength(base.payload) > MAX_SNAPSHOT_BLOB_BYTES) {
+    next = { ...(next ?? base), payload: {} };
+  }
+
+  if (base.checkpoint !== undefined && serializedByteLength(base.checkpoint) > MAX_SNAPSHOT_BLOB_BYTES) {
+    const { checkpoint: _omittedCkpt, ...rest } = next ?? base;
+    next = rest;
+  }
+
+  return next ?? base;
+}
+
+function sanitizeSnapshotForPublic(snapshot: ClusterSnapshot): ClusterSnapshot {
+  return {
+    ...snapshot,
+    workers: snapshot.workers.map(sanitizeWorkerForPublic),
+    recentTasks: snapshot.recentTasks.map(sanitizeRecentTaskForPublic)
+  };
+}
+
+function sanitizeEventForPublic(event: GridEvent): GridEvent {
+  if (event.type === 'worker.registered' || event.type === 'worker.updated') {
+    return { ...event, data: sanitizeWorkerForPublic(event.data) };
+  }
+  if (event.type === 'snapshot') {
+    return { ...event, data: sanitizeSnapshotForPublic(event.data) };
+  }
+  return event;
+}
+
+function extractRequestHostname(rawHost: string): string | null {
+  const trimmed = rawHost.trim();
+  if (trimmed.length === 0 || !SAFE_HOST_PATTERN.test(trimmed)) {
+    return null;
+  }
+  const hasMultipleColons =
+    trimmed.includes(':') && trimmed.indexOf(':') !== trimmed.lastIndexOf(':');
+  const candidate =
+    hasMultipleColons && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed;
+  try {
+    const parsed = new URL(`https://${candidate}`);
+    if (!parsed.hostname || parsed.username !== '' || parsed.password !== '') {
+      return null;
+    }
+    return parsed.hostname.includes(':') && !parsed.hostname.startsWith('[')
+      ? `[${parsed.hostname}]`
+      : parsed.hostname;
+  } catch {
+    return null;
+  }
+}
+
+function requestOrigin(
+  req: IncomingMessage,
+  trustProxy: boolean,
+  fallbackOrigin = 'http://127.0.0.1:8765'
+): string {
+  const isEncrypted = (req.socket as { encrypted?: boolean } | undefined)?.encrypted === true;
+  let proto: 'http' | 'https' = isEncrypted ? 'https' : 'http';
+  if (!isEncrypted && trustProxy) {
+    const forwardedProto = req.headers['x-forwarded-proto'];
+    const rawProto = Array.isArray(forwardedProto)
+      ? forwardedProto[0]
+      : typeof forwardedProto === 'string'
+        ? forwardedProto.split(',')[0]
+        : undefined;
+    const candidateProto = rawProto?.trim().toLowerCase();
+    if (candidateProto === 'https' || candidateProto === 'http') {
+      proto = candidateProto;
+    }
+  }
 
   const rawHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
-  const host = rawHost.length > 0 && SAFE_HOST_PATTERN.test(rawHost) ? rawHost : '127.0.0.1:8765';
-  return `${proto}://${host}`;
+  if (rawHost.length > 0 && SAFE_HOST_PATTERN.test(rawHost)) {
+    try {
+      const parsed = new URL(`${proto}://${rawHost}`);
+      if (parsed.hostname && parsed.username === '' && parsed.password === '') {
+        return parsed.origin;
+      }
+    } catch {
+      // Malformed Host authority; fall back safely.
+    }
+  }
+  return fallbackOrigin || 'http://127.0.0.1:8765';
+}
+
+function formatListenUrl(
+  protocol: 'http' | 'https',
+  addr: AddressInfo | string | null,
+  fallbackHost: string,
+  fallbackPort: number
+): string {
+  if (addr && typeof addr === 'object') {
+    const rawHost = addr.address === '0.0.0.0' || addr.address === '::'
+      ? '127.0.0.1'
+      : addr.address;
+    const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+    return `${protocol}://${host}:${addr.port}`;
+  }
+  const host = fallbackHost.includes(':') && !fallbackHost.startsWith('[')
+    ? `[${fallbackHost}]`
+    : fallbackHost;
+  return `${protocol}://${host}:${fallbackPort}`;
+}
+
+function closeNodeServer(srv: http.Server | https.Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!srv.listening) {
+      resolve();
+      return;
+    }
+    srv.close((err) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    });
+    if (typeof srv.closeAllConnections === 'function') {
+      srv.closeAllConnections();
+    }
+  });
 }
 
 async function readJoinBundle(): Promise<string | null> {
   for (const candidate of JOIN_BUNDLE_CANDIDATES) {
     try {
-      return await readFile(candidate, 'utf8');
+      const info = await stat(candidate);
+      if (
+        joinBundleCache &&
+        joinBundleCache.path === candidate &&
+        joinBundleCache.mtimeMs === info.mtimeMs &&
+        joinBundleCache.size === info.size
+      ) {
+        return joinBundleCache.content;
+      }
+      const content = await readFile(candidate, 'utf8');
+      joinBundleCache = {
+        path: candidate,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        content
+      };
+      return content;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | null)?.code;
       if (code === 'ENOENT') {
@@ -73,6 +280,7 @@ async function readJoinBundle(): Promise<string | null> {
       throw err;
     }
   }
+  joinBundleCache = null;
   return null;
 }
 
@@ -80,13 +288,25 @@ function sendText(
   res: ServerResponse,
   statusCode: number,
   contentType: string,
-  body: string
+  body: string,
+  extraHeaders?: Record<string, string>,
+  isHead = false
 ): void {
   res.statusCode = statusCode;
   res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-cache');
+  if (extraHeaders) {
+    for (const [name, value] of Object.entries(extraHeaders)) {
+      res.setHeader(name, value);
+    }
+  }
   res.setHeader('Content-Length', Buffer.byteLength(body));
-  res.end(body);
+  if (isHead) {
+    res.end();
+  } else {
+    res.end(body);
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -107,6 +327,19 @@ async function readJsonBody(
   req: IncomingMessage,
   maxBytes: number
 ): Promise<unknown> {
+  const contentLengthHeader = req.headers['content-length'];
+  if (contentLengthHeader !== undefined) {
+    const rawLength = Array.isArray(contentLengthHeader)
+      ? contentLengthHeader[0]
+      : contentLengthHeader;
+    if (typeof rawLength === 'string' && rawLength.trim().length > 0) {
+      const declaredLength = Number(rawLength.trim());
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        throw new HttpError(413, `Request body exceeds maximum size of ${maxBytes} bytes`);
+      }
+    }
+  }
+
   const chunks: Buffer[] = [];
   let total = 0;
 
@@ -139,7 +372,8 @@ function sendJson(
   const payload = JSON.stringify(body);
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
   res.setHeader('Content-Length', Buffer.byteLength(payload));
   res.end(payload);
 }
@@ -192,7 +426,169 @@ function isConflictError(err: unknown): boolean {
   if (!(err instanceof Error)) {
     return false;
   }
-  return /lease|conflict|token|mismatch|expired|not leased|already/i.test(err.message);
+  return /lease|conflict|token|mismatch|expired|not leased|already|UNIQUE constraint failed|PRIMARY KEY/i.test(
+    err.message
+  );
+}
+
+function parseOptionalNumber(
+  searchParams: URLSearchParams,
+  name: string
+): number | undefined {
+  const raw = searchParams.get(name);
+  if (raw === null || raw.trim() === '') {
+    return undefined;
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    throw new HttpError(400, `Query parameter "${name}" must be a finite number`);
+  }
+  return num;
+}
+
+function validateDiagnosticInput(body: unknown): DiagnosticEventInput {
+  if (!isRecord(body)) {
+    throw new HttpError(400, 'Request body must be an object');
+  }
+
+  if (typeof body.source !== 'string' || body.source.trim().length === 0) {
+    throw new HttpError(400, 'Diagnostic field "source" must be a non-empty string');
+  }
+  const source = body.source.trim().toLowerCase();
+  if (!ALLOWED_DIAGNOSTIC_SOURCES.has(source)) {
+    throw new HttpError(
+      400,
+      `Diagnostic field "source" must be one of: ${Array.from(ALLOWED_DIAGNOSTIC_SOURCES).join(', ')}`
+    );
+  }
+
+  if (typeof body.level !== 'string' || body.level.trim().length === 0) {
+    throw new HttpError(400, 'Diagnostic field "level" must be a non-empty string');
+  }
+  const level = body.level.trim().toLowerCase();
+  if (!ALLOWED_DIAGNOSTIC_LEVELS.has(level)) {
+    throw new HttpError(
+      400,
+      `Diagnostic field "level" must be one of: ${Array.from(ALLOWED_DIAGNOSTIC_LEVELS).join(', ')}`
+    );
+  }
+
+  if (typeof body.category !== 'string' || body.category.trim().length === 0) {
+    throw new HttpError(400, 'Diagnostic field "category" must be a non-empty string');
+  }
+  const category = body.category.trim();
+  if (category.length > MAX_DIAGNOSTIC_CATEGORY_LEN) {
+    throw new HttpError(
+      400,
+      `Diagnostic field "category" must be <= ${MAX_DIAGNOSTIC_CATEGORY_LEN} characters`
+    );
+  }
+
+  if (typeof body.message !== 'string' || body.message.trim().length === 0) {
+    throw new HttpError(400, 'Diagnostic field "message" must be a non-empty string');
+  }
+  const message = body.message.trim();
+  if (message.length > MAX_DIAGNOSTIC_MESSAGE_LEN) {
+    throw new HttpError(
+      400,
+      `Diagnostic field "message" must be <= ${MAX_DIAGNOSTIC_MESSAGE_LEN} characters`
+    );
+  }
+
+  const optionalString = (field: string): string | undefined => {
+    const value = body[field];
+    if (value === undefined || value === null) {
+      return undefined;
+    }
+    if (typeof value !== 'string') {
+      throw new HttpError(400, `Diagnostic field "${field}" must be a string`);
+    }
+    return value.length > 0 ? value : undefined;
+  };
+
+  const stack = optionalString('stack');
+  if (stack !== undefined && stack.length > MAX_DIAGNOSTIC_STACK_LEN) {
+    throw new HttpError(
+      400,
+      `Diagnostic field "stack" must be <= ${MAX_DIAGNOSTIC_STACK_LEN} characters`
+    );
+  }
+  const workerId = optionalString('workerId')?.trim() || undefined;
+  const taskId = optionalString('taskId')?.trim() || undefined;
+  const jobId = optionalString('jobId')?.trim() || undefined;
+
+  let context: Record<string, unknown> | undefined;
+  if (body.context !== undefined && body.context !== null) {
+    if (!isRecord(body.context)) {
+      throw new HttpError(400, 'Diagnostic field "context" must be an object');
+    }
+    let serializedContext: string;
+    try {
+      serializedContext = JSON.stringify(body.context);
+    } catch {
+      throw new HttpError(400, 'Diagnostic field "context" must be JSON-serializable');
+    }
+    if (serializedContext.length > MAX_DIAGNOSTIC_CONTEXT_LEN) {
+      throw new HttpError(
+        400,
+        `Diagnostic field "context" serialized length must be <= ${MAX_DIAGNOSTIC_CONTEXT_LEN} characters`
+      );
+    }
+    context = body.context;
+  }
+
+  let timestamp: number | undefined;
+  if (body.timestamp !== undefined && body.timestamp !== null) {
+    if (
+      typeof body.timestamp !== 'number' ||
+      !Number.isFinite(body.timestamp) ||
+      body.timestamp < 0
+    ) {
+      throw new HttpError(
+        400,
+        'Diagnostic field "timestamp" must be a non-negative finite number'
+      );
+    }
+    timestamp = Math.floor(body.timestamp);
+  }
+
+  return {
+    source,
+    level,
+    category,
+    message,
+    ...(stack !== undefined ? { stack } : {}),
+    ...(workerId !== undefined ? { workerId } : {}),
+    ...(taskId !== undefined ? { taskId } : {}),
+    ...(jobId !== undefined ? { jobId } : {}),
+    ...(context !== undefined ? { context } : {}),
+    ...(timestamp !== undefined ? { timestamp } : {})
+  };
+}
+
+function recordHttp5xxDiagnostic(
+  store: GridStore,
+  req: IncomingMessage,
+  statusCode: number,
+  message: string,
+  stack?: string
+): void {
+  try {
+    store.recordDiagnostic({
+      source: 'coordinator',
+      level: 'error',
+      category: 'http_5xx',
+      message,
+      ...(stack !== undefined ? { stack } : {}),
+      context: {
+        statusCode,
+        method: req.method ?? 'GET',
+        url: req.url ?? '/'
+      }
+    });
+  } catch {
+    // Never let diagnostic logging mask the HTTP error response.
+  }
 }
 
 /**
@@ -210,16 +606,84 @@ export function createCoordinatorServer(
     reaperIntervalMs = DEFAULT_REAPER_INTERVAL_MS,
     crossOriginIsolation = false,
     sseKeepaliveMs = 15_000,
-    maxBodyBytes = DEFAULT_MAX_BODY_BYTES
+    maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+    sseMaxClients,
+    sseMaxBufferedBytes,
+    trustProxy = false,
+    tls
   } = opts;
 
-  const broker = new SseBroker({ keepaliveIntervalMs: sseKeepaliveMs });
+  const broker = new SseBroker({
+    keepaliveIntervalMs: sseKeepaliveMs,
+    ...(sseMaxClients !== undefined ? { maxClients: sseMaxClients } : {}),
+    ...(sseMaxBufferedBytes !== undefined ? { maxBufferedBytes: sseMaxBufferedBytes } : {})
+  });
   const startedAt = Date.now();
+  const fallbackBuildVersion = `0.1.0-nobuild-${startedAt}`;
+  let buildVersionCache: {
+    path: string;
+    mtimeMs: number;
+    size: number;
+    version: string;
+  } | null = null;
   let currentUrl = '';
+  let currentHttpsUrl = '';
+  let currentHttpsPort: number | undefined;
+  let httpsServer: https.Server | undefined;
   let reaperTimer: NodeJS.Timeout | undefined;
+  let starting = false;
+  let stopping = false;
+  let stopGeneration = 0;
+
+  const getBuildVersion = async (): Promise<string> => {
+    if (!uiDistDir) {
+      return fallbackBuildVersion;
+    }
+    const indexPath = path.join(uiDistDir, 'index.html');
+    try {
+      const info = await stat(indexPath);
+      if (!info.isFile()) {
+        buildVersionCache = null;
+        return fallbackBuildVersion;
+      }
+      if (
+        buildVersionCache &&
+        buildVersionCache.path === indexPath &&
+        buildVersionCache.mtimeMs === info.mtimeMs &&
+        buildVersionCache.size === info.size
+      ) {
+        return buildVersionCache.version;
+      }
+      const content = await readFile(indexPath);
+      const hash = createHash('sha256').update(content).digest('hex').slice(0, 16);
+      const version = `0.1.0-${hash}`;
+      buildVersionCache = {
+        path: indexPath,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        version
+      };
+      return version;
+    } catch {
+      buildVersionCache = null;
+      return fallbackBuildVersion;
+    }
+  };
+
+  const requestHttpsUrl = (req: IncomingMessage): string | undefined => {
+    if (!httpsServer || currentHttpsPort === undefined) {
+      return undefined;
+    }
+    const rawHost = typeof req.headers.host === 'string' ? req.headers.host : '';
+    const hostname = extractRequestHostname(rawHost);
+    if (!hostname) {
+      return currentHttpsUrl || undefined;
+    }
+    return `https://${hostname}:${currentHttpsPort}`;
+  };
 
   const emit = (event: GridEvent): void => {
-    broker.broadcast(event);
+    broker.broadcast(sanitizeEventForPublic(event));
   };
 
   const handleRequest = async (
@@ -237,44 +701,47 @@ export function createCoordinatorServer(
     const rawUrl = req.url ?? '/';
     const qIdx = rawUrl.indexOf('?');
     const rawPathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
-    const parsedUrl = new URL(rawUrl, 'http://localhost');
-    const pathname = rawPathname;
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl, 'http://localhost');
+    } catch {
+      throw new HttpError(400, 'Malformed request URL');
+    }
+    const pathname = parsedUrl.pathname;
 
     // ------------------------------------------------------------------
     // API Routes
     // ------------------------------------------------------------------
     if (pathname === '/api/health' && method === 'GET') {
       const now = Date.now();
+      const httpsUrl = requestHttpsUrl(req);
+      const buildVersion = await getBuildVersion();
       sendJson(res, 200, {
         ok: true,
+        buildVersion,
         uptimeMs: now - startedAt,
-        now
+        now,
+        ...(httpsUrl ? { httpsUrl } : {})
       });
       return;
     }
 
     if (pathname === '/api/snapshot' && method === 'GET') {
-      sendJson(res, 200, store.getSnapshot());
+      const httpsUrl = requestHttpsUrl(req);
+      const buildVersion = await getBuildVersion();
+      sendJson(res, 200, {
+        ...sanitizeSnapshotForPublic(store.getSnapshot()),
+        buildVersion,
+        ...(httpsUrl ? { httpsUrl } : {})
+      });
       return;
     }
 
     if (pathname === '/api/metrics' && method === 'GET') {
-      const parseOptionalNumber = (name: string): number | undefined => {
-        const raw = parsedUrl.searchParams.get(name);
-        if (raw === null || raw.trim() === '') {
-          return undefined;
-        }
-        const num = Number(raw);
-        if (!Number.isFinite(num)) {
-          throw new HttpError(400, `Query parameter "${name}" must be a finite number`);
-        }
-        return num;
-      };
-
-      const since = parseOptionalNumber('since');
-      const until = parseOptionalNumber('until');
-      const bucketMs = parseOptionalNumber('bucketMs');
-      const limit = parseOptionalNumber('limit');
+      const since = parseOptionalNumber(parsedUrl.searchParams, 'since');
+      const until = parseOptionalNumber(parsedUrl.searchParams, 'until');
+      const bucketMs = parseOptionalNumber(parsedUrl.searchParams, 'bucketMs');
+      const limit = parseOptionalNumber(parsedUrl.searchParams, 'limit');
 
       if (bucketMs !== undefined && bucketMs <= 0) {
         throw new HttpError(400, 'Query parameter "bucketMs" must be greater than 0');
@@ -309,13 +776,103 @@ export function createCoordinatorServer(
       return;
     }
 
+    if (pathname === '/api/diagnostics' && method === 'POST') {
+      const body = await readJsonBody(req, maxBodyBytes);
+      const input = validateDiagnosticInput(body);
+      const event = store.recordDiagnostic(input);
+      sendJson(res, 201, { ok: true, event });
+      return;
+    }
+
+    if (pathname === '/api/diagnostics' && method === 'GET') {
+      const since = parseOptionalNumber(parsedUrl.searchParams, 'since');
+      const limit = parseOptionalNumber(parsedUrl.searchParams, 'limit');
+      if (limit !== undefined && limit < 0) {
+        throw new HttpError(400, 'Query parameter "limit" must be non-negative');
+      }
+
+      const rawSource = parsedUrl.searchParams.get('source');
+      const source =
+        rawSource !== null && rawSource.trim() !== ''
+          ? rawSource.trim().toLowerCase()
+          : undefined;
+      const rawLevel = parsedUrl.searchParams.get('level');
+      const level =
+        rawLevel !== null && rawLevel.trim() !== ''
+          ? rawLevel.trim().toLowerCase()
+          : undefined;
+      const rawCategory = parsedUrl.searchParams.get('category');
+      const category =
+        rawCategory !== null && rawCategory.trim() !== ''
+          ? rawCategory.trim()
+          : undefined;
+      const rawWorkerId = parsedUrl.searchParams.get('workerId');
+      const workerId =
+        rawWorkerId !== null && rawWorkerId.trim() !== ''
+          ? rawWorkerId.trim()
+          : undefined;
+
+      const events = store.listDiagnostics({
+        ...(source !== undefined ? { source } : {}),
+        ...(level !== undefined ? { level } : {}),
+        ...(category !== undefined ? { category } : {}),
+        ...(workerId !== undefined ? { workerId } : {}),
+        ...(since !== undefined ? { since } : {}),
+        ...(limit !== undefined ? { limit } : {})
+      });
+      sendJson(res, 200, { events });
+      return;
+    }
+
     if (pathname === '/api/events' && method === 'GET') {
-      broker.addClient(res, store.getSnapshot());
+      if (broker.clientCount >= broker.maxClientCount || !broker.canAcceptClient()) {
+        throw new HttpError(503, 'Too many SSE clients');
+      }
+      const httpsUrl = requestHttpsUrl(req);
+      const buildVersion = await getBuildVersion();
+      const snapshot: ClusterSnapshot = {
+        ...sanitizeSnapshotForPublic(store.getSnapshot()),
+        buildVersion,
+        ...(httpsUrl ? { httpsUrl } : {})
+      };
+      const added = broker.addClient(res, snapshot);
+      if (!added && !res.headersSent && !res.writableEnded && !res.destroyed) {
+        throw new HttpError(503, 'Too many SSE clients');
+      }
+      return;
+    }
+
+    if (pathname === '/api/workers/reload' && method === 'POST') {
+      const body = await readJsonBody(req, maxBodyBytes);
+      const reloadRes = validateWorkerReloadRequest(body);
+      if (!reloadRes.ok) {
+        throw new HttpError(400, reloadRes.error);
+      }
+      const { workerId, reason } = reloadRes.value;
+      const buildVersion = await getBuildVersion();
+      const now = Date.now();
+      emit({
+        type: 'worker.reload',
+        timestamp: now,
+        data: {
+          ...(workerId ? { workerId } : {}),
+          ...(reason ? { reason } : {}),
+          buildVersion
+        }
+      });
+      const response: WorkerReloadResponse = {
+        ok: true,
+        ...(workerId ? { workerId } : {}),
+        ...(reason ? { reason } : {}),
+        buildVersion,
+        deliveredAt: now
+      };
+      sendJson(res, 200, response);
       return;
     }
 
     if (pathname === '/api/workers' && method === 'GET') {
-      sendJson(res, 200, { workers: store.listWorkers() });
+      sendJson(res, 200, { workers: store.listWorkers().map(sanitizeWorkerForPublic) });
       return;
     }
 
@@ -345,18 +902,41 @@ export function createCoordinatorServer(
             ? headerUa
             : undefined;
 
-      const worker = store.registerWorker({
-        id,
-        name,
-        capabilities: capsRes.value,
-        userAgent
-      });
+      const worker = sanitizeWorkerForPublic(
+        store.registerWorker({
+          id,
+          name,
+          capabilities: capsRes.value,
+          userAgent
+        })
+      );
       emit({
         type: 'worker.registered',
         timestamp: Date.now(),
         data: worker
       });
       sendJson(res, 200, worker);
+      return;
+    }
+
+    const workerTelemetryMatch = /^\/api\/workers\/([^/]+)\/telemetry$/.exec(pathname);
+    if (workerTelemetryMatch && method === 'GET') {
+      const workerId = decodeSegment(workerTelemetryMatch[1]);
+      if (!store.getWorker(workerId)) {
+        throw new HttpError(404, `Worker "${workerId}" not found`);
+      }
+
+      const since = parseOptionalNumber(parsedUrl.searchParams, 'since');
+      const limit = parseOptionalNumber(parsedUrl.searchParams, 'limit');
+      if (limit !== undefined && limit < 0) {
+        throw new HttpError(400, 'Query parameter "limit" must be non-negative');
+      }
+
+      const samples = store.getWorkerTelemetry(workerId, {
+        ...(since !== undefined ? { since } : {}),
+        ...(limit !== undefined ? { limit } : {})
+      });
+      sendJson(res, 200, { workerId, samples });
       return;
     }
 
@@ -382,6 +962,24 @@ export function createCoordinatorServer(
           capabilities = capsRes.value;
         }
 
+        let telemetry = undefined;
+        if (body.telemetry !== undefined) {
+          const telRes = validateRunnerTelemetry(body.telemetry);
+          if (!telRes.ok) {
+            throw new HttpError(400, telRes.error);
+          }
+          telemetry = telRes.value;
+        }
+
+        let goal = undefined;
+        if (body.goal !== undefined) {
+          const goalRes = validateTaskGoalTelemetry(body.goal);
+          if (!goalRes.ok) {
+            throw new HttpError(400, goalRes.error);
+          }
+          goal = goalRes.value;
+        }
+
         let leaseToken =
           typeof body.leaseToken === 'string' && body.leaseToken.trim().length > 0
             ? body.leaseToken.trim()
@@ -391,7 +989,7 @@ export function createCoordinatorServer(
           typeof body.progressMessage === 'string' ? body.progressMessage : undefined;
 
         if (isRecord(body.progress)) {
-          const progRes = validateProgressUpdate({ workerId, ...body.progress });
+          const progRes = validateProgressUpdate({ ...body.progress, workerId });
           if (!progRes.ok) {
             throw new HttpError(400, progRes.error);
           }
@@ -414,20 +1012,23 @@ export function createCoordinatorServer(
           capabilities,
           leaseToken,
           progress: progressValue,
-          progressMessage
+          progressMessage,
+          ...(telemetry !== undefined ? { telemetry } : {}),
+          ...(goal !== undefined ? { goal } : {})
         });
         if (!hbResult) {
           throw new HttpError(404, `Worker "${workerId}" not found`);
         }
 
-        const { worker, leaseExpiresAt, taskId: renewedTaskId } = hbResult;
+        const { worker: rawWorker, leaseExpiresAt, taskId: renewedTaskId } = hbResult;
+        const worker = sanitizeWorkerForPublic(rawWorker);
         const now = Date.now();
-        const progressTaskId = renewedTaskId ?? worker.activeTaskId;
+        const telemetryTaskId = renewedTaskId ?? worker.activeTaskId;
         if (
           (progressValue !== undefined || progressMessage !== undefined) &&
-          progressTaskId
+          renewedTaskId !== undefined
         ) {
-          const task = store.getTask(progressTaskId);
+          const task = store.getTask(renewedTaskId);
           if (task) {
             emit({
               type: 'task.progress',
@@ -444,6 +1045,18 @@ export function createCoordinatorServer(
             });
           }
         }
+        if (telemetry !== undefined) {
+          emit({
+            type: 'worker.telemetry',
+            timestamp: now,
+            data: {
+              workerId,
+              telemetry,
+              ...(goal !== undefined ? { goal } : {}),
+              ...(telemetryTaskId !== undefined ? { activeTaskId: telemetryTaskId } : {})
+            }
+          });
+        }
         emit({
           type: 'worker.updated',
           timestamp: now,
@@ -458,16 +1071,14 @@ export function createCoordinatorServer(
       }
 
       if (action === 'offline') {
-        const offlineWorker = store.setWorkerOffline(workerId);
-        if (!offlineWorker) {
+        const offResult = store.setWorkerOfflineWithEvents(workerId);
+        if (!offResult) {
           throw new HttpError(404, `Worker "${workerId}" not found`);
         }
-        const now = Date.now();
-        emit({
-          type: 'worker.offline',
-          timestamp: now,
-          data: { workerId }
-        });
+        const offlineWorker = sanitizeWorkerForPublic(offResult.worker);
+        for (const ev of offResult.events) {
+          emit(ev);
+        }
         sendJson(res, 200, { ok: true, workerId, worker: offlineWorker });
         return;
       }
@@ -478,7 +1089,16 @@ export function createCoordinatorServer(
         }
         const body = await readJsonBody(req, maxBodyBytes);
         const allowConcurrent = isRecord(body) && body.allowConcurrent === true;
-        const lease = store.claimTask(workerId, { allowConcurrent });
+        const preferredTaskId =
+          isRecord(body) &&
+          typeof body.preferredTaskId === 'string' &&
+          body.preferredTaskId.trim().length > 0
+            ? body.preferredTaskId.trim()
+            : undefined;
+        const lease = store.claimTask(workerId, {
+          allowConcurrent,
+          ...(preferredTaskId !== undefined ? { preferredTaskId } : {})
+        });
         if (!lease) {
           sendNoContent(res);
           return;
@@ -496,27 +1116,106 @@ export function createCoordinatorServer(
         });
         const updatedWorker = store.getWorker(workerId);
         if (updatedWorker) {
-          emit({ type: 'worker.updated', timestamp: now, data: updatedWorker });
+          emit({
+            type: 'worker.updated',
+            timestamp: now,
+            data: sanitizeWorkerForPublic(updatedWorker)
+          });
         }
         const updatedJob = store.getJob(lease.task.jobId);
         if (updatedJob) {
           emit({ type: 'job.updated', timestamp: now, data: updatedJob });
         }
-        sendJson(res, 200, { lease });
+        sendJson(res, 200, {
+          lease: {
+            ...lease,
+            task: sanitizeTaskForPublic(lease.task)
+          }
+        });
         return;
       }
     }
 
-    const taskMatch = /^\/api\/tasks\/([^/]+)\/(complete|fail)$/.exec(pathname);
+    const taskMatch = /^\/api\/tasks\/([^/]+)\/(complete|fail|checkpoint)$/.exec(pathname);
     if (taskMatch && method === 'POST') {
       const taskId = decodeSegment(taskMatch[1]);
       const action = taskMatch[2];
       const body = await readJsonBody(req, maxBodyBytes);
 
+      if (action === 'checkpoint') {
+        const ckptRes = validateCheckpointSubmission(body);
+        if (!ckptRes.ok) {
+          throw new HttpError(400, ckptRes.error);
+        }
+        const existingTask = store.getTask(taskId);
+        if (!existingTask) {
+          throw new HttpError(404, `Task "${taskId}" not found`);
+        }
+        if (
+          existingTask.status !== 'leased' ||
+          existingTask.workerId !== ckptRes.value.workerId ||
+          existingTask.leaseToken !== ckptRes.value.leaseToken
+        ) {
+          throw new HttpError(409, `Unable to checkpoint task "${taskId}" (invalid lease or state)`);
+        }
+        const prevWorkerStatus = store.getWorker(ckptRes.value.workerId)?.status;
+        const saved = store.saveCheckpoint(taskId, ckptRes.value);
+        if (!saved) {
+          throw new HttpError(
+            409,
+            `Unable to checkpoint task "${taskId}" (invalid lease, state, or stale checkpoint sequence)`
+          );
+        }
+        const now = Date.now();
+        if (prevWorkerStatus !== 'busy') {
+          const updatedWorker = store.getWorker(ckptRes.value.workerId);
+          if (updatedWorker) {
+            emit({
+              type: 'worker.updated',
+              timestamp: now,
+              data: sanitizeWorkerForPublic(updatedWorker)
+            });
+          }
+        }
+        emit({
+          type: 'task.checkpointed',
+          timestamp: now,
+          data: {
+            taskId: saved.task.id,
+            jobId: saved.task.jobId,
+            workerId: ckptRes.value.workerId,
+            seq: saved.checkpoint.seq,
+            progress: saved.checkpoint.progress,
+            ...(saved.checkpoint.unitsDone !== undefined
+              ? { unitsDone: saved.checkpoint.unitsDone }
+              : {}),
+            ...(saved.checkpoint.unitsTotal !== undefined
+              ? { unitsTotal: saved.checkpoint.unitsTotal }
+              : {}),
+            ...(saved.checkpoint.stage !== undefined
+              ? { stage: saved.checkpoint.stage }
+              : {})
+          }
+        });
+        sendJson(res, 200, {
+          ok: true,
+          task: sanitizeTaskForPublic(saved.task),
+          checkpoint: saved.checkpoint,
+          leaseExpiresAt: saved.leaseExpiresAt
+        });
+        return;
+      }
+
       if (action === 'complete') {
         const subRes = validateTaskSubmission(body);
         if (!subRes.ok) {
           throw new HttpError(400, subRes.error);
+        }
+        if (subRes.value.taskId !== undefined && subRes.value.taskId !== taskId) {
+          throw new HttpError(
+            400,
+            `Task ID mismatch: URL "${taskId}" does not match body "${subRes.value.taskId}"`
+          );
         }
         const existingTask = store.getTask(taskId);
         if (!existingTask) {
@@ -546,13 +1245,17 @@ export function createCoordinatorServer(
         });
         const updatedWorker = store.getWorker(subRes.value.workerId);
         if (updatedWorker) {
-          emit({ type: 'worker.updated', timestamp: now, data: updatedWorker });
+          emit({
+            type: 'worker.updated',
+            timestamp: now,
+            data: sanitizeWorkerForPublic(updatedWorker)
+          });
         }
         const updatedJob = store.getJob(task.jobId);
         if (updatedJob) {
           emit({ type: 'job.updated', timestamp: now, data: updatedJob });
         }
-        sendJson(res, 200, { ok: true, task, job: updatedJob });
+        sendJson(res, 200, { ok: true, task: sanitizeTaskForPublic(task), job: updatedJob });
         return;
       }
 
@@ -560,6 +1263,12 @@ export function createCoordinatorServer(
         const failRes = validateTaskFailure(body);
         if (!failRes.ok) {
           throw new HttpError(400, failRes.error);
+        }
+        if (failRes.value.taskId !== undefined && failRes.value.taskId !== taskId) {
+          throw new HttpError(
+            400,
+            `Task ID mismatch: URL "${taskId}" does not match body "${failRes.value.taskId}"`
+          );
         }
         const existingTask = store.getTask(taskId);
         if (!existingTask) {
@@ -602,13 +1311,22 @@ export function createCoordinatorServer(
         }
         const updatedWorker = store.getWorker(failRes.value.workerId);
         if (updatedWorker) {
-          emit({ type: 'worker.updated', timestamp: now, data: updatedWorker });
+          emit({
+            type: 'worker.updated',
+            timestamp: now,
+            data: sanitizeWorkerForPublic(updatedWorker)
+          });
         }
         const updatedJob = store.getJob(task.jobId);
         if (updatedJob) {
           emit({ type: 'job.updated', timestamp: now, data: updatedJob });
         }
-        sendJson(res, 200, { ok: true, task, job: updatedJob, requeued });
+        sendJson(res, 200, {
+          ok: true,
+          task: sanitizeTaskForPublic(task),
+          job: updatedJob,
+          requeued
+        });
         return;
       }
     }
@@ -630,7 +1348,10 @@ export function createCoordinatorServer(
         timestamp: Date.now(),
         data: created.job
       });
-      sendJson(res, 201, created);
+      sendJson(res, 201, {
+        job: created.job,
+        tasks: created.tasks.map(sanitizeTaskForPublic)
+      });
       return;
     }
 
@@ -662,7 +1383,8 @@ export function createCoordinatorServer(
         const payload = lines.length > 0 ? lines + '\n' : '';
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
         res.setHeader('Content-Length', Buffer.byteLength(payload));
         res.end(payload);
         return;
@@ -679,26 +1401,14 @@ export function createCoordinatorServer(
     const jobCancelMatch = /^\/api\/jobs\/([^/]+)\/cancel$/.exec(pathname);
     if (jobCancelMatch && method === 'POST') {
       const jobId = decodeSegment(jobCancelMatch[1]);
-      const cancelled = store.cancelJob(jobId);
-      if (!cancelled) {
+      const cancelResult = store.cancelJobWithEvents(jobId);
+      if (!cancelResult) {
         throw new HttpError(404, `Job "${jobId}" not found`);
       }
-      const now = Date.now();
-      emit({
-        type: 'job.updated',
-        timestamp: now,
-        data: cancelled
-      });
-      for (const task of store.listJobTasks(jobId)) {
-        if (task.status === 'cancelled') {
-          emit({
-            type: 'task.cancelled',
-            timestamp: now,
-            data: { taskId: task.id, jobId }
-          });
-        }
+      for (const ev of cancelResult.events) {
+        emit(ev);
       }
-      sendJson(res, 200, { ok: true, job: cancelled });
+      sendJson(res, 200, { ok: true, job: cancelResult.job });
       return;
     }
 
@@ -709,7 +1419,7 @@ export function createCoordinatorServer(
       if (!job) {
         throw new HttpError(404, `Job "${jobId}" not found`);
       }
-      const tasks = store.listJobTasks(jobId);
+      const tasks = store.listJobTasks(jobId).map(sanitizeTaskForPublic);
       sendJson(res, 200, { job, tasks });
       return;
     }
@@ -721,15 +1431,17 @@ export function createCoordinatorServer(
     // ------------------------------------------------------------------
     // Static Assets (/assets/*)
     // ------------------------------------------------------------------
-    if (pathname === '/assets' || pathname.startsWith('/assets/')) {
+    if (rawPathname === '/assets' || rawPathname.startsWith('/assets/')) {
       if (method !== 'GET' && method !== 'HEAD') {
         throw new HttpError(405, 'Method Not Allowed');
       }
       if (!assetsDir) {
         throw new HttpError(404, 'Asset server is not configured');
       }
-      const relPath = pathname.slice('/assets'.length);
-      const outcome = await serveStaticFile(req, res, assetsDir, relPath);
+      const relPath = rawPathname.slice('/assets'.length);
+      const outcome = await serveStaticFile(req, res, assetsDir, relPath, {
+        sandboxActiveContent: true
+      });
       if (outcome === 'served') {
         return;
       }
@@ -745,13 +1457,13 @@ export function createCoordinatorServer(
     // ------------------------------------------------------------------
     // Zero-Clone Terminal Join Endpoints (/join.mjs, /join.sh, /join.ps1)
     // ------------------------------------------------------------------
-    if (pathname === '/join.mjs' && method === 'GET') {
+    if (pathname === '/join.mjs' && (method === 'GET' || method === 'HEAD')) {
       const bundle = await readJoinBundle();
       if (bundle === null) {
         sendJson(res, 503, { error: 'Join bundle not built. Run npm run build.' });
         return;
       }
-      const origin = requestOrigin(req);
+      const origin = requestOrigin(req, trustProxy, currentUrl);
       const inject = `globalThis.__TABGRID_DEFAULT_URL__ = ${JSON.stringify(origin)};\n`;
       let payload: string;
       if (bundle.startsWith('#!')) {
@@ -763,12 +1475,23 @@ export function createCoordinatorServer(
       } else {
         payload = `${inject}${bundle}`;
       }
-      sendText(res, 200, 'text/javascript; charset=utf-8', payload);
+      sendText(
+        res,
+        200,
+        'text/javascript; charset=utf-8',
+        payload,
+        {
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          Pragma: 'no-cache',
+          Vary: 'Host, X-Forwarded-Proto'
+        },
+        method === 'HEAD'
+      );
       return;
     }
 
-    if (pathname === '/join.sh' && method === 'GET') {
-      const origin = requestOrigin(req);
+    if (pathname === '/join.sh' && (method === 'GET' || method === 'HEAD')) {
+      const origin = requestOrigin(req, trustProxy, currentUrl);
       const script = [
         '#!/usr/bin/env sh',
         'set -eu',
@@ -776,15 +1499,26 @@ export function createCoordinatorServer(
         'TMP="$(mktemp "${TMPDIR:-/tmp}/tabgrid-join.XXXXXX.mjs")"',
         'trap \'rm -f "$TMP"\' EXIT INT TERM',
         `curl -fsSL "${origin}/join.mjs" -o "$TMP"`,
-        `exec node "$TMP" --url "${origin}" "$@"`,
+        `node "$TMP" --url "${origin}" "$@"`,
         ''
       ].join('\n');
-      sendText(res, 200, 'text/x-shellscript; charset=utf-8', script);
+      sendText(
+        res,
+        200,
+        'text/x-shellscript; charset=utf-8',
+        script,
+        {
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          Pragma: 'no-cache',
+          Vary: 'Host, X-Forwarded-Proto'
+        },
+        method === 'HEAD'
+      );
       return;
     }
 
-    if (pathname === '/join.ps1' && method === 'GET') {
-      const origin = requestOrigin(req);
+    if (pathname === '/join.ps1' && (method === 'GET' || method === 'HEAD')) {
+      const origin = requestOrigin(req, trustProxy, currentUrl);
       const script = [
         "$ErrorActionPreference = 'Stop'",
         'if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Error "Node.js (>=20) is required to run TabGrid worker."; exit 1 }',
@@ -797,7 +1531,18 @@ export function createCoordinatorServer(
         '}',
         ''
       ].join('\n');
-      sendText(res, 200, 'text/plain; charset=utf-8', script);
+      sendText(
+        res,
+        200,
+        'text/plain; charset=utf-8',
+        script,
+        {
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          Pragma: 'no-cache',
+          Vary: 'Host, X-Forwarded-Proto'
+        },
+        method === 'HEAD'
+      );
       return;
     }
 
@@ -808,8 +1553,37 @@ export function createCoordinatorServer(
       if (method !== 'GET' && method !== 'HEAD') {
         throw new HttpError(405, 'Method Not Allowed');
       }
-      const relPath = pathname === '/' ? 'index.html' : pathname;
-      const outcome = await serveStaticFile(req, res, uiDistDir, relPath);
+      const indexHtmlOptions: ServeStaticOptions = {
+        cacheControl: 'no-store, no-cache, must-revalidate, max-age=0',
+        extraHeaders: {
+          Pragma: 'no-cache',
+          Expires: '0'
+        },
+        disableValidators: true
+      };
+      const rawRelPath = rawPathname === '/' ? 'index.html' : rawPathname;
+      let decodedRelPath: string;
+      try {
+        decodedRelPath = decodeURIComponent(rawRelPath);
+      } catch {
+        throw new HttpError(400, 'Bad Request');
+      }
+      if (decodedRelPath.includes('\0') || decodedRelPath.includes('\\')) {
+        throw new HttpError(403, 'Forbidden');
+      }
+      const normalizedRel = path.posix.normalize(decodedRelPath).replace(/^\/+/, '');
+      if (normalizedRel === '..' || normalizedRel.startsWith('../')) {
+        throw new HttpError(403, 'Forbidden');
+      }
+      const isIndexHtml = normalizedRel.toLowerCase() === 'index.html';
+      const isHashedUiAsset = normalizedRel.startsWith('_ui/');
+      const staticOptions: ServeStaticOptions = isIndexHtml
+        ? indexHtmlOptions
+        : isHashedUiAsset
+          ? { cacheControl: 'public, max-age=31536000, immutable' }
+          : { cacheControl: 'no-cache, must-revalidate' };
+      const encodedNormalizedRel = normalizedRel.split('/').map(encodeURIComponent).join('/');
+      const outcome = await serveStaticFile(req, res, uiDistDir, encodedNormalizedRel, staticOptions);
       if (outcome === 'served') {
         return;
       }
@@ -820,18 +1594,18 @@ export function createCoordinatorServer(
         throw new HttpError(400, 'Bad Request');
       }
       // SPA fallback for client-side routes without a file extension.
-      const fallback = await serveStaticFile(req, res, uiDistDir, 'index.html', {
-        cacheControl: 'no-cache'
-      });
-      if (fallback === 'served') {
-        return;
+      if (!path.posix.basename(normalizedRel).includes('.')) {
+        const fallback = await serveStaticFile(req, res, uiDistDir, 'index.html', indexHtmlOptions);
+        if (fallback === 'served') {
+          return;
+        }
       }
     }
 
     throw new HttpError(404, 'Not Found');
   };
 
-  const server = http.createServer((req, res) => {
+  const requestListener = (req: IncomingMessage, res: ServerResponse): void => {
     void handleRequest(req, res).catch((err: unknown) => {
       if (res.headersSent) {
         if (!res.writableEnded && !res.destroyed) {
@@ -840,6 +1614,12 @@ export function createCoordinatorServer(
         return;
       }
       if (err instanceof HttpError) {
+        if (err.statusCode === 413) {
+          res.setHeader('Connection', 'close');
+        }
+        if (err.statusCode >= 500) {
+          recordHttp5xxDiagnostic(store, req, err.statusCode, err.message, err.stack);
+        }
         sendJson(res, err.statusCode, { error: err.message });
         return;
       }
@@ -852,57 +1632,19 @@ export function createCoordinatorServer(
         return;
       }
       const message = err instanceof Error ? err.message : 'Internal Server Error';
+      const stack = err instanceof Error ? err.stack : undefined;
+      recordHttp5xxDiagnostic(store, req, 500, message, stack);
       sendJson(res, 500, { error: message });
     });
-  });
+  };
+
+  const server = http.createServer(requestListener);
 
   const runReaper = (): void => {
     try {
-      const reaped = store.reapExpired();
-      const now = Date.now();
-      const affectedJobs = new Set<string>();
-      for (const taskId of reaped.expiredTasks) {
-        const task = store.getTask(taskId);
-        if (!task) {
-          continue;
-        }
-        affectedJobs.add(task.jobId);
-        if (task.status === 'pending') {
-          emit({
-            type: 'task.requeued',
-            timestamp: now,
-            data: {
-              taskId: task.id,
-              jobId: task.jobId,
-              reason: 'lease_expired'
-            }
-          });
-        } else if (task.status === 'failed') {
-          emit({
-            type: 'task.failed',
-            timestamp: now,
-            data: {
-              taskId: task.id,
-              jobId: task.jobId,
-              workerId: task.workerId,
-              error: task.error ?? 'Lease expired',
-              requeued: false
-            }
-          });
-        }
-      }
-      for (const workerId of reaped.offlineWorkers) {
-        emit({
-          type: 'worker.offline',
-          timestamp: now,
-          data: { workerId }
-        });
-      }
-      for (const jobId of affectedJobs) {
-        const job = store.getJob(jobId);
-        if (job) {
-          emit({ type: 'job.updated', timestamp: now, data: job });
-        }
+      const reaped = store.reapExpiredWithEvents();
+      for (const ev of reaped.events) {
+        emit(ev);
       }
     } catch {
       // Keep the reaper loop resilient across transient errors.
@@ -911,57 +1653,141 @@ export function createCoordinatorServer(
 
   return {
     server,
+    get httpsServer(): https.Server | undefined {
+      return httpsServer;
+    },
     broker,
     get url(): string {
       return currentUrl;
     },
-    start(port = 8765, host = '127.0.0.1'): Promise<string> {
-      return new Promise((resolve, reject) => {
-        const onError = (err: Error): void => {
-          reject(err);
-        };
-        server.once('error', onError);
-        server.listen(port, host, () => {
-          server.removeListener('error', onError);
-          const addr = server.address() as AddressInfo | string | null;
-          if (addr && typeof addr === 'object') {
-            const displayHost = addr.address === '0.0.0.0' || addr.address === '::'
-              ? '127.0.0.1'
-              : addr.address;
-            currentUrl = `http://${displayHost}:${addr.port}`;
-          } else {
-            currentUrl = `http://${host}:${port}`;
-          }
-          if (reaperIntervalMs > 0) {
-            reaperTimer = setInterval(runReaper, reaperIntervalMs);
-            reaperTimer.unref();
-          }
-          resolve(currentUrl);
-        });
-      });
+    get httpsUrl(): string | undefined {
+      return currentHttpsUrl || undefined;
     },
-    stop(): Promise<void> {
-      if (reaperTimer) {
-        clearInterval(reaperTimer);
-        reaperTimer = undefined;
+    async start(port = 8765, host = '127.0.0.1'): Promise<string> {
+      if (stopping) {
+        throw new Error('Coordinator server is stopping');
       }
-      broker.close();
-      return new Promise((resolve, reject) => {
-        if (!server.listening) {
-          resolve();
-          return;
-        }
-        server.close((err) => {
-          if (err) {
-            reject(err);
-          } else {
-            resolve();
+      if (starting || server.listening) {
+        throw new Error('Coordinator server is already running');
+      }
+      starting = true;
+      const startGen = stopGeneration;
+      try {
+        let tlsCert: string | Buffer | undefined;
+        let tlsKey: string | Buffer | undefined;
+        let httpsPort: number | undefined;
+        if (tls) {
+          tlsCert = tls.cert ?? (tls.certPath ? await readFile(tls.certPath) : undefined);
+          tlsKey = tls.key ?? (tls.keyPath ? await readFile(tls.keyPath) : undefined);
+          if (stopping || stopGeneration !== startGen) {
+            throw new Error('Coordinator server stopped during startup');
           }
-        });
-        if (typeof server.closeAllConnections === 'function') {
-          server.closeAllConnections();
+          if (!tlsCert || !tlsKey) {
+            throw new Error('TLS configuration requires both cert/certPath and key/keyPath');
+          }
+          httpsPort = tls.httpsPort ?? 8443;
         }
-      });
+
+        await new Promise<void>((resolve, reject) => {
+          const onError = (err: Error): void => {
+            reject(err);
+          };
+          server.once('error', onError);
+          server.listen(port, host, () => {
+            server.removeListener('error', onError);
+            currentUrl = formatListenUrl(
+              'http',
+              server.address() as AddressInfo | string | null,
+              host,
+              port
+            );
+            resolve();
+          });
+        });
+
+        if (stopping || stopGeneration !== startGen) {
+          currentUrl = '';
+          await closeNodeServer(server).catch(() => undefined);
+          throw new Error('Coordinator server stopped during startup');
+        }
+
+        if (tls && tlsCert && tlsKey && httpsPort !== undefined) {
+          let nextHttpsServer: https.Server | undefined;
+          try {
+            nextHttpsServer = https.createServer(
+              { cert: tlsCert, key: tlsKey },
+              requestListener
+            );
+            await new Promise<void>((resolve, reject) => {
+              const onError = (err: Error): void => {
+                reject(err);
+              };
+              nextHttpsServer!.once('error', onError);
+              nextHttpsServer!.listen(httpsPort, host, () => {
+                nextHttpsServer!.removeListener('error', onError);
+                const addr = nextHttpsServer!.address() as AddressInfo | string | null;
+                currentHttpsPort = addr && typeof addr === 'object' ? addr.port : httpsPort;
+                currentHttpsUrl = formatListenUrl(
+                  'https',
+                  addr,
+                  host,
+                  httpsPort!
+                );
+                resolve();
+              });
+            });
+            if (stopping || stopGeneration !== startGen) {
+              throw new Error('Coordinator server stopped during startup');
+            }
+            httpsServer = nextHttpsServer;
+          } catch (err) {
+            currentUrl = '';
+            currentHttpsUrl = '';
+            currentHttpsPort = undefined;
+            httpsServer = undefined;
+            const closes: Array<Promise<void>> = [closeNodeServer(server).catch(() => undefined)];
+            if (nextHttpsServer) {
+              closes.push(closeNodeServer(nextHttpsServer).catch(() => undefined));
+            }
+            await Promise.all(closes);
+            throw err;
+          }
+        }
+
+        if (reaperTimer) {
+          clearInterval(reaperTimer);
+          reaperTimer = undefined;
+        }
+        if (!stopping && stopGeneration === startGen && reaperIntervalMs > 0) {
+          reaperTimer = setInterval(runReaper, reaperIntervalMs);
+          reaperTimer.unref();
+        }
+        return currentUrl;
+      } finally {
+        starting = false;
+      }
+    },
+    async stop(): Promise<void> {
+      stopGeneration += 1;
+      stopping = true;
+      try {
+        if (reaperTimer) {
+          clearInterval(reaperTimer);
+          reaperTimer = undefined;
+        }
+        broker.close();
+        const closes: Array<Promise<void>> = [closeNodeServer(server)];
+        if (httpsServer) {
+          closes.push(closeNodeServer(httpsServer));
+        }
+        await Promise.all(closes);
+        httpsServer = undefined;
+        currentUrl = '';
+        currentHttpsUrl = '';
+        currentHttpsPort = undefined;
+      } finally {
+        stopping = false;
+      }
     }
   };
 }

@@ -1,4 +1,9 @@
-export { GridStore } from './store.js';
+export {
+  GridStore,
+  type DiagnosticEventInput,
+  type DiagnosticEventRecord,
+  type DiagnosticsQueryOptions
+} from './store.js';
 export {
   createCoordinatorServer,
   type CoordinatorServer,

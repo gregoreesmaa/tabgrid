@@ -2,7 +2,11 @@ import type {
   DeviceCapabilities,
   GridEvent,
   LeaseGrant,
+  RunnerPerformanceTelemetry,
+  TaskCheckpoint,
+  TaskCheckpointSubmission,
   TaskFailureSubmission,
+  TaskGoalTelemetry,
   TaskRecord,
   TaskResultSubmission,
   WorkerRecord
@@ -11,8 +15,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   GridClient,
   GridClientError,
+  SSE_EVENT_TYPES,
+  type ClaimTaskOptions,
   type HeartbeatBody,
-  type HeartbeatResponse
+  type HeartbeatResponse,
+  type HealthPingResponse,
+  type SaveCheckpointResponse
 } from '../src/client.js';
 import { ExecutorRegistry, type ExecutorContext, type TaskExecutor } from '../src/executors/index.js';
 import { VolunteerNode, type VolunteerState } from '../src/scheduler.js';
@@ -109,10 +117,12 @@ async function flushMicrotasks(count = 10): Promise<void> {
 
 interface MockClientHandle {
   client: GridClient;
+  pingHealth: ReturnType<typeof vi.fn>;
   register: ReturnType<typeof vi.fn>;
   heartbeat: ReturnType<typeof vi.fn>;
   setOffline: ReturnType<typeof vi.fn>;
   claimTask: ReturnType<typeof vi.fn>;
+  saveCheckpoint: ReturnType<typeof vi.fn>;
   completeTask: ReturnType<typeof vi.fn>;
   failTask: ReturnType<typeof vi.fn>;
   subscribeEvents: ReturnType<typeof vi.fn>;
@@ -130,6 +140,10 @@ function createMockClient(
   let sseStatusListener: ((connected: boolean) => void) | null = null;
   const unsubscribeSse = vi.fn();
 
+  const pingHealth = vi.fn(async (): Promise<HealthPingResponse> => {
+    return { ok: true, rttMs: 12 };
+  });
+
   const register = vi.fn(async (input: { id?: string; name?: string; capabilities: DeviceCapabilities }) => {
     worker = {
       ...makeWorker(input.id ?? 'w-1', input.capabilities),
@@ -143,19 +157,44 @@ function createMockClient(
       if (body?.capabilities) {
         worker = { ...worker, capabilities: body.capabilities };
       }
-      return { worker, leaseExpiresAt: 90_000 };
+      return { worker, leaseExpiresAt: 90_000, rttMs: 15 };
     }
   );
 
   const setOffline = vi.fn(async (_workerId: string) => {});
 
-  const claimTask = vi.fn(async (_workerId: string): Promise<LeaseGrant | null> => {
-    const next = claimQueue.shift();
-    if (typeof next === 'function') {
-      return next();
+  const claimTask = vi.fn(
+    async (_workerId: string, _opts?: ClaimTaskOptions): Promise<LeaseGrant | null> => {
+      const next = claimQueue.shift();
+      if (typeof next === 'function') {
+        return next();
+      }
+      return next ?? null;
     }
-    return next ?? null;
-  });
+  );
+
+  const saveCheckpoint = vi.fn(
+    async (taskId: string, sub: TaskCheckpointSubmission): Promise<SaveCheckpointResponse> => {
+      const checkpoint: TaskCheckpoint = {
+        taskId,
+        jobId: 'j-1',
+        seq: sub.seq,
+        progress: sub.progress,
+        state: sub.state,
+        ...(sub.unitsDone !== undefined ? { unitsDone: sub.unitsDone } : {}),
+        ...(sub.unitsTotal !== undefined ? { unitsTotal: sub.unitsTotal } : {}),
+        ...(sub.stage !== undefined ? { stage: sub.stage } : {}),
+        ...(sub.message !== undefined ? { message: sub.message } : {}),
+        savedAt: Date.now(),
+        workerId: sub.workerId
+      };
+      return {
+        task: makeTask({ id: taskId, progress: sub.progress, checkpoint }),
+        checkpoint,
+        leaseExpiresAt: 120_000
+      };
+    }
+  );
 
   const completeTask = vi.fn(async (sub: TaskResultSubmission): Promise<TaskRecord> => {
     return makeTask({ status: 'completed', result: sub.result, durationMs: sub.durationMs });
@@ -179,10 +218,12 @@ function createMockClient(
   );
 
   const client = {
+    pingHealth,
     register,
     heartbeat,
     setOffline,
     claimTask,
+    saveCheckpoint,
     completeTask,
     failTask,
     subscribeEvents,
@@ -191,10 +232,12 @@ function createMockClient(
 
   return {
     client,
+    pingHealth,
     register,
     heartbeat,
     setOffline,
     claimTask,
+    saveCheckpoint,
     completeTask,
     failTask,
     subscribeEvents,
@@ -333,6 +376,7 @@ describe('GridClient', () => {
     expect(hb.worker.id).toBe('w-9');
     expect(hb.leaseExpiresAt).toBe(12345);
     expect(requests[1]?.body).toEqual({
+      leaseToken: 'lease-xyz',
       progress: {
         workerId: 'w-9',
         leaseToken: 'lease-xyz',
@@ -362,45 +406,143 @@ describe('GridClient', () => {
     await expect(client.getSnapshot()).rejects.toBeInstanceOf(GridClientError);
   });
 
-  it('handles SSE named/unnamed events and automatically reconnects after CLOSED', () => {
-    const client = new GridClient('http://localhost:8765', {
-      eventSourceImpl: FakeEventSource as unknown as typeof EventSource,
-      sseReconnectBaseMs: 200,
-      sseReconnectMaxMs: 1_000
+  it('handles SSE named/unnamed events, removes dead task.queued, and reconnects with jitter', () => {
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5); // 0.5 + 0.5 * 0.5 = 0.75 => 150ms
+    try {
+      const client = new GridClient('http://localhost:8765', {
+        eventSourceImpl: FakeEventSource as unknown as typeof EventSource,
+        sseReconnectBaseMs: 200,
+        sseReconnectMaxMs: 1_000
+      });
+
+      const received: string[] = [];
+      const statuses: boolean[] = [];
+
+      const unsub = client.subscribeEvents(
+        (ev) => received.push(ev.type),
+        (connected) => statuses.push(connected)
+      );
+
+      expect(FakeEventSource.instances).toHaveLength(1);
+      const first = FakeEventSource.instances[0]!;
+      first.triggerOpen();
+      first.triggerMessage({ type: 'job.created', timestamp: 1, data: {} });
+      first.triggerNamed('task.requeued', { type: 'task.requeued', timestamp: 2, data: {} });
+      first.triggerNamed('task.queued', { type: 'task.queued', timestamp: 3, data: {} });
+
+      expect(statuses).toEqual([true]);
+      expect(received).toEqual(['job.created', 'task.requeued']);
+
+      first.triggerError(FakeEventSource.CLOSED);
+      expect(first.closed).toBe(true);
+      expect(statuses).toEqual([true, false]);
+
+      vi.advanceTimersByTime(149);
+      expect(FakeEventSource.instances).toHaveLength(1);
+
+      vi.advanceTimersByTime(1);
+      expect(FakeEventSource.instances).toHaveLength(2);
+      const second = FakeEventSource.instances[1]!;
+      second.triggerOpen();
+      expect(statuses).toEqual([true, false, true]);
+
+      unsub();
+      expect(second.closed).toBe(true);
+    } finally {
+      randomSpy.mockRestore();
+    }
+  });
+
+  it('normalizes undefined result to null, forwards leaseToken without progress, cleans leaseTaskIds on 4xx, and times out pingHealth', async () => {
+    const requests: Array<{ url: string; body: unknown; signal?: AbortSignal | null }> = [];
+    const task = makeTask({ id: 't-norm' });
+    const worker = makeWorker('w-norm');
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ url, body, signal: init?.signal });
+
+      if (url.endsWith('/api/workers/w-norm/claim')) {
+        return new Response(JSON.stringify({ lease: makeLease(task, 'tok-norm') }), { status: 200 });
+      }
+      if (url.endsWith('/api/workers/w-norm/heartbeat')) {
+        return new Response(JSON.stringify({ ok: true, worker }), { status: 200 });
+      }
+      if (url.endsWith('/api/tasks/t-norm/complete')) {
+        return new Response(JSON.stringify({ ok: true, task }), { status: 200 });
+      }
+      if (url.endsWith('/api/tasks/t-4xx/complete')) {
+        return new Response(JSON.stringify({ error: 'Conflict' }), { status: 409 });
+      }
+      if (url.endsWith('/api/tasks/complete')) {
+        return new Response(JSON.stringify({ ok: true, task }), { status: 200 });
+      }
+      if (url.endsWith('/api/health')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response('err', { status: 500 });
     });
 
-    const received: string[] = [];
-    const statuses: boolean[] = [];
+    const client = new GridClient('http://localhost:8765', {
+      fetchImpl: fetchMock as unknown as typeof fetch
+    });
 
-    const unsub = client.subscribeEvents(
-      (ev) => received.push(ev.type),
-      (connected) => statuses.push(connected)
+    await client.pingHealth(1234);
+    expect(requests[0]?.signal).toBeInstanceOf(AbortSignal);
+
+    await client.claimTask('w-norm');
+    await client.heartbeat('w-norm', { leaseToken: 'tok-norm' });
+    expect(requests[2]?.body).toEqual({ leaseToken: 'tok-norm' });
+
+    await client.completeTask({
+      workerId: 'w-norm',
+      leaseToken: 'tok-norm',
+      result: undefined
+    });
+    expect(requests[3]?.url).toBe('http://localhost:8765/api/tasks/t-norm/complete');
+    expect(requests[3]?.body).toEqual({
+      workerId: 'w-norm',
+      leaseToken: 'tok-norm',
+      result: null
+    });
+
+    // 4xx cleans up leaseTaskIds so subsequent call without taskId fails cleanly instead of posting to /api/tasks/complete.
+    const t4 = makeTask({ id: 't-4xx' });
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ lease: makeLease(t4, 'tok-4xx') }), { status: 200 })
     );
+    await client.claimTask('w-norm');
+    await expect(
+      client.completeTask({ workerId: 'w-norm', leaseToken: 'tok-4xx', result: 1 })
+    ).rejects.toBeInstanceOf(GridClientError);
+    await expect(
+      client.completeTask({ workerId: 'w-norm', leaseToken: 'tok-4xx', result: 1 })
+    ).rejects.toThrow(/without taskId/i);
 
-    expect(FakeEventSource.instances).toHaveLength(1);
-    const first = FakeEventSource.instances[0]!;
-    first.triggerOpen();
-    first.triggerMessage({ type: 'job.created', timestamp: 1, data: {} });
-    first.triggerNamed('task.queued', { type: 'task.queued', timestamp: 2, data: {} });
+    // Explicit releaseLeaseTracking clears mapping and failTask also rejects without taskId.
+    const tRel = makeTask({ id: 't-rel' });
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ lease: makeLease(tRel, 'tok-rel') }), { status: 200 })
+    );
+    await client.claimTask('w-norm');
+    client.releaseLeaseTracking('tok-rel');
+    await expect(
+      client.completeTask({ workerId: 'w-norm', leaseToken: 'tok-rel', result: 1 })
+    ).rejects.toThrow(/without taskId/i);
+    await expect(
+      client.failTask({ workerId: 'w-norm', leaseToken: 'tok-rel', error: 'boom' })
+    ).rejects.toThrow(/without taskId/i);
 
-    expect(statuses).toEqual([true]);
-    expect(received).toEqual(['job.created', 'task.queued']);
-
-    first.triggerError(FakeEventSource.CLOSED);
-    expect(first.closed).toBe(true);
-    expect(statuses).toEqual([true, false]);
-
-    vi.advanceTimersByTime(199);
-    expect(FakeEventSource.instances).toHaveLength(1);
-
-    vi.advanceTimersByTime(1);
-    expect(FakeEventSource.instances).toHaveLength(2);
-    const second = FakeEventSource.instances[1]!;
-    second.triggerOpen();
-    expect(statuses).toEqual([true, false, true]);
-
-    unsub();
-    expect(second.closed).toBe(true);
+    // progressMessage is forwarded even when progress is omitted.
+    await client.heartbeat('w-norm', {
+      leaseToken: 'tok-msg-only',
+      progressMessage: 'warming up'
+    });
+    expect(requests[requests.length - 1]?.body).toEqual({
+      leaseToken: 'tok-msg-only',
+      progressMessage: 'warming up'
+    });
   });
 });
 
@@ -468,6 +610,32 @@ describe('runTaskWithTimeout', () => {
 
     ac.abort(new Error('stop'));
     await expect(promise).rejects.toBeInstanceOf(TaskAbortedError);
+  });
+
+  it('caps setTimeout delay at 0x7fffffff for huge timeout values', async () => {
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const task = makeTask({ id: 'long-task' });
+    const ac = new AbortController();
+    const ctx: ExecutorContext = {
+      task,
+      capabilities: makeCapabilities(),
+      fetchAsset: async () => new ArrayBuffer(0),
+      reportProgress: () => {},
+      signal: ac.signal
+    };
+
+    try {
+      const result = await runTaskWithTimeout(
+        { execute: async () => 'ok' },
+        task,
+        ctx,
+        10_000_000_000
+      );
+      expect(result).toBe('ok');
+      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 0x7fffffff);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
   });
 });
 
@@ -561,12 +729,15 @@ describe('VolunteerNode', () => {
     taskDeferred.resolve({ answer: 42 });
     await flushMicrotasks();
 
-    expect(mock.completeTask).toHaveBeenCalledWith({
-      workerId: 'w-1',
-      leaseToken: 'tok-1',
-      result: { answer: 42 },
-      durationMs: 17_000
-    });
+    expect(mock.completeTask).toHaveBeenCalledWith(
+      {
+        workerId: 'w-1',
+        leaseToken: 'tok-1',
+        result: { answer: 42 },
+        durationMs: 17_000
+      },
+      't-1'
+    );
     expect(telemetry.getSnapshot().completed).toBe(1);
     expect(states).toContain('subscribing');
     expect(states).toContain('running');
@@ -634,12 +805,20 @@ describe('VolunteerNode', () => {
     await flushMicrotasks();
     expect(mock.claimTask).toHaveBeenCalledTimes(6);
 
-    // SSE task.queued also wakes immediately.
+    // SSE task.requeued wakes immediately; dead task.queued event is ignored.
     mock.emitEvent({
       type: 'task.queued',
       timestamp: Date.now(),
       data: {}
     } as unknown as GridEvent);
+    await flushMicrotasks();
+    expect(mock.claimTask).toHaveBeenCalledTimes(6);
+
+    mock.emitEvent({
+      type: 'task.requeued',
+      timestamp: Date.now(),
+      data: { taskId: 't-rq', jobId: 'j-9', reason: 'retry' }
+    });
     await flushMicrotasks();
     expect(mock.claimTask).toHaveBeenCalledTimes(7);
 
@@ -682,14 +861,16 @@ describe('VolunteerNode', () => {
         leaseToken: 'tok-t-timeout',
         retryable: true,
         error: expect.stringContaining('timed out')
-      })
+      }),
+      't-timeout'
     );
     expect(mock.completeTask).toHaveBeenCalledWith(
       expect.objectContaining({
         workerId: 'w-1',
         leaseToken: 'tok-t-ok',
         result: { recovered: true }
-      })
+      }),
+      't-ok'
     );
 
     await node.drainAndStop();
@@ -768,7 +949,8 @@ describe('VolunteerNode', () => {
         leaseToken: 'tok-t-b',
         error: 'bad payload',
         retryable: false
-      })
+      }),
+      't-b'
     );
     expect(node.getSnapshot().gpuActiveCount).toBe(1);
     expect(node.getSnapshot().cpuActiveCount).toBe(0);
@@ -780,7 +962,8 @@ describe('VolunteerNode', () => {
         workerId: 'w-1',
         leaseToken: 'tok-t-a',
         result: 'gpu-ok'
-      })
+      }),
+      't-a'
     );
 
     await node.stopNow();
@@ -834,7 +1017,8 @@ describe('VolunteerNode', () => {
       expect.objectContaining({
         leaseToken: 'tok-t-stop',
         retryable: true
-      })
+      }),
+      't-stop'
     );
     expect(mock.setOffline).toHaveBeenCalledWith('w-1');
   });
@@ -869,7 +1053,7 @@ describe('VolunteerNode', () => {
       listeners.get('beforeunload')!();
       expect(sendBeacon).toHaveBeenCalledWith(
         'http://localhost:8765/api/workers/w-1/offline',
-        expect.anything()
+        ''
       );
 
       await node.stopNow();
@@ -877,5 +1061,1285 @@ describe('VolunteerNode', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('sends performance telemetry, RTT, and goal progress on busy heartbeats every 5s', async () => {
+    const deferred = createDeferred<string>();
+    const task = makeTask({ id: 't-telem', key: 'telem-task', timeoutMs: 60_000 });
+    const mock = createMockClient([makeLease(task, 'tok-telem'), null]);
+
+    let nextRtt = 24;
+    mock.heartbeat.mockImplementation(async () => {
+      const rttMs = nextRtt;
+      nextRtt = 42;
+      return { worker: makeWorker('w-1'), leaseExpiresAt: 120_000, rttMs };
+    });
+
+    const registry = new ExecutorRegistry().register({
+      kind: 'builtin-demo',
+      execute: async (ctx) => {
+        ctx.reportGoal?.({
+          unitsDone: 25,
+          unitsTotal: 100,
+          unitLabel: 'chunks',
+          stage: 'computing',
+          message: 'quarter done'
+        });
+        return deferred.promise;
+      }
+    });
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      registry,
+      useWakeLock: false,
+      heartbeatIntervalMs: 15_000,
+      busyHeartbeatMs: 5_000,
+      probeFn: async () => makeCapabilities(),
+      now: () => Date.now()
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+
+    // Advance 5s to fire the first busy heartbeat (not 15s idle interval).
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(mock.heartbeat).toHaveBeenCalledTimes(1);
+    const firstBody = mock.heartbeat.mock.calls[0]?.[1] as HeartbeatBody;
+    expect(firstBody.telemetry).toMatchObject({
+      activeLanes: 1,
+      maxLanes: 1,
+      connectionState: 'connected'
+    });
+    expect(firstBody.goal).toMatchObject({
+      progress: 0.25,
+      unitsDone: 25,
+      unitsTotal: 100,
+      unitLabel: 'chunks',
+      stage: 'computing',
+      message: 'quarter done'
+    });
+
+    // Second busy heartbeat 5s later must carry the RTT recorded from the first heartbeat.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(mock.heartbeat).toHaveBeenCalledTimes(2);
+    const secondBody = mock.heartbeat.mock.calls[1]?.[1] as HeartbeatBody;
+    expect(secondBody.telemetry?.networkRttMs).toBe(24);
+    expect(node.getSnapshot().connectionState).toBe('connected');
+    expect(node.getSnapshot().lastTaskId).toBe('t-telem');
+    expect(node.getSnapshot().lastTelemetry?.networkRttMs).toBe(24);
+    expect(node.getSnapshot().lastGoal?.unitsDone).toBe(25);
+
+    deferred.resolve('done');
+    await flushMicrotasks();
+    await node.drainAndStop();
+  });
+
+  it('wires ctx.checkpoint and ctx.saveCheckpoint with monotonic seq starting from checkpoint.seq + 1', async () => {
+    const existingCheckpoint: TaskCheckpoint = {
+      taskId: 't-cp',
+      jobId: 'j-1',
+      seq: 3,
+      progress: 0.3,
+      state: { cursor: 30 },
+      unitsDone: 30,
+      unitsTotal: 100,
+      stage: 'phase-1',
+      message: 'resumed at 30',
+      savedAt: 5_000,
+      workerId: 'w-old'
+    };
+    const task = makeTask({
+      id: 't-cp',
+      key: 'checkpointed',
+      timeoutMs: 30_000
+    });
+    task.checkpoint = existingCheckpoint;
+    const mock = createMockClient([makeLease(task, 'tok-cp'), null]);
+
+    let seenCheckpoint: TaskCheckpoint | undefined;
+    const registry = new ExecutorRegistry().register({
+      kind: 'builtin-demo',
+      execute: async (ctx) => {
+        seenCheckpoint = ctx.checkpoint;
+        await ctx.saveCheckpoint?.(
+          { cursor: 60 },
+          { unitsDone: 60, unitsTotal: 100, stage: 'phase-2', message: 'at 60' }
+        );
+        await ctx.saveCheckpoint?.(
+          { cursor: 90 },
+          { progress: 0.9, unitsDone: 90, unitsTotal: 100, stage: 'phase-3', message: 'at 90' }
+        );
+        return { finishedCursor: 100 };
+      }
+    });
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      registry,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities(),
+      now: () => Date.now()
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+
+    expect(seenCheckpoint).toEqual(existingCheckpoint);
+    expect(mock.saveCheckpoint).toHaveBeenCalledTimes(2);
+    expect(mock.saveCheckpoint).toHaveBeenNthCalledWith(1, 't-cp', {
+      workerId: 'w-1',
+      leaseToken: 'tok-cp',
+      seq: 4,
+      progress: 0.6,
+      state: { cursor: 60 },
+      unitsDone: 60,
+      unitsTotal: 100,
+      stage: 'phase-2',
+      message: 'at 60'
+    });
+    expect(mock.saveCheckpoint).toHaveBeenNthCalledWith(2, 't-cp', {
+      workerId: 'w-1',
+      leaseToken: 'tok-cp',
+      seq: 5,
+      progress: 0.9,
+      state: { cursor: 90 },
+      unitsDone: 90,
+      unitsTotal: 100,
+      stage: 'phase-3',
+      message: 'at 90'
+    });
+    expect(node.getSnapshot().lastGoal).toMatchObject({
+      progress: 0.9,
+      unitsDone: 90,
+      unitsTotal: 100,
+      stage: 'phase-3',
+      message: 'at 90'
+    });
+    expect(mock.completeTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workerId: 'w-1',
+        leaseToken: 'tok-cp',
+        result: { finishedCursor: 100 }
+      }),
+      't-cp'
+    );
+
+    await node.drainAndStop();
+  });
+
+  it('ceases in-flight work immediately on disconnect, reconnects with backoff, and resumes with preferredTaskId', async () => {
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(1);
+    try {
+      const firstAttemptStarted = createDeferred<AbortSignal>();
+    const resumedDone = createDeferred<string>();
+    const task = makeTask({ id: 't-resume', key: 'resume-me', timeoutMs: 60_000 });
+    const resumedTask = makeTask({ id: 't-resume', key: 'resume-me', timeoutMs: 60_000 });
+    resumedTask.checkpoint = {
+      taskId: 't-resume',
+      jobId: 'j-1',
+      seq: 2,
+      progress: 0.4,
+      state: { step: 2 },
+      savedAt: 11_000,
+      workerId: 'w-1'
+    };
+
+    const mock = createMockClient([
+      makeLease(task, 'tok-1'),
+      makeLease(resumedTask, 'tok-2'),
+      null
+    ]);
+
+    let attemptCount = 0;
+    let firstSignal: AbortSignal | undefined;
+    let resumedCheckpoint: TaskCheckpoint | undefined;
+
+    const registry = new ExecutorRegistry().register({
+      kind: 'builtin-demo',
+      execute: async (ctx) => {
+        attemptCount += 1;
+        if (attemptCount === 1) {
+          firstSignal = ctx.signal;
+          firstAttemptStarted.resolve(ctx.signal);
+          return new Promise(() => {});
+        }
+        resumedCheckpoint = ctx.checkpoint;
+        return resumedDone.promise;
+      }
+    });
+
+    mock.heartbeat.mockRejectedValue(new TypeError('Failed to fetch'));
+    mock.pingHealth
+      .mockResolvedValueOnce({ ok: false, rttMs: 0 })
+      .mockResolvedValueOnce({ ok: true, rttMs: 18 });
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      registry,
+      useWakeLock: false,
+      busyHeartbeatMs: 1_000,
+      maxMissedHeartbeats: 2,
+      reconnectBaseMs: 500,
+      reconnectMaxMs: 2_000,
+      probeFn: async () => makeCapabilities(),
+      now: () => Date.now()
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+    await firstAttemptStarted.promise;
+    expect(mock.register).toHaveBeenCalledTimes(1);
+    expect(firstSignal?.aborted).toBe(false);
+
+    // 1st failed heartbeat: still running (1 < maxMissedHeartbeats=2).
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    expect(node.getState()).toBe('running');
+    expect(firstSignal?.aborted).toBe(false);
+
+    // 2nd failed heartbeat: immediately abort in-flight work and enter reconnecting.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    expect(firstSignal?.aborted).toBe(true);
+    expect(firstSignal?.reason).toBeInstanceOf(TaskAbortedError);
+    expect((firstSignal?.reason as TaskAbortedError).reason).toBe('connection-lost');
+    expect(node.getState()).toBe('reconnecting');
+    expect(node.getSnapshot().connectionState).toBe('reconnecting');
+    expect(mock.failTask).not.toHaveBeenCalled();
+    expect(node.getSnapshot().telemetry.failed).toBe(0);
+    expect(node.getActivity().some((a) => a.message.includes('Connection lost'))).toBe(true);
+
+    // 1st reconnect attempt after 500ms fails health check -> backs off to 1000ms.
+    await vi.advanceTimersByTimeAsync(500);
+    await flushMicrotasks();
+    expect(mock.pingHealth).toHaveBeenCalledTimes(1);
+    expect(node.getState()).toBe('reconnecting');
+    expect(node.getSnapshot().reconnectAttempts).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(mock.pingHealth).toHaveBeenCalledTimes(1);
+
+    // 2nd reconnect attempt after 1000ms succeeds -> re-registers and claims with preferredTaskId.
+    mock.heartbeat.mockResolvedValue({
+      worker: makeWorker('w-1'),
+      leaseExpiresAt: 120_000,
+      rttMs: 14
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+
+    expect(mock.pingHealth).toHaveBeenCalledTimes(2);
+    expect(mock.register).toHaveBeenCalledTimes(2);
+    expect(mock.subscribeEvents).toHaveBeenCalledTimes(2);
+    expect(node.getState()).toBe('running');
+    expect(node.getSnapshot().connectionState).toBe('connected');
+    expect(node.getSnapshot().reconnectAttempts).toBe(0);
+    expect(mock.claimTask).toHaveBeenNthCalledWith(2, 'w-1', {
+      preferredTaskId: 't-resume'
+    });
+    expect(resumedCheckpoint).toEqual(resumedTask.checkpoint);
+
+    // Next busy heartbeat carries RTT recorded from successful pingHealth.
+    await vi.advanceTimersByTimeAsync(1_000);
+    const hbBody = mock.heartbeat.mock.calls[mock.heartbeat.mock.calls.length - 1]?.[1] as HeartbeatBody;
+    expect(hbBody.telemetry?.networkRttMs).toBe(18);
+
+    resumedDone.resolve('resumed-ok');
+    await flushMicrotasks();
+    // Subsequent claim after clearing preferredTaskId omits opts.
+    expect(mock.claimTask).toHaveBeenNthCalledWith(3, 'w-1');
+
+    await node.drainAndStop();
+    } finally {
+      randomSpy.mockRestore();
+    }
+  });
+
+  it('prevents drainAndStop zombie resurrection during subscribe and prevents deadlock on disconnect while draining', async () => {
+    // 1. drainAndStop() called while register() is in flight prevents zombie running state.
+    const regDeferred = createDeferred<WorkerRecord>();
+    const mock1 = createMockClient([]);
+    mock1.register.mockReturnValueOnce(regDeferred.promise);
+
+    const node1 = new VolunteerNode({
+      client: mock1.client,
+      registry: new ExecutorRegistry(),
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities()
+    });
+
+    const subPromise = node1.subscribe();
+    await flushMicrotasks();
+    await node1.drainAndStop();
+    expect(node1.getState()).toBe('idle');
+
+    regDeferred.resolve(makeWorker('w-zombie'));
+    await subPromise;
+    expect(node1.getState()).toBe('idle');
+    expect(node1.getWorker()).toBeNull();
+    expect(mock1.setOffline).toHaveBeenCalledWith('w-zombie');
+
+    // 2. Disconnecting while draining aborts active lanes and resolves drainPromise without calling setOffline or failTask.
+    const listeners = new Map<string, () => void>();
+    const fakeWindow = {
+      addEventListener: vi.fn((type: string, fn: () => void) => {
+        listeners.set(type, fn);
+      }),
+      removeEventListener: vi.fn((type: string) => {
+        listeners.delete(type);
+      })
+    };
+    vi.stubGlobal('window', fakeWindow);
+    try {
+      const task = makeTask({ id: 't-drain-off', timeoutMs: 60_000 });
+      const mock2 = createMockClient([makeLease(task), null]);
+      let laneSignal: AbortSignal | undefined;
+
+      const node2 = new VolunteerNode({
+        client: mock2.client,
+        registry: new ExecutorRegistry().register({
+          kind: 'builtin-demo',
+          execute: async (ctx) => {
+            laneSignal = ctx.signal;
+            return new Promise(() => {});
+          }
+        }),
+        useWakeLock: false,
+        probeFn: async () => makeCapabilities()
+      });
+
+      await node2.subscribe();
+      await flushMicrotasks();
+
+      const drainPromise = node2.drainAndStop();
+      expect(node2.getState()).toBe('draining');
+
+      listeners.get('offline')!();
+      await drainPromise;
+      expect(node2.getState()).toBe('idle');
+      expect(laneSignal?.aborted).toBe(true);
+      expect(mock2.failTask).not.toHaveBeenCalled();
+      expect(mock2.setOffline).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('supports externalEvents, dynamic config mutators, paused reconnect intent, cancel suppression, and completeTask failure handling', async () => {
+    const task = makeTask({
+      id: 't-ext',
+      assets: [{ id: 'a-1', url: 'https://example.com/a.bin' }],
+      timeoutMs: 30_000
+    });
+    const mock = createMockClient([null, makeLease(task, 'tok-ext'), null]);
+    const cache = {
+      getOrFetch: vi.fn(async (_asset: unknown, opts?: { signal?: AbortSignal }) => {
+        expect(opts?.signal).toBeInstanceOf(AbortSignal);
+        return new Uint8Array([1, 2, 3, 4]).buffer;
+      })
+    };
+    const wakeLock = {
+      active: false,
+      enable: vi.fn(async function (this: { active: boolean }) {
+        this.active = true;
+        return true;
+      }),
+      disable: vi.fn(async function (this: { active: boolean }) {
+        this.active = false;
+      }),
+      isActive: function () {
+        return this.active;
+      }
+    };
+    const listeners = new Map<string, () => void>();
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn((type: string, fn: () => void) => listeners.set(type, fn)),
+      removeEventListener: vi.fn((type: string) => listeners.delete(type))
+    });
+
+    try {
+      const node = new VolunteerNode({
+        client: mock.client,
+        cache: cache as unknown as never,
+        wakeLock: wakeLock as unknown as never,
+        useWakeLock: false,
+        externalEvents: true,
+        workerName: 'old-name',
+        maxMissedHeartbeats: 1,
+        probeFn: async () => makeCapabilities(),
+        registry: new ExecutorRegistry().register({
+          kind: 'builtin-demo',
+          execute: async (ctx) => {
+            await ctx.fetchAsset('a-1');
+            return new Promise(() => {});
+          }
+        })
+      });
+
+      await node.subscribe();
+      await flushMicrotasks();
+      expect(mock.subscribeEvents).not.toHaveBeenCalled();
+
+      node.setWorkerName('new-name');
+      expect(node.getWorker()?.name).toBe('new-name');
+
+      node.setUseWakeLock(true);
+      await flushMicrotasks();
+      expect(wakeLock.enable).toHaveBeenCalledTimes(1);
+
+      // Push external job.created to wake claim loop.
+      node.handleExternalEvent({
+        type: 'job.created',
+        timestamp: Date.now(),
+        data: {} as never
+      });
+      await flushMicrotasks();
+      expect(node.getSnapshot().telemetry.bytesFetched).toBe(4);
+      expect(node.getActiveTasks()).toHaveLength(1);
+
+      // Cancel via external event must skip failTask and telemetry.failed.
+      node.handleExternalEvent({
+        type: 'task.cancelled',
+        timestamp: Date.now(),
+        data: { taskId: 't-ext', jobId: 'j-1' }
+      });
+      await flushMicrotasks();
+      expect(mock.failTask).not.toHaveBeenCalled();
+      expect(node.getSnapshot().telemetry.failed).toBe(0);
+
+      // Pause, go offline, reconnect -> stays paused!
+      node.pause();
+      listeners.get('offline')!();
+      expect(node.getState()).toBe('reconnecting');
+      listeners.get('online')!();
+      await flushMicrotasks();
+      expect(node.getState()).toBe('paused');
+      expect(mock.register).toHaveBeenLastCalledWith(
+        expect.objectContaining({ name: 'new-name' })
+      );
+
+      // Resume triggers running; completeTask network failure does NOT record completion.
+      mock.claimTask.mockResolvedValueOnce(makeLease(makeTask({ id: 't-cf' }), 'tok-cf'));
+      mock.completeTask.mockRejectedValueOnce(new TypeError('network down'));
+      const node2 = new VolunteerNode({
+        client: mock.client,
+        useWakeLock: false,
+        externalEvents: true,
+        maxMissedHeartbeats: 1,
+        probeFn: async () => makeCapabilities(),
+        registry: new ExecutorRegistry().register({
+          kind: 'builtin-demo',
+          execute: async () => 'done'
+        })
+      });
+      await node2.subscribe();
+      await flushMicrotasks();
+      expect(node2.getSnapshot().telemetry.completed).toBe(0);
+      expect(node2.getState()).toBe('reconnecting');
+
+      await node.stopNow();
+      await node2.stopNow();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('guards in-flight heartbeat and ignores stale out-of-order saveCheckpoint responses', async () => {
+    const hbDeferred = createDeferred<HeartbeatResponse>();
+    const cp1Deferred = createDeferred<SaveCheckpointResponse>();
+    const task = makeTask({ id: 't-seq', timeoutMs: 30_000 });
+    const mock = createMockClient([makeLease(task, 'tok-seq'), null]);
+    mock.heartbeat.mockReturnValueOnce(hbDeferred.promise);
+    mock.saveCheckpoint
+      .mockImplementationOnce(() => cp1Deferred.promise)
+      .mockImplementationOnce(async (taskId: string, sub: TaskCheckpointSubmission) => ({
+        task: makeTask({ id: taskId, progress: sub.progress }),
+        checkpoint: {
+          taskId,
+          jobId: 'j-1',
+          seq: 5,
+          progress: 0.8,
+          state: { s: 5 },
+          savedAt: 20_000,
+          workerId: 'w-1'
+        }
+      }));
+
+    let seenCheckpointSeq: number | undefined;
+    const node = new VolunteerNode({
+      client: mock.client,
+      useWakeLock: false,
+      busyHeartbeatMs: 500,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async (ctx) => {
+          const p1 = ctx.saveCheckpoint?.({ s: 1 }, { progress: 0.2, unitsDone: 2, unitsTotal: 10 });
+          const p2 = ctx.saveCheckpoint?.({ s: 5 }, { progress: 0.8, unitsDone: 8, unitsTotal: 10 });
+          await p2;
+          cp1Deferred.resolve({
+            task: makeTask({ id: 't-seq', progress: 0.2 }),
+            checkpoint: {
+              taskId: 't-seq',
+              jobId: 'j-1',
+              seq: 1,
+              progress: 0.2,
+              state: { s: 1 },
+              savedAt: 10_000,
+              workerId: 'w-1'
+            }
+          });
+          await p1;
+          seenCheckpointSeq = ctx.task.checkpoint?.seq;
+          return 'ok';
+        }
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+    expect(seenCheckpointSeq).toBe(5);
+    expect(node.getSnapshot().lastGoal?.progress).toBe(0.8);
+
+    // Stop node while heartbeat is in flight -> resolving heartbeat must not restore worker.
+    const node2 = new VolunteerNode({
+      client: mock.client,
+      useWakeLock: false,
+      heartbeatIntervalMs: 100,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry()
+    });
+    await node2.subscribe();
+    await vi.advanceTimersByTimeAsync(100);
+    await node2.stopNow();
+    expect(node2.getWorker()).toBeNull();
+    hbDeferred.resolve({ worker: makeWorker('stale-w'), rttMs: 5 });
+    await flushMicrotasks();
+    expect(node2.getWorker()).toBeNull();
+
+    await node.drainAndStop();
+  });
+
+  it('reacts immediately to browser offline/online window events', async () => {
+    const listeners = new Map<string, () => void>();
+    const fakeWindow = {
+      addEventListener: vi.fn((type: string, fn: () => void) => {
+        listeners.set(type, fn);
+      }),
+      removeEventListener: vi.fn((type: string) => {
+        listeners.delete(type);
+      })
+    };
+    vi.stubGlobal('window', fakeWindow);
+
+    try {
+      const task = makeTask({ id: 't-net', timeoutMs: 60_000 });
+      const mock = createMockClient([makeLease(task), null]);
+      let signal: AbortSignal | undefined;
+
+      const node = new VolunteerNode({
+        client: mock.client,
+        registry: new ExecutorRegistry().register({
+          kind: 'builtin-demo',
+          execute: async (ctx) => {
+            signal = ctx.signal;
+            return new Promise(() => {});
+          }
+        }),
+        useWakeLock: false,
+        reconnectBaseMs: 10_000,
+        probeFn: async () => makeCapabilities()
+      });
+
+      await node.subscribe();
+      await flushMicrotasks();
+      expect(listeners.has('offline')).toBe(true);
+      expect(listeners.has('online')).toBe(true);
+
+      // Browser goes offline -> immediate abort & reconnecting state.
+      listeners.get('offline')!();
+      expect(signal?.aborted).toBe(true);
+      expect(node.getState()).toBe('reconnecting');
+      expect(mock.failTask).not.toHaveBeenCalled();
+
+      // Browser comes back online -> retries pingHealth immediately without waiting 10s.
+      listeners.get('online')!();
+      await flushMicrotasks();
+      expect(mock.pingHealth).toHaveBeenCalledTimes(1);
+      expect(mock.register).toHaveBeenCalledTimes(2);
+      expect(node.getState()).toBe('running');
+      expect(mock.claimTask).toHaveBeenNthCalledWith(2, 'w-1', {
+        preferredTaskId: 't-net'
+      });
+
+      await node.stopNow();
+      expect(listeners.has('offline')).toBe(false);
+      expect(listeners.has('online')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('aborts lane.abortController on timeout so timed-out executors cancel ctx calls', async () => {
+    const task = makeTask({ id: 't-to-abort', key: 'slow', timeoutMs: 500 });
+    const mock = createMockClient([makeLease(task, 'tok-to-abort'), null]);
+    const cache = {
+      getOrFetch: vi.fn(async (_asset: unknown, opts?: { signal?: AbortSignal }) => {
+        return opts?.signal?.aborted ?? false;
+      })
+    };
+    let savedAfterTimeout = false;
+    let fetchSawAbort = false;
+    let laneAbortReason: unknown;
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      cache: cache as unknown as never,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async (ctx) => {
+          return new Promise(() => {
+            setTimeout(() => {
+              // Simulate an uncooperative executor still touching outer ctx after timeout.
+              ctx.reportProgress(0.99, 'late');
+              ctx.reportGoal?.({ progress: 0.99, message: 'late-goal' });
+              void ctx.saveCheckpoint?.({ late: true });
+              void ctx.fetchAsset({ id: 'a', url: 'https://example.com/a.bin' }).then((v) => {
+                fetchSawAbort = Boolean(v);
+              });
+              savedAfterTimeout = ctx.task.progress === 0.99;
+              laneAbortReason = ctx.signal.reason;
+            }, 600);
+          });
+        }
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(500);
+    await flushMicrotasks();
+    expect(mock.failTask).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(150);
+    await flushMicrotasks();
+    expect(savedAfterTimeout).toBe(false);
+    expect(mock.saveCheckpoint).not.toHaveBeenCalled();
+    expect(fetchSawAbort).toBe(true);
+    expect(laneAbortReason).toBeInstanceOf(TaskTimeoutError);
+
+    await node.stopNow();
+  });
+
+  it('guards performSubscribe with subscribeEpoch across wakeLock and respects pausedIntent', async () => {
+    const wlDeferred = createDeferred<boolean>();
+    const mock1 = createMockClient([]);
+    const wakeLock1 = {
+      active: false,
+      enable: vi.fn(() => wlDeferred.promise),
+      disable: vi.fn(async () => {}),
+      isActive: () => false
+    };
+
+    const node1 = new VolunteerNode({
+      client: mock1.client,
+      wakeLock: wakeLock1 as unknown as never,
+      useWakeLock: true,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry()
+    });
+
+    const subP = node1.subscribe();
+    await flushMicrotasks();
+    await node1.drainAndStop();
+    expect(node1.getState()).toBe('idle');
+
+    wlDeferred.resolve(true);
+    await subP;
+    expect(node1.getState()).toBe('idle');
+    expect(node1.getWorker()).toBeNull();
+    expect(mock1.setOffline).toHaveBeenCalledWith('w-1');
+    expect(wakeLock1.disable).toHaveBeenCalled();
+
+    // Respect pausedIntent set during performSubscribe.
+    const regDeferred = createDeferred<WorkerRecord>();
+    const mock2 = createMockClient([]);
+    mock2.register.mockReturnValueOnce(regDeferred.promise);
+    const node2 = new VolunteerNode({
+      client: mock2.client,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry()
+    });
+
+    const subP2 = node2.subscribe();
+    await flushMicrotasks();
+    node2.pause();
+    expect(node2.getState()).toBe('paused');
+
+    regDeferred.resolve(makeWorker('w-paused'));
+    await subP2;
+    await flushMicrotasks();
+    expect(node2.getState()).toBe('paused');
+    expect(mock2.claimTask).not.toHaveBeenCalled();
+
+    await node2.stopNow();
+  });
+
+  it('single-flights finalizeShutdown, sets disconnected on drainingDisconnect, and awaits lane exit', async () => {
+    const completeDeferred = createDeferred<TaskRecord>();
+    const task = makeTask({ id: 't-dd', timeoutMs: 60_000 });
+    const mock = createMockClient([makeLease(task, 'tok-dd'), null]);
+    mock.completeTask.mockReturnValueOnce(completeDeferred.promise);
+    const releaseLeaseTracking = vi.fn();
+    (mock.client as unknown as { releaseLeaseTracking: typeof releaseLeaseTracking }).releaseLeaseTracking =
+      releaseLeaseTracking;
+
+    const listeners = new Map<string, () => void>();
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn((type: string, fn: () => void) => listeners.set(type, fn)),
+      removeEventListener: vi.fn((type: string) => listeners.delete(type))
+    });
+
+    try {
+      const node = new VolunteerNode({
+        client: mock.client,
+        useWakeLock: false,
+        probeFn: async () => makeCapabilities(),
+        registry: new ExecutorRegistry().register({
+          kind: 'builtin-demo',
+          execute: async () => 'computed'
+        })
+      });
+
+      await node.subscribe();
+      await flushMicrotasks();
+
+      let drainResolved = false;
+      const drainP = node.drainAndStop().then(() => {
+        drainResolved = true;
+      });
+      listeners.get('offline')!();
+      expect(node.getSnapshot().connectionState).toBe('disconnected');
+
+      // Concurrent stopNow joins single-flight shutdown and waits for lane.done (completeTask) to settle.
+      const stopP = node.stopNow();
+      await flushMicrotasks();
+      expect(drainResolved).toBe(false);
+
+      completeDeferred.resolve(makeTask({ id: 't-dd', status: 'completed' }));
+      await Promise.all([drainP, stopP]);
+      expect(drainResolved).toBe(true);
+      expect(node.getState()).toBe('idle');
+      expect(node.getSnapshot().connectionState).toBe('disconnected');
+      expect(mock.setOffline).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('uses claimLoopSeq guard and releases lease tracking when reconnecting mid-claim', async () => {
+    const claimDeferred = createDeferred<LeaseGrant | null>();
+    const mock = createMockClient([() => claimDeferred.promise, null]);
+    const releaseLeaseTracking = vi.fn();
+    (mock.client as unknown as { releaseLeaseTracking: typeof releaseLeaseTracking }).releaseLeaseTracking =
+      releaseLeaseTracking;
+
+    const listeners = new Map<string, () => void>();
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn((type: string, fn: () => void) => listeners.set(type, fn)),
+      removeEventListener: vi.fn((type: string) => listeners.delete(type))
+    });
+
+    try {
+      const node = new VolunteerNode({
+        client: mock.client,
+        useWakeLock: false,
+        reconnectBaseMs: 10_000,
+        probeFn: async () => makeCapabilities(),
+        registry: new ExecutorRegistry().register({
+          kind: 'builtin-demo',
+          execute: async () => 'ok'
+        })
+      });
+
+      await node.subscribe();
+      await flushMicrotasks();
+
+      listeners.get('offline')!();
+      expect(node.getState()).toBe('reconnecting');
+
+      // Resolving stale in-flight claim while reconnecting records preferredResumeTaskId & releases tracking.
+      const lateTask = makeTask({ id: 't-mid-claim' });
+      claimDeferred.resolve(makeLease(lateTask, 'tok-mid-claim'));
+      await flushMicrotasks();
+      expect(releaseLeaseTracking).toHaveBeenCalledWith('tok-mid-claim');
+
+      // Calling setTags while reconnecting must NOT send a heartbeat.
+      mock.heartbeat.mockClear();
+      node.setTags(['tag-offline']);
+      await flushMicrotasks();
+      expect(mock.heartbeat).not.toHaveBeenCalled();
+
+      await node.stopNow();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('skips removed lanes and aborts lanes when heartbeat omits leaseExpiresAt', async () => {
+    const t1 = makeTask({ id: 't-h1', key: 'h1', timeoutMs: 30_000 });
+    const t2 = makeTask({ id: 't-h2', key: 'h2', timeoutMs: 30_000 });
+    const d1 = createDeferred<string>();
+    const d2 = createDeferred<string>();
+    let sig1: AbortSignal | undefined;
+    let sig2: AbortSignal | undefined;
+
+    const mock = createMockClient([makeLease(t1, 'tok-h1'), makeLease(t2, 'tok-h2'), null]);
+    const releaseLeaseTracking = vi.fn();
+    (mock.client as unknown as { releaseLeaseTracking: typeof releaseLeaseTracking }).releaseLeaseTracking =
+      releaseLeaseTracking;
+
+    mock.heartbeat.mockImplementationOnce(async () => {
+      // Complete lane 2 while lane 1's heartbeat is in flight.
+      d2.resolve('fast-done');
+      await flushMicrotasks();
+      // Server omits leaseExpiresAt for lane 1 -> lease no longer recognized.
+      return { worker: makeWorker('w-1'), rttMs: 10 };
+    });
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      maxConcurrency: 2,
+      useWakeLock: false,
+      busyHeartbeatMs: 500,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async (ctx) => {
+          if (ctx.task.id === 't-h1') {
+            sig1 = ctx.signal;
+            return d1.promise;
+          }
+          sig2 = ctx.signal;
+          return d2.promise;
+        }
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(500);
+    await flushMicrotasks();
+
+    // Only lane 1 received a heartbeat; lane 2 exited before the loop reached it.
+    expect(mock.heartbeat).toHaveBeenCalledTimes(1);
+    expect(mock.heartbeat).toHaveBeenCalledWith(
+      'w-1',
+      expect.objectContaining({ leaseToken: 'tok-h1' })
+    );
+    expect(sig1?.aborted).toBe(true);
+    expect(sig2?.aborted).toBe(false);
+    expect(mock.completeTask).toHaveBeenCalledWith(
+      expect.objectContaining({ leaseToken: 'tok-h2', result: 'fast-done' }),
+      't-h2'
+    );
+    expect(releaseLeaseTracking).toHaveBeenCalledWith('tok-h1');
+    expect(mock.failTask).not.toHaveBeenCalled();
+
+    d1.resolve('ignored');
+    await flushMicrotasks();
+    await node.stopNow();
+  });
+
+  it('handles worker.reload SSE events only for broadcast or matching workerId', async () => {
+    const mock = createMockClient([]);
+    const onReloadRequest = vi.fn();
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      registry: new ExecutorRegistry(),
+      useWakeLock: false,
+      onReloadRequest,
+      probeFn: async () => makeCapabilities()
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+
+    // Non-matching workerId is ignored.
+    mock.emitEvent({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { workerId: 'w-other', reason: 'update', buildVersion: '2.0.0' }
+    });
+    expect(onReloadRequest).not.toHaveBeenCalled();
+
+    // Matching workerId triggers callback and activity log.
+    mock.emitEvent({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { workerId: 'w-1', reason: 'hotfix', buildVersion: '2.0.1' }
+    });
+    expect(onReloadRequest).toHaveBeenCalledTimes(1);
+    expect(onReloadRequest).toHaveBeenCalledWith({
+      workerId: 'w-1',
+      reason: 'hotfix',
+      buildVersion: '2.0.1'
+    });
+    expect(
+      node.getActivity().some((a) => a.message.includes('Reload requested') && a.message.includes('hotfix'))
+    ).toBe(true);
+
+    // Broadcast (no workerId) triggers callback.
+    mock.emitEvent({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { reason: 'rollout' }
+    });
+    expect(onReloadRequest).toHaveBeenCalledTimes(2);
+    expect(onReloadRequest).toHaveBeenLastCalledWith({ reason: 'rollout' });
+
+    await node.stopNow();
+  });
+
+  it('queues follow-up reconnect when resume() is called during in-flight reconnect and re-acquires wakeLock', async () => {
+    const ping1 = createDeferred<HealthPingResponse>();
+    const mock = createMockClient([]);
+    const wakeLock = {
+      active: false,
+      enable: vi.fn(async function (this: { active: boolean }) {
+        this.active = true;
+        return true;
+      }),
+      disable: vi.fn(async function (this: { active: boolean }) {
+        this.active = false;
+      }),
+      isActive: function () {
+        return this.active;
+      }
+    };
+
+    mock.pingHealth
+      .mockReturnValueOnce(ping1.promise)
+      .mockResolvedValueOnce({ ok: true, rttMs: 11 });
+
+    const listeners = new Map<string, () => void>();
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn((type: string, fn: () => void) => listeners.set(type, fn)),
+      removeEventListener: vi.fn((type: string) => listeners.delete(type))
+    });
+
+    try {
+      const node = new VolunteerNode({
+        client: mock.client,
+        wakeLock: wakeLock as unknown as never,
+        useWakeLock: true,
+        reconnectBaseMs: 60_000,
+        reconnectMaxMs: 60_000,
+        registry: new ExecutorRegistry(),
+        probeFn: async () => makeCapabilities()
+      });
+
+      await node.subscribe();
+      expect(wakeLock.enable).toHaveBeenCalledTimes(1);
+
+      listeners.get('offline')!();
+      expect(node.getState()).toBe('reconnecting');
+
+      // Start first reconnect attempt (blocked on ping1).
+      listeners.get('online')!();
+      await flushMicrotasks();
+      expect(mock.pingHealth).toHaveBeenCalledTimes(1);
+
+      // Call resume() while reconnect is in flight.
+      await node.resume();
+      expect(mock.pingHealth).toHaveBeenCalledTimes(1);
+
+      // First attempt fails -> queued follow-up runs immediately instead of waiting 60s.
+      ping1.resolve({ ok: false, rttMs: 0 });
+      await flushMicrotasks();
+
+      expect(mock.pingHealth).toHaveBeenCalledTimes(2);
+      expect(mock.register).toHaveBeenCalledTimes(2);
+      expect(node.getState()).toBe('running');
+      expect(wakeLock.enable).toHaveBeenCalledTimes(2);
+
+      // Going offline and calling stopNow() must NOT send POST /offline.
+      mock.setOffline.mockClear();
+      listeners.get('offline')!();
+      expect(node.getState()).toBe('reconnecting');
+      await node.stopNow();
+      expect(mock.setOffline).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('releases lease tracking on 5xx/network errors, stale claim loop, and accounts for checkpoint network failures', async () => {
+    const task1 = makeTask({ id: 't-5xx', timeoutMs: 10_000 });
+    const mock = createMockClient([makeLease(task1, 'tok-5xx'), null]);
+    const releaseLeaseTracking = vi.fn();
+    (mock.client as unknown as { releaseLeaseTracking: typeof releaseLeaseTracking }).releaseLeaseTracking =
+      releaseLeaseTracking;
+
+    mock.completeTask.mockRejectedValueOnce(new GridClientError('Server error', 500));
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      useWakeLock: false,
+      maxMissedHeartbeats: 2,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async () => 'done'
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+    expect(releaseLeaseTracking).toHaveBeenCalledWith('tok-5xx');
+    expect(node.getState()).toBe('running');
+
+    // Checkpoint 4xx does NOT trigger network failure accounting; 5xx DOES.
+    const taskCp = makeTask({ id: 't-cp-err', timeoutMs: 10_000 });
+    mock.claimTask.mockResolvedValueOnce(makeLease(taskCp, 'tok-cp-err'));
+    mock.saveCheckpoint
+      .mockRejectedValueOnce(new GridClientError('Conflict', 409))
+      .mockRejectedValueOnce(new GridClientError('Bad gateway', 502));
+
+    const cpNode = new VolunteerNode({
+      client: mock.client,
+      useWakeLock: false,
+      maxMissedHeartbeats: 1,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async (ctx) => {
+          await expect(ctx.saveCheckpoint?.({ step: 1 })).rejects.toThrow('Conflict');
+          expect(cpNode.getState()).toBe('running');
+          await expect(ctx.saveCheckpoint?.({ step: 2 })).rejects.toThrow('Bad gateway');
+          return 'should-not-finish';
+        }
+      })
+    });
+    await cpNode.subscribe();
+    await flushMicrotasks();
+    expect(cpNode.getState()).toBe('reconnecting');
+    expect(releaseLeaseTracking).toHaveBeenCalledWith('tok-cp-err');
+
+    // Stale claim resolving while paused calls safeFailTask AND releaseLeaseTracking.
+    const staleClaimDeferred = createDeferred<LeaseGrant | null>();
+    const mockStale = createMockClient([() => staleClaimDeferred.promise, null]);
+    const releaseStale = vi.fn();
+    (mockStale.client as unknown as { releaseLeaseTracking: typeof releaseStale }).releaseLeaseTracking =
+      releaseStale;
+    mockStale.failTask.mockRejectedValueOnce(new GridClientError('Oops', 503));
+
+    const staleNode = new VolunteerNode({
+      client: mockStale.client,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry()
+    });
+    await staleNode.subscribe();
+    await flushMicrotasks();
+    staleNode.pause();
+    staleClaimDeferred.resolve(makeLease(makeTask({ id: 't-stale' }), 'tok-stale'));
+    await flushMicrotasks();
+    expect(mockStale.failTask).toHaveBeenCalledWith(
+      expect.objectContaining({ leaseToken: 'tok-stale', retryable: true }),
+      't-stale'
+    );
+    expect(releaseStale).toHaveBeenCalledWith('tok-stale');
+
+    await node.stopNow();
+    await cpNode.stopNow();
+    await staleNode.stopNow();
+  });
+});
+
+describe('GridClient new resilience endpoints', () => {
+  it('supports pingHealth, claimTask opts, heartbeat telemetry/goal + RTT, and saveCheckpoint', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000);
+    const worker = makeWorker('w-2');
+    const task = makeTask({ id: 't-9' });
+    const checkpoint: TaskCheckpoint = {
+      taskId: 't-9',
+      jobId: 'j-1',
+      seq: 2,
+      progress: 0.5,
+      state: { idx: 5 },
+      savedAt: 1_050,
+      workerId: 'w-2'
+    };
+    const seen: Array<{ url: string; method: string; body: unknown }> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      seen.push({ url, method, body });
+
+      if (url.endsWith('/api/health')) {
+        vi.setSystemTime(1_025);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith('/api/workers/w-2/claim')) {
+        return new Response(JSON.stringify({ lease: makeLease(task, 'tok-9') }), { status: 200 });
+      }
+      if (url.endsWith('/api/workers/w-2/heartbeat')) {
+        vi.setSystemTime(1_045);
+        return new Response(JSON.stringify({ ok: true, worker, leaseExpiresAt: 50_000 }), {
+          status: 200
+        });
+      }
+      if (url.endsWith('/api/tasks/t-9/checkpoint')) {
+        return new Response(
+          JSON.stringify({ ok: true, task, checkpoint, leaseExpiresAt: 60_000 }),
+          { status: 200 }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const client = new GridClient('http://localhost:8765', {
+      fetchImpl: fetchMock as unknown as typeof fetch
+    });
+
+    const health = await client.pingHealth();
+    expect(health).toEqual({ ok: true, rttMs: 25 });
+
+    await client.claimTask('w-2', { allowConcurrent: true, preferredTaskId: 't-prev' });
+    expect(seen[1]?.body).toEqual({ allowConcurrent: true, preferredTaskId: 't-prev' });
+
+    const telemetry: RunnerPerformanceTelemetry = {
+      sampledAt: 1_025,
+      activeLanes: 1,
+      maxLanes: 2,
+      tasksPerMin: 12,
+      avgTaskMs: 120,
+      networkRttMs: 25,
+      connectionState: 'connected'
+    };
+    const goal: TaskGoalTelemetry = {
+      progress: 0.5,
+      unitsDone: 5,
+      unitsTotal: 10,
+      unitLabel: 'batches'
+    };
+    const hb = await client.heartbeat('w-2', {
+      leaseToken: 'tok-9',
+      progress: 0.5,
+      telemetry,
+      goal
+    });
+    expect(hb.rttMs).toBe(20);
+    expect(seen[2]?.body).toMatchObject({ telemetry, goal });
+
+    const cpRes = await client.saveCheckpoint('t-9', {
+      workerId: 'w-2',
+      leaseToken: 'tok-9',
+      seq: 2,
+      progress: 0.5,
+      state: { idx: 5 }
+    });
+    expect(cpRes.checkpoint).toEqual(checkpoint);
+    expect(cpRes.leaseExpiresAt).toBe(60_000);
+    expect(seen[3]?.url).toBe('http://localhost:8765/api/tasks/t-9/checkpoint');
+
+    // Non-ok and network-error pingHealth return ok: false and cancel body on non-2xx.
+    const bodyCancel = vi.fn().mockResolvedValue(undefined);
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      body: { cancel: bodyCancel }
+    } as unknown as Response);
+    expect((await client.pingHealth()).ok).toBe(false);
+    expect(bodyCancel).toHaveBeenCalledTimes(1);
+    fetchMock.mockRejectedValueOnce(new TypeError('offline'));
+    expect((await client.pingHealth()).ok).toBe(false);
+
+    vi.useRealTimers();
+  });
+
+  it('includes worker.reload in SSE_EVENT_TYPES, subscribes to it, and calls POST /api/workers/reload', async () => {
+    expect(SSE_EVENT_TYPES).toContain('worker.reload');
+
+    const listeners = new Map<string, (ev: Event) => void>();
+    class MockEventSource {
+      static CLOSED = 2;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(public url: string) {}
+      addEventListener(type: string, cb: (ev: Event) => void) {
+        listeners.set(type, cb);
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe('http://localhost:8765/api/workers/reload');
+      expect(init?.method).toBe('POST');
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          ...(body.workerId ? { workerId: body.workerId } : {}),
+          ...(body.reason ? { reason: body.reason } : {}),
+          buildVersion: '0.1.0-abc123',
+          deliveredAt: 123_456
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const client = new GridClient('http://localhost:8765', {
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      eventSourceImpl: MockEventSource as unknown as typeof EventSource
+    });
+
+    const received: GridEvent[] = [];
+    const unsub = client.subscribeEvents((ev) => received.push(ev));
+    expect(listeners.has('worker.reload')).toBe(true);
+
+    listeners.get('worker.reload')?.({
+      data: JSON.stringify({
+        type: 'worker.reload',
+        timestamp: 123_456,
+        data: { workerId: 'w-9', reason: 'deploy', buildVersion: '0.1.0-abc123' }
+      })
+    } as MessageEvent);
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toEqual({
+      type: 'worker.reload',
+      timestamp: 123_456,
+      data: { workerId: 'w-9', reason: 'deploy', buildVersion: '0.1.0-abc123' }
+    });
+    unsub();
+
+    const reloadRes = await client.triggerReload({ workerId: 'w-9', reason: 'deploy' });
+    expect(reloadRes).toEqual({
+      ok: true,
+      workerId: 'w-9',
+      reason: 'deploy',
+      buildVersion: '0.1.0-abc123',
+      deliveredAt: 123_456
+    });
+
+    const broadcastRes = await client.triggerReload();
+    expect(broadcastRes.ok).toBe(true);
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({});
   });
 });

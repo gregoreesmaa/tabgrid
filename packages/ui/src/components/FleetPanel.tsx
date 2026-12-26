@@ -12,17 +12,65 @@ export interface FleetPanelProps {
 function workerBadgeClass(status: WorkerRecord['status']): string {
   switch (status) {
     case 'online':
-      return 'badge-success';
+      return 'border-ok/30 bg-ok/12 text-ok';
     case 'busy':
-      return 'badge-accent';
+      return 'border-accent/35 bg-accent/15 text-accent';
+    case 'reconnecting':
+      return 'border-warn/35 bg-warn/15 text-warn';
     case 'offline':
     default:
-      return 'badge-muted';
+      return 'border-border bg-elevated text-muted';
   }
+}
+
+function formatWorkerTelemetryBits(worker: WorkerRecord): string[] {
+  const parts: string[] = [];
+  const tel = worker.telemetry;
+  if (tel) {
+    if (typeof tel.networkRttMs === 'number' && Number.isFinite(tel.networkRttMs)) {
+      parts.push(`RTT ${Math.round(tel.networkRttMs)} ms`);
+    }
+    const resourceBits: string[] = [];
+    if (typeof tel.heapUsedMb === 'number' && Number.isFinite(tel.heapUsedMb)) {
+      resourceBits.push(`${Math.round(tel.heapUsedMb)} MB`);
+    }
+    if (typeof tel.cpuLoadPct === 'number' && Number.isFinite(tel.cpuLoadPct)) {
+      resourceBits.push(`${Math.round(tel.cpuLoadPct)}% CPU`);
+    }
+    if (resourceBits.length > 0) {
+      parts.push(resourceBits.join(' \u00b7 '));
+    }
+  }
+  return parts;
+}
+
+function formatWorkerGoalLabel(worker: WorkerRecord): string | null {
+  const goal = worker.goal;
+  if (!goal) {
+    return null;
+  }
+  const bits: string[] = [];
+  if (goal.stage) {
+    bits.push(goal.stage);
+  }
+  if (typeof goal.unitsDone === 'number' && typeof goal.unitsTotal === 'number') {
+    bits.push(`${goal.unitsDone}/${goal.unitsTotal}`);
+  } else if (Number.isFinite(goal.progress)) {
+    bits.push(`${Math.round(Math.max(0, Math.min(1, goal.progress)) * 100)}%`);
+  }
+  return bits.length > 0 ? bits.join(' \u00b7 ') : null;
+}
+
+function initialRadarOpen(): boolean {
+  if (typeof window === 'undefined') {
+    return true;
+  }
+  return window.innerWidth >= 640;
 }
 
 export function FleetPanel(props: FleetPanelProps) {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
+  const [radarOpen, setRadarOpen] = createSignal<boolean>(initialRadarOpen());
 
   const effectiveSelectedId = createMemo(() => {
     const id = selectedId();
@@ -54,7 +102,7 @@ export function FleetPanel(props: FleetPanelProps) {
         online += 1;
       } else if (worker.status === 'busy') {
         busy += 1;
-      } else {
+      } else if (worker.status === 'offline') {
         offline += 1;
       }
       if (worker.status !== 'offline') {
@@ -74,100 +122,146 @@ export function FleetPanel(props: FleetPanelProps) {
       }
     }
 
-    return { online, busy, offline, totalCores, gpuNodes, npuNodes, totalDiskBytes };
+    return {
+      online,
+      busy,
+      offline,
+      active: online + busy,
+      totalCores,
+      gpuNodes,
+      npuNodes,
+      totalDiskBytes
+    };
   });
 
   return (
-    <section class="panel" aria-label="Connected Fleet">
-      <div class="panel-header">
-        <div>
-          <h2 class="panel-title">Connected Fleet</h2>
-          <p class="panel-subtitle">
+    <section
+      class="flex flex-col gap-4 rounded-2xl border border-border bg-surface/90 p-4 shadow-[var(--tg-shadow-panel)] animate-[var(--animate-panel-in)] sm:p-5"
+      aria-label="Connected Fleet"
+    >
+      <header class="flex flex-wrap items-start justify-between gap-3">
+        <div class="min-w-0">
+          <h2 class="text-base font-semibold tracking-tight text-ink sm:text-lg">
+            Connected Fleet
+          </h2>
+          <p class="mt-0.5 text-xs text-muted">
             Live hardware inventory of every device connected to the coordinator.
           </p>
         </div>
-        <span class={`badge ${props.connected ? 'badge-success' : 'badge-warning'}`}>
-          <span class="status-dot" />
-          {props.connected ? 'SSE Live' : 'Reconnecting'}
-        </span>
-      </div>
 
-      <div class="stats-row fleet-summary" style={{ 'margin-top': 0, 'margin-bottom': '16px' }}>
-        <div class="stat-box">
-          <div class="stat-label">Online</div>
-          <div class="stat-value" style={{ color: 'var(--success)' }}>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              radarOpen()
+                ? 'border-accent/40 bg-accent/12 text-accent'
+                : 'border-border bg-elevated/80 text-muted hover:border-border-strong hover:text-ink'
+            }`}
+            aria-expanded={radarOpen()}
+            onClick={() => setRadarOpen((open) => !open)}
+          >
+            <svg
+              class="h-3.5 w-3.5 shrink-0"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="9" />
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 12l6-6" />
+            </svg>
+            Topology Radar
+            <span class="font-mono text-[10px] opacity-80">
+              {summary().active}/{props.workers.length}
+            </span>
+          </button>
+
+          <span
+            class={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+              props.connected
+                ? 'border-ok/30 bg-ok/12 text-ok'
+                : 'border-warn/35 bg-warn/15 text-warn'
+            }`}
+          >
+            <span class="h-1.5 w-1.5 rounded-full bg-current" />
+            {props.connected ? 'SSE Live' : 'Reconnecting'}
+          </span>
+        </div>
+      </header>
+
+      <div class="fleet-summary flex flex-wrap items-center gap-2 rounded-xl border border-border bg-subtle/70 p-2 lg:flex-nowrap lg:justify-between">
+        <div class="flex min-w-[78px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+          <span class="text-[11px] font-medium text-muted">Online</span>
+          <span class="font-mono text-sm font-semibold tabular-nums text-ok">
             {summary().online}
-          </div>
+          </span>
         </div>
-        <div class="stat-box">
-          <div class="stat-label">Busy</div>
-          <div class="stat-value" style={{ color: 'var(--accent)' }}>
+        <div class="flex min-w-[74px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+          <span class="text-[11px] font-medium text-muted">Busy</span>
+          <span class="font-mono text-sm font-semibold tabular-nums text-accent">
             {summary().busy}
-          </div>
+          </span>
         </div>
-        <div class="stat-box">
-          <div class="stat-label">Total Cores</div>
-          <div class="stat-value">{summary().totalCores}</div>
+        <div class="flex min-w-[96px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+          <span class="text-[11px] font-medium text-muted">Total Cores</span>
+          <span class="font-mono text-sm font-semibold tabular-nums text-ink">
+            {summary().totalCores}
+          </span>
         </div>
-        <div class="stat-box">
-          <div class="stat-label">WebGPU Nodes</div>
-          <div class="stat-value">{summary().gpuNodes}</div>
+        <div class="flex min-w-[116px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+          <span class="text-[11px] font-medium text-muted">WebGPU Nodes</span>
+          <span class="font-mono text-sm font-semibold tabular-nums text-ink">
+            {summary().gpuNodes}
+          </span>
         </div>
-        <div class="stat-box">
-          <div class="stat-label">Total Disk</div>
-          <div class="stat-value">
+        <div class="flex min-w-[104px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+          <span class="text-[11px] font-medium text-muted">Total Disk</span>
+          <span class="font-mono text-sm font-semibold tabular-nums text-ink">
             {summary().totalDiskBytes > 0 ? formatBytes(summary().totalDiskBytes) : '0 B'}
-          </div>
+          </span>
         </div>
         <Show when={summary().npuNodes > 0}>
-          <div class="stat-box">
-            <div class="stat-label">NPU Nodes</div>
-            <div class="stat-value">{summary().npuNodes}</div>
+          <div class="flex min-w-[104px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+            <span class="text-[11px] font-medium text-muted">NPU Nodes</span>
+            <span class="font-mono text-sm font-semibold tabular-nums text-npu">
+              {summary().npuNodes}
+            </span>
           </div>
         </Show>
       </div>
 
-      <FleetRadar
-        workers={props.workers}
-        localWorkerId={props.localWorkerId}
-        selectedWorkerId={effectiveSelectedId()}
-        onSelectWorker={setSelectedId}
-      />
+      <Show when={radarOpen()}>
+        <FleetRadar
+          workers={props.workers}
+          localWorkerId={props.localWorkerId}
+          selectedWorkerId={effectiveSelectedId()}
+          onSelectWorker={setSelectedId}
+        />
+      </Show>
 
       <Show
         when={props.workers.length > 0}
         fallback={
-          <div class="empty-state">
+          <div class="rounded-xl border border-dashed border-border-strong bg-subtle/40 px-4 py-8 text-center text-xs text-muted">
             No devices are currently registered with the coordinator. Click{' '}
-            <strong>Subscribe to Tasks</strong> on the first tab to join the fleet.
+            <strong class="font-semibold text-ink">Subscribe to Tasks</strong> on the first tab to
+            join the fleet.
           </div>
         }
       >
         <Show when={selectedWorker()}>
           {(worker) => (
-            <div
-              class="fleet-selection-bar"
-              style={{
-                display: 'flex',
-                'flex-wrap': 'wrap',
-                'align-items': 'center',
-                'justify-content': 'space-between',
-                gap: '8px',
-                'margin-bottom': '10px',
-                padding: '6px 10px',
-                'border-radius': 'var(--radius-sm, 9px)',
-                background: 'var(--accent-primary-soft, rgba(56, 189, 248, 0.12))',
-                border: '1px solid var(--accent-primary-border, rgba(56, 189, 248, 0.3))',
-                'font-size': 'var(--text-xs, 0.75rem)'
-              }}
-            >
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent/10 px-3 py-2 text-xs text-ink">
               <span>
-                Focused row: <strong>{worker().name || worker().id}</strong>
+                Focused row: <strong class="font-semibold">{worker().name || worker().id}</strong>
               </span>
               <button
                 type="button"
-                class="badge badge-accent"
-                style={{ cursor: 'pointer' }}
+                class="cursor-pointer rounded-full border border-accent/40 bg-accent/15 px-2.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent/25"
                 onClick={() => setSelectedId(null)}
               >
                 Clear selection
@@ -176,172 +270,168 @@ export function FleetPanel(props: FleetPanelProps) {
           )}
         </Show>
 
-        <div class="table-wrap">
-          <table class="data-table fleet-table">
-            <thead>
+        <div class="w-full overflow-hidden rounded-xl border border-border bg-subtle/30">
+          <table class="block w-full border-collapse md:table">
+            <thead class="hidden border-b border-border bg-subtle/80 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-dim md:table-header-group">
               <tr>
-                <th>Device</th>
-                <th>Status</th>
-                <th>GPU</th>
-                <th>CPU &amp; Cores</th>
-                <th>RAM</th>
-                <th>Disk (OPFS)</th>
-                <th>NPU</th>
-                <th>FLOPS</th>
-                <th>Tasks</th>
-                <th>Tags</th>
-                <th>Seen</th>
+                <th class="px-3 py-2.5">Device</th>
+                <th class="px-3 py-2.5">Status</th>
+                <th class="px-3 py-2.5">Hardware</th>
+                <th class="px-3 py-2.5">Tasks</th>
+                <th class="px-3 py-2.5">Live</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody class="grid gap-2.5 p-2.5 md:table-row-group md:divide-y md:divide-border md:p-0">
               <For each={props.workers}>
                 {(worker) => {
                   const caps = () => worker.capabilities;
                   const isLocal = () =>
                     props.localWorkerId !== null && worker.id === props.localWorkerId;
                   const isSelected = () => effectiveSelectedId() === worker.id;
-                  const rowClasses = () => {
-                    const classes: string[] = [];
-                    if (isLocal()) classes.push('local-row');
-                    if (isSelected()) classes.push('selected-row');
-                    return classes.join(' ');
-                  };
+                  const telBits = () => formatWorkerTelemetryBits(worker);
+                  const goalLabel = () => formatWorkerGoalLabel(worker);
+
                   return (
                     <tr
-                      class={rowClasses()}
+                      class={`grid cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-start gap-y-2 rounded-xl border p-3 transition-colors md:table-row md:rounded-none md:border-0 md:p-0 ${
+                        isSelected()
+                          ? 'selected-row border-accent/45 bg-accent/12 md:bg-accent/10'
+                          : isLocal()
+                            ? 'border-accent/20 bg-surface/90 hover:bg-elevated/60 md:bg-accent/[0.03]'
+                            : 'border-border bg-surface/80 hover:bg-elevated/60 md:bg-transparent'
+                      }`}
+                      tabIndex={0}
                       data-worker-id={worker.id}
                       data-selected={isSelected() ? 'true' : undefined}
-                      style={{
-                        cursor: 'pointer',
-                        ...(isSelected()
-                          ? {
-                              background:
-                                'var(--accent-primary-soft, rgba(56, 189, 248, 0.14))',
-                              outline:
-                                '1px solid var(--accent-primary-border, rgba(56, 189, 248, 0.45))',
-                              'outline-offset': '-1px'
-                            }
-                          : {})
+                      onClick={() => setSelectedId(isSelected() ? null : worker.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedId(isSelected() ? null : worker.id);
+                        }
                       }}
-                      onClick={() =>
-                        setSelectedId(isSelected() ? null : worker.id)
-                      }
                     >
-                      <td data-label="Device">
-                        <div style={{ 'font-weight': 700 }}>
+                      <td class="col-start-1 row-start-1 min-w-0 pr-2 md:table-cell md:px-3 md:py-2.5 md:align-top">
+                        <div class="truncate text-sm font-semibold text-ink">
                           {worker.name || worker.id}
                         </div>
-                        <div class="job-meta">
-                          <span class="mono">{worker.id.slice(0, 12)}</span>
+                        <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-dim">
+                          <span class="font-mono">{worker.id.slice(0, 12)}</span>
                           <Show when={isLocal()}>
-                            <span class="badge badge-accent">This device</span>
+                            <span class="inline-flex items-center rounded-full border border-accent/35 bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                              This device
+                            </span>
                           </Show>
+                          <span class="font-mono text-dim">
+                            {formatRelativeTime(worker.lastHeartbeatAt)}
+                          </span>
                         </div>
                       </td>
-                      <td data-label="Status">
-                        <span class={`badge ${workerBadgeClass(worker.status)}`}>
-                          <span class="status-dot" />
+
+                      <td class="col-start-2 row-start-1 justify-self-end md:table-cell md:px-3 md:py-2.5 md:align-top">
+                        <span
+                          class={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${workerBadgeClass(worker.status)}`}
+                        >
+                          <span class="h-1.5 w-1.5 rounded-full bg-current" />
                           {worker.status}
                         </span>
                       </td>
-                      <td data-label="GPU">
-                        <Show
-                          when={caps().webgpu}
-                          fallback={<span class="badge badge-muted">None</span>}
-                        >
-                          <div style={{ 'font-weight': 600 }}>
-                            {caps().gpuRenderer || caps().gpuVendor || 'WebGPU'}
-                          </div>
-                          <div class="job-meta" style={{ 'margin-top': '3px', gap: '4px' }}>
-                            <span class="badge badge-accent">
-                              {caps().gpuVendor || 'WebGPU'}
+
+                      <td class="col-span-2 row-start-2 md:table-cell md:px-3 md:py-2.5 md:align-top">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <Show
+                            when={caps().webgpu}
+                            fallback={
+                              <span class="inline-flex items-center rounded-md border border-border bg-elevated px-1.5 py-0.5 text-[11px] text-dim">
+                                No GPU
+                              </span>
+                            }
+                          >
+                            <span class="inline-flex items-center gap-1 rounded-md border border-accent/30 bg-accent/12 px-1.5 py-0.5 text-[11px] font-medium text-accent">
+                              <span>{caps().gpuRenderer || caps().gpuVendor || 'WebGPU'}</span>
+                              <Show when={caps().shaderF16}>
+                                <span class="rounded bg-ok/20 px-1 text-[10px] font-semibold text-ok">
+                                  FP16
+                                </span>
+                              </Show>
                             </span>
-                            <Show when={caps().shaderF16}>
-                              <span class="badge badge-success">FP16</span>
+                          </Show>
+
+                          <span class="inline-flex items-center gap-1 rounded-md border border-border bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-ink">
+                            <span>{caps().cores} cores</span>
+                            <span class="text-dim">{caps().platform}</span>
+                            <Show when={caps().wasmSimd}>
+                              <span class="text-[10px] font-semibold text-accent">SIMD</span>
+                            </Show>
+                          </span>
+
+                          <Show when={caps().memoryGb > 0}>
+                            <span class="inline-flex items-center rounded-md border border-border bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-muted">
+                              {caps().memoryGb} GiB
+                            </span>
+                          </Show>
+
+                          <Show when={caps().opfs}>
+                            <span class="inline-flex items-center rounded-md border border-border bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-muted">
+                              {caps().diskAvailableBytes
+                                ? `${formatBytes(caps().diskAvailableBytes)} free`
+                                : 'OPFS'}
+                            </span>
+                          </Show>
+
+                          <Show when={caps().npu}>
+                            <span class="inline-flex items-center rounded-md border border-npu/35 bg-npu/12 px-1.5 py-0.5 text-[11px] font-medium text-npu">
+                              {caps().npuBackend || 'WebNN'}
+                            </span>
+                          </Show>
+
+                          <span class="inline-flex items-center rounded-md border border-border bg-elevated/70 px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                            CPU: {formatGflops(caps().cpuGflops)}
+                          </span>
+
+                          <Show when={caps().gpuGflops}>
+                            <span class="inline-flex items-center rounded-md border border-flops/30 bg-flops/10 px-1.5 py-0.5 font-mono text-[10px] text-flops">
+                              GPU: {formatGflops(caps().gpuGflops)}
+                            </span>
+                          </Show>
+
+                          <For each={caps().tags}>
+                            {(tag) => (
+                              <span class="inline-flex items-center rounded-full border border-border bg-subtle px-1.5 py-0.5 text-[10px] text-dim">
+                                {tag}
+                              </span>
+                            )}
+                          </For>
+                        </div>
+                      </td>
+
+                      <td class="col-start-1 row-start-3 border-t border-border/60 pr-2 pt-2 font-mono text-[11px] tabular-nums md:table-cell md:border-0 md:px-3 md:py-2.5 md:align-top md:whitespace-nowrap">
+                        <div class="flex items-center gap-2 md:flex-col md:items-start md:gap-0.5">
+                          <span class="text-ink">{worker.completedTasks} ok</span>
+                          <Show when={worker.failedTasks > 0}>
+                            <span class="text-err">{worker.failedTasks} fail</span>
+                          </Show>
+                        </div>
+                      </td>
+
+                      <td class="col-start-2 row-start-3 justify-self-stretch border-t border-border/60 pt-2 text-right font-mono text-[11px] tabular-nums md:table-cell md:border-0 md:px-3 md:py-2.5 md:text-left md:align-top md:whitespace-nowrap">
+                        <Show
+                          when={telBits().length > 0 || goalLabel() !== null}
+                          fallback={<span class="text-dim">-</span>}
+                        >
+                          <div class="flex flex-wrap items-center justify-end gap-1.5 md:flex-col md:items-start md:gap-1">
+                            <For each={telBits()}>
+                              {(bit) => <span class="text-muted">{bit}</span>}
+                            </For>
+                            <Show when={goalLabel()}>
+                              {(label) => (
+                                <span class="inline-flex items-center rounded-full border border-accent/35 bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                                  {label()}
+                                </span>
+                              )}
                             </Show>
                           </div>
                         </Show>
-                      </td>
-                      <td data-label="CPU & Cores">
-                        <div class="mono" style={{ 'font-weight': 600 }}>
-                          {caps().cores} cores
-                        </div>
-                        <div class="job-meta" style={{ 'margin-top': '3px', gap: '4px' }}>
-                          <span class="badge badge-muted">{caps().platform}</span>
-                          <Show when={caps().wasmSimd}>
-                            <span class="badge badge-accent">SIMD</span>
-                          </Show>
-                        </div>
-                      </td>
-                      <td data-label="RAM" class="mono">
-                        <Show
-                          when={caps().memoryGb > 0}
-                          fallback={<span class="badge badge-muted">Hidden</span>}
-                        >
-                          <span class="badge badge-muted">{caps().memoryGb} GiB</span>
-                        </Show>
-                      </td>
-                      <td data-label="Disk (OPFS)">
-                        <Show
-                          when={caps().opfs}
-                          fallback={<span class="badge badge-muted">No OPFS</span>}
-                        >
-                          <div class="mono">
-                            {caps().diskAvailableBytes
-                              ? `${formatBytes(caps().diskAvailableBytes)} free`
-                              : 'Ready'}
-                          </div>
-                          <Show when={caps().diskQuotaBytes}>
-                            <div class="job-meta">
-                              Quota {formatBytes(caps().diskQuotaBytes)}
-                            </div>
-                          </Show>
-                        </Show>
-                      </td>
-                      <td data-label="NPU">
-                        <Show
-                          when={caps().npu}
-                          fallback={<span class="badge badge-muted">None</span>}
-                        >
-                          <span class="badge badge-success">
-                            {caps().npuBackend || 'WebNN'}
-                          </span>
-                        </Show>
-                      </td>
-                      <td data-label="FLOPS" class="mono">
-                        <div style={{ display: 'flex', 'flex-direction': 'column', gap: '3px' }}>
-                          <span class="badge badge-muted">
-                            CPU: {formatGflops(caps().cpuGflops)}
-                          </span>
-                          <span
-                            class={`badge ${caps().gpuGflops ? 'badge-accent' : 'badge-muted'}`}
-                          >
-                            GPU: {formatGflops(caps().gpuGflops)}
-                          </span>
-                        </div>
-                      </td>
-                      <td data-label="Tasks" class="mono">
-                        <div>{worker.completedTasks} ok</div>
-                        <Show when={worker.failedTasks > 0}>
-                          <div style={{ color: 'var(--danger)' }}>
-                            {worker.failedTasks} fail
-                          </div>
-                        </Show>
-                      </td>
-                      <td data-label="Tags">
-                        <div class="tag-list">
-                          <Show
-                            when={caps().tags.length > 0}
-                            fallback={<span class="job-meta">-</span>}
-                          >
-                            <For each={caps().tags}>
-                              {(tag) => <span class="badge badge-muted">{tag}</span>}
-                            </For>
-                          </Show>
-                        </div>
-                      </td>
-                      <td data-label="Seen" class="mono" style={{ 'white-space': 'nowrap' }}>
-                        {formatRelativeTime(worker.lastHeartbeatAt)}
                       </td>
                     </tr>
                   );

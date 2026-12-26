@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { GridClient } from '@tabgrid/engine';
 import { validateCapabilities, type JobRecord, type TaskRecord } from '@tabgrid/protocol';
 import {
+  formatDiagnosticsTable,
   formatHistoryTable,
   formatMetricsReport,
   parseCliArgs,
@@ -10,9 +11,13 @@ import {
   runCli,
   type MetricsPayload
 } from '../src/cli.js';
-import { probeNodeCapabilities, runTerminalWorker } from '../src/node_worker.js';
+import {
+  probeNodeCapabilities,
+  reportCliDiagnostic,
+  runTerminalWorker
+} from '../src/node_worker.js';
 import { createCoordinatorServer, type CoordinatorServer } from '../src/server.js';
-import { GridStore } from '../src/store.js';
+import { GridStore, type DiagnosticEventRecord } from '../src/store.js';
 
 interface TestHarness {
   store: GridStore;
@@ -551,5 +556,371 @@ describe('CLI join, metrics, and history commands', () => {
     });
     expect(code).toBe(1);
     expect(stderr[0]).toContain('--concurrency');
+  });
+});
+
+describe('Unified diagnostics backend, CLI errors, and terminal worker reporting', () => {
+  it('stores, filters, clamps limit, and ring-trims diagnostic events at 2000 rows', () => {
+    const store = new GridStore(':memory:');
+    try {
+      const baseTs = Date.parse('2026-12-26T12:00:00.000Z');
+      const e1 = store.recordDiagnostic({
+        timestamp: baseTs,
+        source: 'ui',
+        level: 'error',
+        category: 'render_crash',
+        message: 'Component blew up',
+        stack: 'Error: boom\n  at render',
+        workerId: 'wrk-ui-1',
+        taskId: 'tsk-1',
+        jobId: 'job-1',
+        context: { view: 'overview' }
+      });
+      expect(e1.id).toBeGreaterThan(0);
+      expect(e1.context).toEqual({ view: 'overview' });
+      expect(e1.stack).toContain('Error: boom');
+
+      store.recordDiagnostic({
+        timestamp: baseTs + 1000,
+        source: 'cli',
+        level: 'warn',
+        category: 'connection_lost',
+        message: 'Lost connection',
+        workerId: 'wrk-cli-1'
+      });
+
+      expect(store.listDiagnostics({ source: 'ui' })).toHaveLength(1);
+      expect(store.listDiagnostics({ level: 'warn' })[0]?.workerId).toBe('wrk-cli-1');
+      expect(store.listDiagnostics({ workerId: 'wrk-ui-1' })[0]?.category).toBe('render_crash');
+      expect(store.listDiagnostics({ since: baseTs + 500 })).toHaveLength(1);
+      expect(store.listDiagnostics({ limit: 0 })).toEqual([]);
+      expect(store.listDiagnostics({ limit: -5 })).toEqual([]);
+
+      // Insert 2010 more rows to verify ring-trimming keeps at most 2000 newest events.
+      for (let i = 0; i < 2010; i++) {
+        store.recordDiagnostic({
+          timestamp: baseTs + 2000 + i,
+          source: 'engine',
+          level: 'info',
+          category: 'bulk',
+          message: `msg-${i}`
+        });
+      }
+
+      const maxPage = store.listDiagnostics({ limit: 999 });
+      expect(maxPage).toHaveLength(500);
+      expect(maxPage[0]?.message).toBe('msg-2009');
+
+      // Verify total rows trimmed to 2000 by querying far-back rows.
+      const oldestUi = store.listDiagnostics({ source: 'ui' });
+      expect(oldestUi).toHaveLength(0);
+      const oldestCli = store.listDiagnostics({ source: 'cli' });
+      expect(oldestCli).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('serves POST /api/diagnostics, GET /api/diagnostics with filters, and auto-logs 5xx errors', async () => {
+    const harness = await createHarness();
+
+    // Validation errors -> 400
+    const badSource = await fetch(`${harness.url}/api/diagnostics`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: 'unknown',
+        level: 'error',
+        category: 'test',
+        message: 'bad source'
+      })
+    });
+    expect(badSource.status).toBe(400);
+
+    const badLevel = await fetch(`${harness.url}/api/diagnostics`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: 'ui',
+        level: 'critical',
+        category: 'test',
+        message: 'bad level'
+      })
+    });
+    expect(badLevel.status).toBe(400);
+
+    const baseTs = Date.parse('2026-12-26T12:00:00.000Z');
+    const postRes = await fetch(`${harness.url}/api/diagnostics`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: 'executor',
+        level: 'error',
+        category: 'wasm_trap',
+        message: 'RuntimeError: unreachable',
+        stack: 'RuntimeError: unreachable\n  at kernel',
+        workerId: 'wrk-42',
+        taskId: 'tsk-7',
+        jobId: 'job-3',
+        context: { attempt: 2 },
+        timestamp: baseTs
+      })
+    });
+    expect(postRes.status).toBe(201);
+    const posted = (await postRes.json()) as { ok: boolean; event: DiagnosticEventRecord };
+    expect(posted.ok).toBe(true);
+    expect(posted.event.source).toBe('executor');
+    expect(posted.event.workerId).toBe('wrk-42');
+    expect(posted.event.context).toEqual({ attempt: 2 });
+
+    await fetch(`${harness.url}/api/diagnostics`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: 'cli',
+        level: 'warn',
+        category: 'connection_lost',
+        message: 'Dropped briefly',
+        workerId: 'wrk-99',
+        timestamp: baseTs + 5000
+      })
+    });
+
+    const filteredRes = await fetch(
+      `${harness.url}/api/diagnostics?source=executor&level=error&workerId=wrk-42&since=${baseTs}&limit=10`
+    );
+    expect(filteredRes.status).toBe(200);
+    const filtered = (await filteredRes.json()) as { events: DiagnosticEventRecord[] };
+    expect(filtered.events).toHaveLength(1);
+    expect(filtered.events[0]?.category).toBe('wasm_trap');
+
+    // Trigger a genuine coordinator-level 500 error and confirm it is auto-logged.
+    const origGetSnapshot = harness.store.getSnapshot.bind(harness.store);
+    harness.store.getSnapshot = () => {
+      throw new Error('simulated coordinator boom');
+    };
+    const fiveHundredRes = await fetch(`${harness.url}/api/snapshot`);
+    expect(fiveHundredRes.status).toBe(500);
+    harness.store.getSnapshot = origGetSnapshot;
+
+    const coordErrRes = await fetch(
+      `${harness.url}/api/diagnostics?source=coordinator&level=error`
+    );
+    expect(coordErrRes.status).toBe(200);
+    const coordErrs = (await coordErrRes.json()) as { events: DiagnosticEventRecord[] };
+    expect(coordErrs.events.some((e) => e.category === 'http_5xx' && e.message.includes('simulated coordinator boom'))).toBe(true);
+  });
+
+  it('supports tabgrid errors and tabgrid diagnostics alias with --json and table output', async () => {
+    const harness = await createHarness();
+    harness.store.recordDiagnostic({
+      timestamp: Date.parse('2026-12-26T12:15:00.000Z'),
+      source: 'cli',
+      level: 'error',
+      category: 'task_failed',
+      message: 'Failed to load module',
+      workerId: 'term-1'
+    });
+    harness.store.recordDiagnostic({
+      timestamp: Date.parse('2026-12-26T12:16:00.000Z'),
+      source: 'ui',
+      level: 'warn',
+      category: 'slow_frame',
+      message: 'Frame took 120ms',
+      workerId: 'web-1'
+    });
+
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const io = {
+      stdout: (l: string) => stdout.push(l),
+      stderr: (l: string) => stderr.push(l),
+      readStdin: async () => ''
+    };
+
+    const jsonCode = await runCli(
+      ['errors', '--url', harness.url, '--source', 'cli', '--level', 'error', '--worker', 'term-1', '--limit', '10', '--json'],
+      io
+    );
+    expect(jsonCode).toBe(0);
+    expect(stderr).toHaveLength(0);
+    const parsed = JSON.parse(stdout[0]!) as { events: DiagnosticEventRecord[] };
+    expect(parsed.events).toHaveLength(1);
+    expect(parsed.events[0]?.category).toBe('task_failed');
+
+    stdout.length = 0;
+    const tableCode = await runCli(
+      ['diagnostics', '--url', harness.url, '--since', '2026-12-26T12:00:00Z'],
+      io
+    );
+    expect(tableCode).toBe(0);
+    expect(stdout[0]).toContain('Timestamp');
+    expect(stdout[0]).toContain('Level');
+    expect(stdout[0]).toContain('Source');
+    expect(stdout[0]).toContain('Category');
+    expect(stdout[0]).toContain('Worker');
+    expect(stdout[0]).toContain('Message');
+    expect(stdout[0]).toContain('task_failed');
+    expect(stdout[0]).toContain('slow_frame');
+
+    expect(formatDiagnosticsTable([])).toBe('No diagnostic events recorded.');
+  });
+
+  it('reports task failure diagnostics from terminal worker and handles unreachable coordinator safely', async () => {
+    const unreachableOk = await reportCliDiagnostic('http://127.0.0.1:1', {
+      level: 'error',
+      category: 'uncaught_exception',
+      message: 'should not throw'
+    });
+    expect(unreachableOk).toBe(false);
+
+    const harness = await createHarness();
+    const admin = new GridClient(harness.url);
+
+    // Enqueue a task that fails immediately (unknown builtin demo).
+    const created = await admin.createJob({
+      name: 'terminal-worker-fail-diag',
+      tasks: [
+        {
+          key: 'bad-demo',
+          executor: 'builtin-demo',
+          payload: { demo: 'nonexistent-demo-kind' },
+          maxAttempts: 1,
+          requirements: { tags: ['node-cli'] }
+        }
+      ]
+    });
+
+    const controller = new AbortController();
+    const lines: string[] = [];
+
+    const workerPromise = runTerminalWorker({
+      url: harness.url,
+      workerId: 'term-diag-1',
+      name: 'diag-box',
+      runBenchmark: false,
+      json: true,
+      signal: controller.signal,
+      pollMinBackoffMs: 20,
+      pollMaxBackoffMs: 50,
+      stdout: (l) => lines.push(l)
+    });
+
+    const finished = await waitForJobTerminal(harness.url, created.job.id);
+    expect(finished.job.status).toBe('failed');
+
+    // Give fire-and-forget POST /api/diagnostics a brief moment to land.
+    const deadline = Date.now() + 3_000;
+    let events: DiagnosticEventRecord[] = [];
+    while (Date.now() < deadline) {
+      events = harness.store.listDiagnostics({ source: 'cli', workerId: 'term-diag-1' });
+      if (events.some((e) => e.category === 'task_failed')) {
+        break;
+      }
+      await sleep(25);
+    }
+
+    controller.abort();
+    await workerPromise;
+
+    const taskFailedDiag = events.find((e) => e.category === 'task_failed');
+    expect(taskFailedDiag).toBeDefined();
+    expect(taskFailedDiag?.level).toBe('error');
+    expect(taskFailedDiag?.taskId).toBe(created.tasks[0]!.id);
+    expect(taskFailedDiag?.jobId).toBe(created.job.id);
+
+    // Verify NDJSON includes goal progress events cleanly too.
+    const ndjson = lines.map((l) => JSON.parse(l) as { event: string });
+    expect(ndjson[0]?.event).toBe('subscribed');
+    expect(ndjson.some((e) => e.event === 'goal')).toBe(true);
+    expect(ndjson[ndjson.length - 1]?.event).toBe('stopped');
+  });
+
+  it('surfaces reconnecting state and reports connection_lost / connection_recovered diagnostics', async () => {
+    const harness = await createHarness();
+    const lines: string[] = [];
+    const controller = new AbortController();
+
+    // Intercept coordinator calls to simulate a temporary network outage, then recover.
+    const origFetch = globalThis.fetch;
+    let failNetwork = true;
+    let failedHealthChecks = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (
+        failNetwork &&
+        (urlStr.includes('/heartbeat') ||
+          urlStr.includes('/claim') ||
+          urlStr.includes('/api/health') ||
+          urlStr.includes('/api/diagnostics'))
+      ) {
+        if (urlStr.includes('/api/health')) {
+          failedHealthChecks += 1;
+          if (failedHealthChecks >= 1) {
+            failNetwork = false;
+          }
+        }
+        throw new TypeError('simulated network drop');
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const workerPromise = runTerminalWorker({
+        url: harness.url,
+        workerId: 'term-reconn-1',
+        name: 'reconn-box',
+        runBenchmark: false,
+        json: true,
+        signal: controller.signal,
+        heartbeatIntervalMs: 30,
+        busyHeartbeatMs: 30,
+        maxMissedHeartbeats: 2,
+        reconnectBaseMs: 30,
+        reconnectMaxMs: 60,
+        pollMinBackoffMs: 120,
+        pollMaxBackoffMs: 240,
+        stdout: (l) => lines.push(l)
+      });
+
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const parsed = lines.map((l) => JSON.parse(l) as { event: string; state?: string; previousState?: string });
+        const sawReconnect = parsed.some((e) => e.event === 'state' && e.state === 'reconnecting');
+        const sawRecover = parsed.some(
+          (e) => e.event === 'state' && e.state === 'running' && e.previousState === 'reconnecting'
+        );
+        if (sawReconnect && sawRecover) {
+          break;
+        }
+        await sleep(25);
+      }
+
+      const diagDeadline = Date.now() + 3_000;
+      let diags: DiagnosticEventRecord[] = [];
+      while (Date.now() < diagDeadline) {
+        diags = harness.store.listDiagnostics({ source: 'cli', workerId: 'term-reconn-1' });
+        if (
+          diags.some((d) => d.category === 'connection_lost') &&
+          diags.some((d) => d.category === 'connection_recovered')
+        ) {
+          break;
+        }
+        await sleep(25);
+      }
+
+      controller.abort();
+      await workerPromise;
+
+      const parsed = lines.map((l) => JSON.parse(l) as { event: string; state?: string; previousState?: string });
+      expect(parsed.some((e) => e.event === 'state' && e.state === 'reconnecting')).toBe(true);
+      expect(
+        parsed.some((e) => e.event === 'state' && e.state === 'running' && e.previousState === 'reconnecting')
+      ).toBe(true);
+      expect(diags.some((d) => d.category === 'connection_lost' && d.level === 'warn')).toBe(true);
+      expect(diags.some((d) => d.category === 'connection_recovered' && d.level === 'info')).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

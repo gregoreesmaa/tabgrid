@@ -30,8 +30,36 @@ const ALLOWED_DATA_MIME_RE =
   /^data:(?:text|application)\/javascript(?:;charset=[^;,]+)?(?:;base64)?,/i;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
+function assertSafePath(rawPath: string, originalUrl: string): void {
+  if (rawPath.includes('\\')) {
+    throw new Error(`js-module entrypoint "${originalUrl}" cannot contain backslashes`);
+  }
+  const pathPart = rawPath.split(/[?#]/, 1)[0] ?? '';
+  if (pathPart.split('/').includes('..')) {
+    throw new Error(
+      `js-module entrypoint "${originalUrl}" cannot contain ".." path-traversal segments`,
+    );
+  }
+  let decoded = pathPart;
+  try {
+    decoded = decodeURIComponent(pathPart);
+  } catch {
+    // Reject malformed percent-encoding only if needed; keep raw check above.
+    throw new Error(`js-module entrypoint "${originalUrl}" contains malformed percent-encoding`);
+  }
+  if (decoded.includes('\\')) {
+    throw new Error(`js-module entrypoint "${originalUrl}" cannot contain backslashes`);
+  }
+  if (decoded.split('/').includes('..')) {
+    throw new Error(
+      `js-module entrypoint "${originalUrl}" cannot contain ".." path-traversal segments`,
+    );
+  }
+}
+
 /**
  * Validates that a module entrypoint is a safe http, https, blob, or relative URL.
+ * Rejects backslashes and `..` path-traversal segments.
  * Data URLs are permitted only when explicitly enabled via options.
  */
 export function validateModuleUrl(
@@ -58,11 +86,16 @@ export function validateModuleUrl(
   if (schemeMatch) {
     const scheme = schemeMatch[1]!.toLowerCase();
     if (scheme === 'http' || scheme === 'https' || scheme === 'blob') {
+      assertSafePath(url, url);
+      let parsed: URL;
       try {
         // Confirm the absolute URL parses cleanly.
-        new URL(url);
+        parsed = new URL(url);
       } catch {
         throw new Error(`Invalid js-module URL: "${url}"`);
+      }
+      if (scheme === 'http' || scheme === 'https') {
+        assertSafePath(parsed.pathname, url);
       }
       return url;
     }
@@ -84,7 +117,8 @@ export function validateModuleUrl(
     );
   }
 
-  // Relative URL (e.g. "./mod.js", "../mod.js", "/assets/mod.js", "tasks/mod.js").
+  // Relative URL (e.g. "./mod.js", "/assets/mod.js", "tasks/mod.js").
+  assertSafePath(url, url);
   return url;
 }
 

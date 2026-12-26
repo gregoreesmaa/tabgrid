@@ -21,21 +21,33 @@ terminal job statuses in `wait`.
 
 ### `serve`
 
-Start the HTTP/SSE coordinator server, SQLite WAL database, static asset host,
-and built WebUI.
+Start the HTTP/HTTPS/SSE coordinator server, SQLite WAL database, static asset
+host, and built WebUI.
 
 Flags: `--port` (`8765`), `--host` (`0.0.0.0`), `--db` (`./tabgrid.db`),
 `--assets` (`./assets`), `--ui` (`./packages/ui/dist`), `--coop-coep`,
-`--cors-origin` (`*`), `--reaper-interval-ms`.
+`--cors-origin` (`*`), `--reaper-interval-ms`, `--tls-cert <path>`,
+`--tls-key <path>`, `--https-port` (`8443`).
+
+Supply `--tls-cert` and `--tls-key` together (or env vars `TABGRID_TLS_CERT`,
+`TABGRID_TLS_KEY`, `TABGRID_HTTPS_PORT`) to run native HTTPS alongside HTTP.
+Remote LAN browsers require a secure context (`https://`) to enable **WebGPU**,
+**OPFS**, **Screen Wake Lock**, **WebNN**, and **`crypto.subtle`** (SHA-256
+asset verification).
 
 ```bash
 tabgrid serve --host 0.0.0.0 --port 8765 --assets ./assets --db ./tabgrid.db --json
+
+# Dual HTTP + native HTTPS for remote LAN browsers
+tabgrid serve --host 0.0.0.0 --port 8765 \
+  --tls-cert ./certs/lan.crt --tls-key ./certs/lan.key --https-port 8443 \
+  --assets ./assets --db ./tabgrid.db --json
 ```
 
 Example output (startup line):
 
 ```json
-{"ok":true,"url":"http://127.0.0.1:8765","host":"0.0.0.0","port":8765,"db":"/path/to/tabgrid.db","assetsDir":"/path/to/assets","uiDistDir":"/path/to/packages/ui/dist"}
+{"ok":true,"url":"http://127.0.0.1:8765","httpsUrl":"https://127.0.0.1:8443","host":"0.0.0.0","port":8765,"httpsPort":8443,"db":"/path/to/tabgrid.db","assetsDir":"/path/to/assets","uiDistDir":"/path/to/packages/ui/dist"}
 ```
 
 ---
@@ -95,7 +107,10 @@ Example NDJSON output with `--json`:
 
 ### `nodes`
 
-List all registered/connected worker nodes and their reported capabilities.
+List all registered/connected worker nodes, their reported capabilities, and
+latest live telemetry (`RTT`, `RATE` in tasks/min with active/max lanes, and
+current `GOAL` completion/stage). Workers in transit after a network drop show
+status `reconnecting`.
 
 ```bash
 tabgrid nodes --json
@@ -136,6 +151,34 @@ Example output:
     }
   ]
 }
+```
+
+---
+
+### `telemetry <workerId>`
+
+Query `GET /api/workers/:id/telemetry` and print recent runner performance
+samples (`Timestamp`, `Conn`, `Lanes`, `CPU%`, `Heap MB`, `Tasks/min`,
+`Avg ms`, `P95 ms`, `RTT ms`, `Battery`, and goal progress/units/stage/`eta`).
+
+Flags: `--since <30m|1h|24h|7d|ISO|<epochMs>>`, `--limit <N>` (default `50`),
+`--json`.
+
+```bash
+tabgrid telemetry wrk_1c9e... --since 1h --limit 50
+tabgrid telemetry wrk_1c9e... --json
+```
+
+---
+
+### `errors`
+
+Query `GET /api/diagnostics` to inspect unified client diagnostic and error
+reports captured automatically from subscribed browser UI tabs and CLI runners.
+
+```bash
+tabgrid errors
+tabgrid errors --json
 ```
 
 ---
@@ -276,7 +319,8 @@ Example output:
 ### `status <jobId>`
 
 Inspect a single job and all of its tasks (status, worker assignment, progress,
-attempts, timing, and errors).
+checkpoint sequence/units/stage/`(resumed)` marker, goal ETA, attempts, timing,
+and errors).
 
 ```bash
 tabgrid status job_9a7b... --json

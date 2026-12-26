@@ -15,7 +15,7 @@ Core TabGrid only sees:
 
 | File | Purpose |
 | --- | --- |
-| `omr_task_module.ts` | Generic `js-module` adapter exporting `run(payload, ctx)` and `createOmrTaskRunner()`. Fetches model/image assets via `ctx.fetchAsset(...)` (OPFS-cached), loads `payload.runtimeUrl`, runs single-page decode with `payload.decodeFlags`, reports progress, and returns `{ pageId, bekern, musicxml?, uncertainty?, elapsedMs, backend }`. |
+| `omr_task_module.ts` | Generic `js-module` adapter exporting `run(payload, ctx)` and `createOmrTaskRunner()`. Supports both single-page (`payload.pageId`) and multi-page (`payload.pages[]`) execution with OPFS-cached `ctx.fetchAsset(...)`, goal telemetry (`ctx.reportGoal`), and resumable per-page checkpointing (`ctx.checkpoint` / `ctx.saveCheckpoint`). |
 | `generate_omr_job.mjs` | Zero-dependency Node 24 CLI that turns a JSON or JSONL page manifest into a valid TabGrid `JobSpec`. |
 | `omr-eval-job.example.json` | Example WebGPU INT4 (`86 MB`) evaluation job spec using placeholder `http://coordinator.local:8765/assets/...` URLs. |
 | `rism-pseudo-job.example.json` | Example WASM SIMD INT8 (`141 MB`) pseudo-labeling job spec for heterogeneous devices. |

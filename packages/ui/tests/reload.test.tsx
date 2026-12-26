@@ -1,0 +1,861 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+import indexHtml from '../index.html?raw';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { VolunteerNode } from '@tabgrid/engine';
+import type { ClusterSnapshot, DeviceCapabilities, GridEvent, WorkerRecord } from '@tabgrid/protocol';
+import { createGridStore } from '../src/state/gridStore';
+import {
+  AUTO_RESUBSCRIBE_KEY,
+  LAST_BUILD_VERSION_KEY,
+  PENDING_RELOAD_FROM_KEY,
+  buildCacheBustedUrl,
+  consumeAutoResubscribeFlag,
+  markReloadPending,
+  shouldHandleReloadEvent,
+  stripCacheBustParam
+} from '../src/utils/reload_control';
+
+const originalFetch = globalThis.fetch;
+const originalEventSource = globalThis.EventSource;
+
+const SAMPLE_CAPS: DeviceCapabilities = {
+  webgpu: false,
+  shaderF16: false,
+  maxBufferSize: 0,
+  wasmSimd: true,
+  cores: 8,
+  memoryGb: 16,
+  opfs: true,
+  wakeLock: false,
+  platform: 'windows',
+  gpuVendor: '',
+  gpuRenderer: '',
+  tags: ['test']
+};
+
+function makeSnapshot(buildVersion?: string): ClusterSnapshot {
+  return {
+    timestamp: Date.now(),
+    ...(buildVersion !== undefined ? { buildVersion } : {}),
+    stats: {
+      onlineWorkers: 0,
+      busyWorkers: 0,
+      totalJobs: 0,
+      activeJobs: 0,
+      pendingTasks: 0,
+      leasedTasks: 0,
+      completedTasks: 0,
+      failedTasks: 0,
+      cancelledTasks: 0
+    },
+    workers: [],
+    jobs: [],
+    recentTasks: []
+  };
+}
+
+function makeWorker(id = 'w-self'): WorkerRecord {
+  return {
+    id,
+    name: 'Test Tab',
+    status: 'online',
+    capabilities: SAMPLE_CAPS,
+    completedTasks: 0,
+    failedTasks: 0,
+    lastHeartbeatAt: Date.now(),
+    connectedAt: Date.now()
+  };
+}
+
+function installMockEventSource() {
+  const listeners = new Map<string, Array<(ev: Event) => void>>();
+
+  class MockEventSource {
+    static CLOSED = 2;
+    readyState = 1;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(public url: string) {
+      queueMicrotask(() => this.onopen?.());
+    }
+    addEventListener(type: string, cb: (ev: Event) => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(cb);
+      listeners.set(type, list);
+    }
+    close() {
+      this.readyState = 2;
+    }
+  }
+
+  globalThis.EventSource = MockEventSource as unknown as typeof EventSource;
+
+  return {
+    emit(event: GridEvent) {
+      const list = listeners.get(event.type) ?? [];
+      const msg = { data: JSON.stringify(event) } as MessageEvent;
+      for (const cb of list) {
+        cb(msg);
+      }
+    }
+  };
+}
+
+function extractWatchdogScript(): string {
+  const matches = Array.from(indexHtml.matchAll(/<script>([\s\S]*?)<\/script>/g));
+  const watchdog = matches.find((m) => m[1]?.includes('__TABGRID_BOOT_OK__'));
+  if (!watchdog?.[1]) {
+    throw new Error('Could not locate inline boot watchdog script in packages/ui/index.html');
+  }
+  return watchdog[1];
+}
+
+function mountWatchdogInHarness(opts: {
+  fetchMock: ReturnType<typeof vi.fn>;
+  href?: string;
+  pathname?: string;
+}) {
+  const replace = vi.fn();
+  const winListeners = new Map<string, Array<{ fn: EventListener; capture: boolean }>>();
+
+  const locationMock = {
+    href: opts.href ?? 'http://127.0.0.1:8765/?tab=device#top',
+    pathname: opts.pathname ?? '/'
+  } as { href: string; pathname: string; replace: typeof replace };
+  locationMock.replace = replace;
+
+  const mockWindow = {
+    __TABGRID_BOOT_OK__: undefined as undefined | ((buildVersion?: string) => void),
+    __TABGRID_BOOT_FAIL__: undefined as
+      | undefined
+      | ((phase: string, message: string, stack?: string) => void),
+    sessionStorage: window.sessionStorage,
+    localStorage: window.localStorage,
+    fetch: opts.fetchMock,
+    location: locationMock,
+    addEventListener(type: string, fn: EventListener, capture = false) {
+      const list = winListeners.get(type) ?? [];
+      list.push({ fn, capture: Boolean(capture) });
+      winListeners.set(type, list);
+    },
+    removeEventListener(type: string, fn: EventListener, capture = false) {
+      const list = winListeners.get(type) ?? [];
+      winListeners.set(
+        type,
+        list.filter((entry) => !(entry.fn === fn && entry.capture === Boolean(capture)))
+      );
+    },
+    dispatch(type: string, event: unknown) {
+      const list = [...(winListeners.get(type) ?? [])];
+      for (const entry of list) {
+        entry.fn(event as Event);
+      }
+    }
+  };
+
+  const script = extractWatchdogScript();
+  const runner = new Function(
+    'window',
+    'document',
+    'setTimeout',
+    'clearTimeout',
+    'URL',
+    'Date',
+    script
+  );
+  runner(mockWindow, document, globalThis.setTimeout, globalThis.clearTimeout, URL, Date);
+
+  return {
+    mockWindow,
+    replace,
+    listenerCount(type: string) {
+      return (winListeners.get(type) ?? []).length;
+    }
+  };
+}
+
+async function flushAsync(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  globalThis.EventSource = originalEventSource;
+  window.sessionStorage.clear();
+  window.localStorage.clear();
+  document.body.innerHTML = '';
+  window.history.replaceState(null, '', '/');
+  delete (window as { __TABGRID_BOOT_OK__?: unknown }).__TABGRID_BOOT_OK__;
+  delete (window as { __TABGRID_BOOT_FAIL__?: unknown }).__TABGRID_BOOT_FAIL__;
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('reload_control helpers', () => {
+  it('sets, replaces, and strips _v while preserving params and hash', () => {
+    expect(buildCacheBustedUrl('http://127.0.0.1:8765/?foo=bar#section', 1234)).toBe(
+      'http://127.0.0.1:8765/?foo=bar&_v=1234#section'
+    );
+    expect(buildCacheBustedUrl('http://127.0.0.1:8765/?_v=111&foo=bar#section', 222)).toBe(
+      'http://127.0.0.1:8765/?_v=222&foo=bar#section'
+    );
+    expect(buildCacheBustedUrl('/dashboard?a=1#h', 99)).toBe('/dashboard?a=1&_v=99#h');
+
+    expect(stripCacheBustParam('http://127.0.0.1:8765/?foo=bar&_v=1234#section')).toBe(
+      'http://127.0.0.1:8765/?foo=bar#section'
+    );
+    expect(stripCacheBustParam('http://127.0.0.1:8765/?_v=1234#section')).toBe(
+      'http://127.0.0.1:8765/#section'
+    );
+    expect(stripCacheBustParam('http://127.0.0.1:8765/?_v=1234')).toBe(
+      'http://127.0.0.1:8765/'
+    );
+    expect(stripCacheBustParam('/dashboard?_v=5&a=1#top')).toBe('/dashboard?a=1#top');
+    expect(stripCacheBustParam('/dashboard?a=1')).toBe('/dashboard?a=1');
+  });
+
+  it('persists and consumes autoResubscribe and pendingReloadFrom flags', () => {
+    markReloadPending({ wasSubscribed: true, buildVersion: '0.1.0-v1' });
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBe('1');
+    expect(window.sessionStorage.getItem(PENDING_RELOAD_FROM_KEY)).toBe('0.1.0-v1');
+
+    expect(consumeAutoResubscribeFlag()).toBe(true);
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBeNull();
+    expect(consumeAutoResubscribeFlag()).toBe(false);
+
+    window.sessionStorage.setItem(AUTO_RESUBSCRIBE_KEY, '1');
+    markReloadPending({ wasSubscribed: false });
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBeNull();
+    expect(window.sessionStorage.getItem(PENDING_RELOAD_FROM_KEY)).toBeNull();
+  });
+
+  it('matches broadcast, target, and non-matching worker.reload events', () => {
+    expect(shouldHandleReloadEvent(undefined, 'w-1')).toBe(true);
+    expect(shouldHandleReloadEvent('', 'w-1')).toBe(true);
+    expect(shouldHandleReloadEvent('  ', null)).toBe(true);
+    expect(shouldHandleReloadEvent('w-1', 'w-1')).toBe(true);
+    expect(shouldHandleReloadEvent('w-2', 'w-1')).toBe(false);
+    expect(shouldHandleReloadEvent('w-2', null)).toBe(false);
+    expect(shouldHandleReloadEvent('w-2', undefined)).toBe(false);
+  });
+});
+
+describe('gridStore remote reload & boot lifecycle', () => {
+  it('drains subscribed client, sets autoResubscribe, and navigates with _v on broadcast worker.reload; ignores other workerId', async () => {
+    const sse = installMockEventSource();
+    const navigateTo = vi.fn();
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-build1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const subscribeSpy = vi
+      .spyOn(VolunteerNode.prototype, 'subscribe')
+      .mockResolvedValue(makeWorker('w-self'));
+    const drainSpy = vi
+      .spyOn(VolunteerNode.prototype, 'drainAndStop')
+      .mockResolvedValue(undefined);
+    const getStateSpy = vi
+      .spyOn(VolunteerNode.prototype, 'getState')
+      .mockReturnValue('running');
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo
+    });
+
+    const bootOkSpy = vi.fn();
+    (window as { __TABGRID_BOOT_OK__?: unknown }).__TABGRID_BOOT_OK__ = bootOkSpy;
+
+    await store.init();
+    await flushAsync();
+    expect(bootOkSpy).toHaveBeenCalledWith('0.1.0-build1');
+
+    await store.subscribe();
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+    expect(store.workerId()).toBe('w-self');
+
+    // Non-matching workerId must be ignored.
+    sse.emit({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { workerId: 'w-other', reason: 'single-tab' }
+    });
+    await flushAsync();
+    expect(drainSpy).not.toHaveBeenCalled();
+    expect(navigateTo).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBeNull();
+
+    // Broadcast reload drains, flags autoResubscribe + pendingReloadFrom, and cache-busts URL.
+    sse.emit({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { reason: 'new-build' }
+    });
+    await flushAsync();
+
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBe('1');
+    expect(window.sessionStorage.getItem(PENDING_RELOAD_FROM_KEY)).toBe('0.1.0-build1');
+    expect(drainSpy).toHaveBeenCalledTimes(1);
+    expect(navigateTo).toHaveBeenCalledTimes(1);
+    const targetUrl = String(navigateTo.mock.calls[0]?.[0]);
+    expect(new URL(targetUrl).searchParams.get('_v')).toMatch(/^\d+$/);
+
+    getStateSpy.mockRestore();
+    await store.dispose();
+  });
+
+  it('triggers graceful reload when a subsequent snapshot reports a new buildVersion', async () => {
+    const sse = installMockEventSource();
+    const navigateTo = vi.fn();
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo
+    });
+
+    await store.init();
+    await flushAsync();
+    expect(navigateTo).not.toHaveBeenCalled();
+
+    // Same buildVersion does not reload.
+    sse.emit({
+      type: 'snapshot',
+      timestamp: Date.now(),
+      data: makeSnapshot('0.1.0-v1')
+    });
+    await flushAsync();
+    expect(navigateTo).not.toHaveBeenCalled();
+
+    // New buildVersion triggers graceful cache-busted reload.
+    sse.emit({
+      type: 'snapshot',
+      timestamp: Date.now(),
+      data: makeSnapshot('0.1.0-v2')
+    });
+    await flushAsync();
+    expect(navigateTo).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem(PENDING_RELOAD_FROM_KEY)).toBe('0.1.0-v1');
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBeNull();
+
+    await store.dispose();
+  });
+
+  it('strips _v, consumes autoResubscribe, disarms watchdog, and auto-subscribes on init()', async () => {
+    installMockEventSource();
+    window.history.replaceState(null, '', '/?foo=1&_v=123456#panel');
+    window.sessionStorage.setItem(AUTO_RESUBSCRIBE_KEY, '1');
+
+    const bootOkSpy = vi.fn();
+    const bootFailSpy = vi.fn();
+    (window as { __TABGRID_BOOT_OK__?: unknown }).__TABGRID_BOOT_OK__ = bootOkSpy;
+    (window as { __TABGRID_BOOT_FAIL__?: unknown }).__TABGRID_BOOT_FAIL__ = bootFailSpy;
+
+    const subscribeSpy = vi
+      .spyOn(VolunteerNode.prototype, 'subscribe')
+      .mockResolvedValue(makeWorker('w-restored'));
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v2')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS
+    });
+
+    await store.init();
+    await flushAsync();
+
+    expect(window.location.search).toBe('?foo=1');
+    expect(window.location.hash).toBe('#panel');
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBeNull();
+    expect(bootOkSpy).toHaveBeenCalledWith('0.1.0-v2');
+    expect(bootFailSpy).not.toHaveBeenCalled();
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+
+    await store.dispose();
+  });
+
+  it('does NOT call __TABGRID_BOOT_FAIL__ on post-boot snapshot errors, only on initial boot failure', async () => {
+    installMockEventSource();
+    const navigateTo = vi.fn();
+    const bootOkSpy = vi.fn();
+    const bootFailSpy = vi.fn();
+    (window as { __TABGRID_BOOT_OK__?: unknown }).__TABGRID_BOOT_OK__ = bootOkSpy;
+    (window as { __TABGRID_BOOT_FAIL__?: unknown }).__TABGRID_BOOT_FAIL__ = bootFailSpy;
+
+    let failSnapshot = false;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        if (failSnapshot) {
+          throw new TypeError('network down');
+        }
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo
+    });
+
+    await store.init();
+    await flushAsync();
+    expect(bootOkSpy).toHaveBeenCalledTimes(1);
+    expect(bootFailSpy).not.toHaveBeenCalled();
+
+    // Post-boot network loss must never trigger boot failure or reload.
+    failSnapshot = true;
+    await store.applyCoordinatorUrl('http://127.0.0.1:9999');
+    await flushAsync();
+    expect(bootFailSpy).not.toHaveBeenCalled();
+    expect(navigateTo).not.toHaveBeenCalled();
+    await store.dispose();
+
+    // Fresh store failing very first snapshot MUST call __TABGRID_BOOT_FAIL__('initial_connect', ...).
+    const bootOkSpy2 = vi.fn();
+    const bootFailSpy2 = vi.fn();
+    (window as { __TABGRID_BOOT_OK__?: unknown }).__TABGRID_BOOT_OK__ = bootOkSpy2;
+    (window as { __TABGRID_BOOT_FAIL__?: unknown }).__TABGRID_BOOT_FAIL__ = bootFailSpy2;
+
+    const failingStore = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo
+    });
+    await failingStore.init();
+    await flushAsync();
+    expect(bootOkSpy2).not.toHaveBeenCalled();
+    expect(bootFailSpy2).toHaveBeenCalledWith(
+      'initial_connect',
+      expect.stringContaining('network down'),
+      expect.anything()
+    );
+    await failingStore.dispose();
+  });
+});
+
+describe('index.html inline boot-failure self-healing watchdog', () => {
+  it('posts boot_failure with previousWorkingBuildVersion, latches broken v2 from first /api/health, and waits for v3', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+    window.sessionStorage.setItem(AUTO_RESUBSCRIBE_KEY, '1');
+    window.sessionStorage.setItem(LAST_BUILD_VERSION_KEY, 'build-v1');
+    window.sessionStorage.setItem(PENDING_RELOAD_FROM_KEY, 'build-v1');
+
+    let healthVersion = 'build-v2';
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      if (input === '/api/diagnostics') {
+        expect(init?.keepalive).toBe(true);
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      }
+      if (input.startsWith('/api/health?_t=')) {
+        expect(init?.cache).toBe('no-store');
+        return new Response(JSON.stringify({ ok: true, buildVersion: healthVersion }), {
+          status: 200
+        });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const { mockWindow, replace } = mountWatchdogInHarness({ fetchMock });
+
+    mockWindow.dispatch('error', {
+      target: mockWindow,
+      message: 'SyntaxError: broken bundle',
+      error: new Error('SyntaxError: broken bundle')
+    });
+    await flushAsync();
+
+    // Diagnostic sent with previousWorkingBuildVersion separated from broken buildVersion.
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/diagnostics',
+      expect.objectContaining({ method: 'POST', keepalive: true })
+    );
+    const diagBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(diagBody).toMatchObject({
+      source: 'ui',
+      level: 'error',
+      category: 'boot_failure',
+      message: 'SyntaxError: broken bundle',
+      context: {
+        buildVersion: null,
+        previousWorkingBuildVersion: 'build-v1',
+        triggeredByReload: true,
+        consecutiveFailures: 1,
+        phase: 'runtime_error',
+        url: '/'
+      }
+    });
+
+    // Recovery overlay rendered inside #root.
+    const overlay = document.querySelector('[data-tabgrid-recovery="1"]');
+    expect(overlay).toBeInTheDocument();
+    expect(overlay?.textContent).toContain('Recovery mode – waiting for a working build...');
+    expect(overlay?.textContent).toContain('Reload now');
+
+    // Poll 1 (5s): first /api/health returns broken build-v2 -> latches brokenBuildVersion, MUST NOT reload!
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushAsync();
+    expect(replace).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem('tabgrid.brokenBuildVersion')).toBe('build-v2');
+    expect(overlay?.textContent).toContain('Waiting for a newer build than build-v2...');
+
+    // Poll 2 (10s): still build-v2 -> MUST NOT reload.
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushAsync();
+    expect(replace).not.toHaveBeenCalled();
+
+    // Poll 3 (20s backoff): new build-v3 -> MUST reload with _v and keep autoResubscribe.
+    healthVersion = 'build-v3';
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/health'))).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushAsync();
+
+    expect(replace).toHaveBeenCalledTimes(1);
+    const reloadUrl = new URL(String(replace.mock.calls[0]?.[0]));
+    expect(reloadUrl.searchParams.get('_v')).toMatch(/^\d+$/);
+    expect(reloadUrl.searchParams.get('tab')).toBe('device');
+    expect(reloadUrl.hash).toBe('#top');
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBe('1');
+    expect(window.sessionStorage.getItem('tabgrid.brokenBuildVersion')).toBe('build-v3');
+  });
+
+  it('prevents infinite reload loop when /api/health omits buildVersion and pauses after cap', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/api/diagnostics') {
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      }
+      if (input.startsWith('/api/health?_t=')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const { mockWindow, replace } = mountWatchdogInHarness({ fetchMock });
+    mockWindow.dispatch('error', {
+      target: mockWindow,
+      message: '   ',
+      error: new Error('   ')
+    });
+    await flushAsync();
+
+    // Whitespace-only message falls back to non-empty default.
+    const diagCall = fetchMock.mock.calls[0] as unknown as [string, RequestInit | undefined];
+    const diagBody = JSON.parse(String(diagCall?.[1]?.body));
+    expect(diagBody.message).toBe('Application failed to boot');
+
+    // Advance across 5+ polls (5+10+20+30+30 = 95s) -> never reloads, pauses auto-reload.
+    await vi.advanceTimersByTimeAsync(120_000);
+    await flushAsync();
+    expect(replace).not.toHaveBeenCalled();
+    const overlay = document.querySelector('[data-tabgrid-recovery="1"]');
+    expect(overlay?.textContent).toContain(
+      'Recovery paused after repeated failures – waiting for a newer build'
+    );
+  });
+
+  it('validates custom coordinatorUrl /api/health + /api/snapshot, caps retries, and offers reset button', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+    window.localStorage.setItem('tabgrid.coordinatorUrl', 'http://192.168.1.50:9000/');
+    window.sessionStorage.setItem('tabgrid.bootFailures', '4');
+
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: string) => {
+      requestedUrls.push(input);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const { mockWindow, replace } = mountWatchdogInHarness({ fetchMock });
+    mockWindow.__TABGRID_BOOT_FAIL__?.('initial_connect', 'Custom coordinator offline');
+    await flushAsync();
+
+    const overlay = document.querySelector('[data-tabgrid-recovery="1"]') as HTMLElement;
+    expect(overlay).toBeInTheDocument();
+    expect(overlay.textContent).toContain(
+      'Recovery paused after repeated failures – waiting for a newer build'
+    );
+
+    // Must NOT auto-reload after reaching consecutiveFailures === 5.
+    await vi.advanceTimersByTimeAsync(60_000);
+    await flushAsync();
+    expect(replace).not.toHaveBeenCalled();
+
+    // Reset button clears localStorage coordinatorUrl and reloads.
+    const buttons = Array.from(overlay.querySelectorAll('button'));
+    const resetBtn = buttons.find((b) =>
+      b.textContent?.includes('Reset Coordinator URL & Reload')
+    );
+    expect(resetBtn).toBeDefined();
+    resetBtn!.click();
+    expect(window.localStorage.getItem('tabgrid.coordinatorUrl')).toBeNull();
+    expect(window.sessionStorage.getItem('tabgrid.bootFailures')).toBeNull();
+    expect(replace).toHaveBeenCalledTimes(1);
+  });
+
+  it('polls custom coordinator origin /api/health and requires /api/snapshot HTTP 200 before initial_connect reload', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+    window.localStorage.setItem('tabgrid.coordinatorUrl', 'http://192.168.1.50:9000/sub');
+
+    let snapshotStatus = 503;
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: string) => {
+      requestedUrls.push(input);
+      if (input === '/api/diagnostics') {
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      }
+      if (input.startsWith('http://192.168.1.50:9000/api/health?_t=')) {
+        return new Response(JSON.stringify({ ok: true, buildVersion: 'v1' }), { status: 200 });
+      }
+      if (input.startsWith('http://192.168.1.50:9000/api/snapshot?_t=')) {
+        return new Response(snapshotStatus === 200 ? '{}' : 'unavailable', {
+          status: snapshotStatus
+        });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const { mockWindow, replace } = mountWatchdogInHarness({ fetchMock });
+    mockWindow.__TABGRID_BOOT_FAIL__?.('initial_connect', 'Failed to fetch snapshot');
+    await flushAsync();
+
+    // Poll 1 (5s): health OK, snapshot 503 -> MUST NOT reload.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushAsync();
+    expect(requestedUrls.some((u) => u.startsWith('http://192.168.1.50:9000/api/health?_t='))).toBe(true);
+    expect(requestedUrls.some((u) => u.startsWith('http://192.168.1.50:9000/api/snapshot?_t='))).toBe(true);
+    expect(replace).not.toHaveBeenCalled();
+
+    // Poll 2 (10s): health OK, snapshot 200 -> reloads!
+    snapshotStatus = 200;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushAsync();
+    expect(replace).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts hung postDiagnostic (4s) and pollHealth (8s) requests via AbortController', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+
+    const abortedUrls: string[] = [];
+    const fetchMock = vi.fn((input: string, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          abortedUrls.push(input);
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+
+    const { mockWindow } = mountWatchdogInHarness({ fetchMock });
+    mockWindow.dispatch('error', {
+      target: mockWindow,
+      message: 'Hung fetch test'
+    });
+    await flushAsync();
+
+    // Diagnostic aborts after 4s.
+    await vi.advanceTimersByTimeAsync(4_000);
+    await flushAsync();
+    expect(abortedUrls).toContain('/api/diagnostics');
+
+    // First poll starts at 5s and aborts at 5s + 8s = 13s.
+    await vi.advanceTimersByTimeAsync(9_000);
+    await flushAsync();
+    expect(abortedUrls.some((u) => u.startsWith('/api/health?_t='))).toBe(true);
+  });
+
+  it('buffers boot_failure during initial_connect outage, flushes on /api/health + /api/snapshot recovery, and reloads', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+    window.sessionStorage.setItem(AUTO_RESUBSCRIBE_KEY, '1');
+
+    let serverUp = false;
+    const calls: string[] = [];
+    const fetchMock = vi.fn(async (input: string) => {
+      calls.push(input);
+      if (input === '/api/diagnostics') {
+        if (!serverUp) {
+          throw new TypeError('connection refused');
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      }
+      if (input.startsWith('/api/health?_t=')) {
+        if (!serverUp) {
+          throw new TypeError('connection refused');
+        }
+        return new Response(JSON.stringify({ ok: true, buildVersion: 'v1' }), {
+          status: 200
+        });
+      }
+      if (input.startsWith('/api/snapshot?_t=')) {
+        if (!serverUp) {
+          throw new TypeError('connection refused');
+        }
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const { mockWindow, replace } = mountWatchdogInHarness({ fetchMock });
+
+    mockWindow.__TABGRID_BOOT_FAIL__?.('initial_connect', 'Failed to fetch');
+    await flushAsync();
+    expect(calls).toEqual(['/api/diagnostics']);
+    expect(replace).not.toHaveBeenCalled();
+
+    // First health poll at 5s while still down -> stays in recovery.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushAsync();
+    expect(replace).not.toHaveBeenCalled();
+
+    // Server returns at 10s poll -> verifies snapshot 200, flushes buffered diagnostic THEN reloads.
+    serverUp = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushAsync();
+
+    const postCalls = calls.filter((c) => c === '/api/diagnostics');
+    expect(postCalls).toHaveLength(2);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBe('1');
+  });
+
+  it('catches failed script loads and boot timeout before boot completes', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+
+    const fetchMock1 = vi.fn(async (_input: string, _init?: RequestInit) =>
+      new Response(JSON.stringify({ ok: true }), { status: 201 })
+    );
+    const h1 = mountWatchdogInHarness({ fetchMock: fetchMock1 });
+    h1.mockWindow.dispatch('error', {
+      target: { tagName: 'SCRIPT', src: 'http://127.0.0.1:8765/_ui/main.js' }
+    });
+    await flushAsync();
+    const body1 = JSON.parse(String(fetchMock1.mock.calls[0]?.[1]?.body));
+    expect(body1.context.phase).toBe('asset_load');
+    expect(body1.message).toContain('script');
+    h1.mockWindow.__TABGRID_BOOT_OK__?.('v1');
+
+    // Boot timeout after 12s.
+    const fetchMock2 = vi.fn(async (_input: string, _init?: RequestInit) =>
+      new Response(JSON.stringify({ ok: true }), { status: 201 })
+    );
+    mountWatchdogInHarness({ fetchMock: fetchMock2 });
+    await vi.advanceTimersByTimeAsync(12_000);
+    await flushAsync();
+    const body2 = JSON.parse(String(fetchMock2.mock.calls[0]?.[1]?.body));
+    expect(body2.context.phase).toBe('boot_timeout');
+  });
+
+  it('permanently disarms after __TABGRID_BOOT_OK__ and ignores later errors', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+    window.sessionStorage.setItem('tabgrid.bootFailures', '3');
+    window.sessionStorage.setItem(PENDING_RELOAD_FROM_KEY, 'old-build');
+
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 201 }));
+    const { mockWindow, replace, listenerCount } = mountWatchdogInHarness({ fetchMock });
+
+    expect(listenerCount('error')).toBe(1);
+    expect(listenerCount('unhandledrejection')).toBe(1);
+
+    mockWindow.__TABGRID_BOOT_OK__?.('build-good');
+
+    expect(listenerCount('error')).toBe(0);
+    expect(listenerCount('unhandledrejection')).toBe(0);
+    expect(window.sessionStorage.getItem('tabgrid.bootFailures')).toBeNull();
+    expect(window.sessionStorage.getItem(PENDING_RELOAD_FROM_KEY)).toBeNull();
+    expect(window.sessionStorage.getItem('tabgrid.brokenBuildVersion')).toBeNull();
+    expect(window.sessionStorage.getItem(LAST_BUILD_VERSION_KEY)).toBe('build-good');
+
+    // Subsequent runtime errors, rejections, explicit fail hook, and elapsed timeout do nothing.
+    mockWindow.dispatch('error', {
+      target: mockWindow,
+      message: 'Late runtime error',
+      error: new Error('Late runtime error')
+    });
+    mockWindow.dispatch('unhandledrejection', { reason: new Error('Late rejection') });
+    mockWindow.__TABGRID_BOOT_FAIL__?.('initial_connect', 'Late network drop');
+    await vi.advanceTimersByTimeAsync(60_000);
+    await flushAsync();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-tabgrid-recovery="1"]')).toBeNull();
+  });
+
+  it('does NOT set autoResubscribe during user-initiated drain() on worker.reload', async () => {
+    const sse = installMockEventSource();
+    const navigateTo = vi.fn();
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    let resolveDrain!: () => void;
+    const sharedDrainPromise = new Promise<void>((resolve) => {
+      resolveDrain = resolve;
+    });
+    vi.spyOn(VolunteerNode.prototype, 'subscribe').mockResolvedValue(makeWorker('w-drain'));
+    vi.spyOn(VolunteerNode.prototype, 'drainAndStop').mockReturnValue(sharedDrainPromise);
+    vi.spyOn(VolunteerNode.prototype, 'getState').mockReturnValue('draining');
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      navigateTo
+    });
+
+    await store.init();
+    await flushAsync();
+    await store.subscribe();
+
+    const drainPromise = store.drain();
+    sse.emit({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { reason: 'deploy' }
+    });
+    await flushAsync();
+    resolveDrain();
+    await drainPromise;
+    await flushAsync();
+
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBeNull();
+    expect(navigateTo).toHaveBeenCalledTimes(1);
+    await store.dispose();
+  });
+});
