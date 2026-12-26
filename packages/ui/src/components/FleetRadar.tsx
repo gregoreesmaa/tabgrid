@@ -1,6 +1,6 @@
 import { For, Show, createMemo } from 'solid-js';
 import type { WorkerRecord } from '@tabgrid/protocol';
-import { deduplicateFleetWorkers, formatGflops } from '../utils/format';
+import { compareFleetWorkers, deduplicateFleetWorkers, formatGflops } from '../utils/format';
 
 export interface FleetRadarProps {
   workers: WorkerRecord[];
@@ -311,8 +311,8 @@ export function FleetRadar(props: FleetRadarProps) {
       }
     }
 
-    innerWorkers.sort((a, b) => a.id.localeCompare(b.id));
-    outerWorkers.sort((a, b) => a.id.localeCompare(b.id));
+    innerWorkers.sort(compareFleetWorkers);
+    outerWorkers.sort(compareFleetWorkers);
 
     const innerStart = innerWorkers.length === 1 ? -0.18 * Math.PI : -0.62 * Math.PI;
     const outerStart =

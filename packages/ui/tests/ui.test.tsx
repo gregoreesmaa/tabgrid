@@ -43,7 +43,11 @@ import {
   detectBrowserFamily,
   getResourceEnableGuidance
 } from '../src/utils/enable_guidance';
-import { buildDemoJobSpec, deduplicateFleetWorkers } from '../src/utils/format';
+import {
+  buildDemoJobSpec,
+  compareFleetWorkers,
+  deduplicateFleetWorkers
+} from '../src/utils/format';
 
 const originalFetch = globalThis.fetch;
 
@@ -3937,7 +3941,7 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
     expect(result.map((w) => w.id)).toEqual(['deck-off-newest']);
   });
 
-  it('keeps distinct devices, concurrent online duplicates, and orders active before offline by recency', () => {
+  it('keeps distinct devices, concurrent online duplicates, and orders connected before offline deterministically by name then id', () => {
     const now = 1_700_000_000_000;
     const result = deduplicateFleetWorkers([
       {
@@ -3997,8 +4001,8 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
     ]);
 
     expect(result.map((w) => w.id)).toEqual([
-      'mac-2',
       'mac-1',
+      'mac-2',
       'mac-win',
       'off-a',
       'off-b'
@@ -4028,7 +4032,143 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
       }
     ]);
 
-    expect(result.map((w) => w.id)).toEqual(['anon-2', 'anon-1']);
+    expect(result.map((w) => w.id)).toEqual(['anon-1', 'anon-2']);
+  });
+
+  it('keeps FleetPanel table and FleetRadar order rock-solid across status toggles, task updates, heartbeats, and shuffled API order', () => {
+    const baseTime = 1_700_000_000_000;
+    const makeWorker = (
+      id: string,
+      name: string,
+      status: WorkerRecord['status'],
+      heartbeatOffsetMs: number,
+      webgpu = false
+    ): WorkerRecord => ({
+      ...REMOTE_WORKERS[1]!,
+      id,
+      name,
+      status,
+      capabilities: {
+        ...MINIMAL_CAPS,
+        webgpu,
+        platform: name.toLowerCase().includes('ios') ? 'ios' : 'linux'
+      },
+      activeTaskId: status === 'busy' ? `task-${id}` : undefined,
+      completedTasks: 5,
+      failedTasks: 0,
+      lastHeartbeatAt: baseTime + heartbeatOffsetMs,
+      connectedAt: baseTime - 60_000
+    });
+
+    const initialFleet: WorkerRecord[] = [
+      makeWorker('wrk-6', 'tower-cpu', 'online', 1000, true),
+      makeWorker('wrk-3', 'Ios-Node-v32h', 'busy', 6000, false),
+      makeWorker('wrk-1', 'homeassistant-rpi5', 'online', 2000, false),
+      makeWorker('wrk-5', 'ralphs-server-cli', 'reconnecting', 3000, false),
+      makeWorker('wrk-2', 'Ios-Node-uu4v', 'online', 5000, false),
+      makeWorker('wrk-4', 'Linux-Node-c2gl', 'busy', 4000, true)
+    ];
+
+    const expectedConnectedOrder = [
+      'wrk-1', // homeassistant-rpi5
+      'wrk-2', // Ios-Node-uu4v
+      'wrk-3', // Ios-Node-v32h
+      'wrk-4', // Linux-Node-c2gl
+      'wrk-5', // ralphs-server-cli
+      'wrk-6'  // tower-cpu
+    ];
+
+    expect(deduplicateFleetWorkers(initialFleet).map((w) => w.id)).toEqual(
+      expectedConnectedOrder
+    );
+    expect([...initialFleet].sort(compareFleetWorkers).map((w) => w.id)).toEqual(
+      expectedConnectedOrder
+    );
+
+    const [workers, setWorkers] = createSignal<WorkerRecord[]>(initialFleet);
+    const { container } = render(() => (
+      <FleetPanel workers={workers()} localWorkerId="wrk-6" connected={true} />
+    ));
+
+    const getRowIds = () =>
+      Array.from(container.querySelectorAll('tbody tr[data-worker-id]')).map((row) =>
+        row.getAttribute('data-worker-id')
+      );
+    const getRadarIds = () =>
+      Array.from(container.querySelectorAll('.tg-radar-node[data-worker-id]')).map((node) =>
+        node.getAttribute('data-worker-id')
+      );
+
+    expect(getRowIds()).toEqual(expectedConnectedOrder);
+    const initialRadarIds = getRadarIds();
+    // Inner orbit (WebGPU): wrk-4, wrk-6; outer orbit (CPU): wrk-1, wrk-2, wrk-3, wrk-5
+    expect(initialRadarIds).toEqual(['wrk-4', 'wrk-6', 'wrk-1', 'wrk-2', 'wrk-3', 'wrk-5']);
+
+    // Mutate statuses (online <-> busy), heartbeats, activeTaskId, completedTasks, and shuffle array
+    setWorkers([
+      {
+        ...initialFleet[4]!, // wrk-2 Ios-Node-uu4v
+        status: 'busy',
+        activeTaskId: 'task-new-2',
+        completedTasks: 99,
+        lastHeartbeatAt: baseTime + 50_000
+      },
+      {
+        ...initialFleet[0]!, // wrk-6 tower-cpu
+        status: 'busy',
+        activeTaskId: 'task-new-6',
+        completedTasks: 42,
+        lastHeartbeatAt: baseTime + 90_000
+      },
+      {
+        ...initialFleet[1]!, // wrk-3 Ios-Node-v32h
+        status: 'online',
+        activeTaskId: undefined,
+        completedTasks: 12,
+        lastHeartbeatAt: baseTime + 10_000
+      },
+      {
+        ...initialFleet[5]!, // wrk-4 Linux-Node-c2gl
+        status: 'online',
+        activeTaskId: undefined,
+        completedTasks: 77,
+        lastHeartbeatAt: baseTime + 80_000
+      },
+      {
+        ...initialFleet[3]!, // wrk-5 ralphs-server-cli
+        status: 'online',
+        completedTasks: 15,
+        lastHeartbeatAt: baseTime + 70_000
+      },
+      {
+        ...initialFleet[2]!, // wrk-1 homeassistant-rpi5
+        status: 'busy',
+        activeTaskId: 'task-new-1',
+        completedTasks: 31,
+        lastHeartbeatAt: baseTime + 20_000
+      }
+    ]);
+
+    expect(getRowIds()).toEqual(expectedConnectedOrder);
+    expect(getRadarIds()).toEqual(initialRadarIds);
+
+    // Only moving a worker to offline shifts it to the bottom
+    setWorkers((prev) =>
+      prev.map((w) =>
+        w.id === 'wrk-2'
+          ? { ...w, status: 'offline', activeTaskId: undefined, lastHeartbeatAt: baseTime + 120_000 }
+          : w
+      )
+    );
+
+    expect(getRowIds()).toEqual([
+      'wrk-1',
+      'wrk-3',
+      'wrk-4',
+      'wrk-5',
+      'wrk-6',
+      'wrk-2'
+    ]);
   });
 
   it('deduplicates FleetPanel table, FleetRadar nodes, and App Fleet tab badge', async () => {

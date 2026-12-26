@@ -105,11 +105,34 @@ function workerLastSeenMs(worker: WorkerRecord): number {
 }
 
 /**
+ * Strictly stable, deterministic comparator for Fleet table and FleetRadar:
+ * 1. Connected (`online`, `busy`, `reconnecting`, etc.) before `offline`
+ *    (so toggling between `online` and `busy` never moves a row).
+ * 2. Case-insensitive alphabetical by device name (falling back to worker id).
+ * 3. Worker id tie-breaker.
+ */
+export function compareFleetWorkers(a: WorkerRecord, b: WorkerRecord): number {
+  const aOffline = a.status === 'offline' ? 1 : 0;
+  const bOffline = b.status === 'offline' ? 1 : 0;
+  if (aOffline !== bOffline) {
+    return aOffline - bOffline;
+  }
+  const aName = (a.name?.trim() || a.id).toLowerCase();
+  const bName = (b.name?.trim() || b.id).toLowerCase();
+  const nameCmp = aName.localeCompare(bName);
+  if (nameCmp !== 0) {
+    return nameCmp;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+/**
  * Deduplicates Fleet workers by normalized device identity (`name|platform`).
  * - If any worker in a group is non-offline (`online`, `busy`, `reconnecting`),
  *   all non-offline workers are kept and stale offline refreshes are dropped.
  * - Otherwise only the single most-recently-seen offline worker is kept.
- * Returns active workers first, then offline devices, each ordered by recency descending.
+ * Returns workers in strictly deterministic order via `compareFleetWorkers`:
+ * connected before offline, then case-insensitive name, then worker id.
  */
 export function deduplicateFleetWorkers(
   workers: readonly WorkerRecord[]
@@ -154,16 +177,8 @@ export function deduplicateFleetWorkers(
     offline.push(latest);
   }
 
-  const compareByRecencyDesc = (a: WorkerRecord, b: WorkerRecord): number => {
-    const diff = workerLastSeenMs(b) - workerLastSeenMs(a);
-    if (diff !== 0) {
-      return diff;
-    }
-    return a.id.localeCompare(b.id);
-  };
-
-  active.sort(compareByRecencyDesc);
-  offline.sort(compareByRecencyDesc);
+  active.sort(compareFleetWorkers);
+  offline.sort(compareFleetWorkers);
 
   return [...active, ...offline];
 }
