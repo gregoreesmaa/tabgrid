@@ -117,6 +117,7 @@ function getSafeByWorkerEntries(bucket: TimelineBucket): Array<[string, number]>
 export function ObservabilityPanel(props: ObservabilityPanelProps) {
   const [hoveredBucketIdx, setHoveredBucketIdx] = createSignal<number | null>(null);
   let selectRef: HTMLSelectElement | undefined;
+  let lastPointerType = 'mouse';
 
   const rankedDevices = createMemo<DeviceMetrics[]>(() => {
     const devices = props.metrics?.devices ?? [];
@@ -262,7 +263,9 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
       for (const [, val] of getSafeByWorkerEntries(bucket)) {
         workerSum += val;
       }
-      const bucketTotal = Math.max(bucket.completed, workerSum);
+      const completedCount =
+        Number.isFinite(bucket.completed) && bucket.completed > 0 ? bucket.completed : 0;
+      const bucketTotal = Math.max(completedCount, workerSum);
       if (bucketTotal > maxTotal) maxTotal = bucketTotal;
       if (bucket.failed > 0) hasFailed = true;
       if (bucket.expired > 0) hasExpired = true;
@@ -293,6 +296,8 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
         color: string;
       }> = [];
 
+      const completedCount =
+        Number.isFinite(bucket.completed) && bucket.completed > 0 ? bucket.completed : 0;
       if (entries.length > 0) {
         for (const [workerId, count] of entries) {
           const segH = (count / yMax) * plotH;
@@ -306,12 +311,12 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
           });
           currentTop = segY;
         }
-      } else if (bucket.completed > 0) {
-        const segH = (bucket.completed / yMax) * plotH;
+      } else if (completedCount > 0) {
+        const segH = (completedCount / yMax) * plotH;
         const segY = currentTop - segH;
         segments.push({
           workerId: 'unknown',
-          count: bucket.completed,
+          count: completedCount,
           y: segY,
           h: segH,
           color: '#38bdf8'
@@ -366,7 +371,6 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
     }
 
     return {
-      plotW,
       plotH,
       baselineY,
       yMax,
@@ -516,16 +520,16 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                   Total Executions
                 </div>
                 <div class="mt-1 text-2xl font-bold tracking-tight tabular-nums text-ink">
-                  {snapshot().summary.totalExecutions.toLocaleString()}
+                  {(snapshot()?.summary?.totalExecutions ?? 0).toLocaleString()}
                 </div>
                 <div class="tg-obs-kpi-sub mt-1 text-xs tabular-nums text-muted">
-                  {formatPercent(snapshot().summary.successRate)} success (
-                  {snapshot().summary.completed} ok
-                  <Show when={snapshot().summary.failed > 0}>
-                    , <span class="text-err">{snapshot().summary.failed} fail</span>
+                  {formatPercent(snapshot()?.summary?.successRate ?? 0)} success (
+                  {snapshot()?.summary?.completed ?? 0} ok
+                  <Show when={(snapshot()?.summary?.failed ?? 0) > 0}>
+                    , <span class="text-err">{snapshot()?.summary?.failed ?? 0} fail</span>
                   </Show>
-                  <Show when={snapshot().summary.expired > 0}>
-                    , <span class="text-warn">{snapshot().summary.expired} exp</span>
+                  <Show when={(snapshot()?.summary?.expired ?? 0) > 0}>
+                    , <span class="text-warn">{snapshot()?.summary?.expired ?? 0} exp</span>
                   </Show>
                   )
                 </div>
@@ -536,10 +540,10 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                   Total Compute Time
                 </div>
                 <div class="mt-1 text-2xl font-bold tracking-tight tabular-nums text-ink">
-                  {formatDuration(snapshot().summary.totalComputeMs)}
+                  {formatDuration(snapshot()?.summary?.totalComputeMs ?? 0)}
                 </div>
                 <div class="tg-obs-kpi-sub mt-1 text-xs tabular-nums text-muted">
-                  Avg {formatDuration(snapshot().summary.avgMs)} / task
+                  Avg {formatDuration(snapshot()?.summary?.avgMs ?? 0)} / task
                 </div>
               </div>
 
@@ -548,8 +552,8 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                   Median / P95 Speed
                 </div>
                 <div class="mt-1 text-xl font-bold tracking-tight tabular-nums text-ink">
-                  {formatDuration(snapshot().summary.p50Ms)} /{' '}
-                  {formatDuration(snapshot().summary.p95Ms)}
+                  {formatDuration(snapshot()?.summary?.p50Ms ?? 0)} /{' '}
+                  {formatDuration(snapshot()?.summary?.p95Ms ?? 0)}
                 </div>
                 <div class="tg-obs-kpi-sub mt-1 text-xs text-muted">
                   P50 / P95 execution latency
@@ -561,7 +565,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                   Throughput
                 </div>
                 <div class="mt-1 text-2xl font-bold tracking-tight tabular-nums text-ink">
-                  {formatRate(snapshot().summary.tasksPerMin)}{' '}
+                  {formatRate(snapshot()?.summary?.tasksPerMin ?? 0)}{' '}
                   <span class="text-sm font-medium text-muted">/min</span>
                 </div>
                 <div class="tg-obs-kpi-sub mt-1 text-xs tabular-nums text-muted">
@@ -615,7 +619,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
               </div>
 
               <Show
-                when={snapshot().timeline.length > 0}
+                when={(snapshot()?.timeline?.length ?? 0) > 0}
                 fallback={
                   <div class="rounded-lg border border-dashed border-border-strong bg-subtle/40 px-4 py-6 text-center text-xs text-muted">
                     No timeline buckets recorded in this window yet.
@@ -627,7 +631,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                     class="tg-obs-chart block h-auto w-full min-w-[540px] overflow-visible"
                     viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
                     role="group"
-                    aria-label={`Stacked historical timeline across ${snapshot().timeline.length} buckets`}
+                    aria-label={`Stacked historical timeline across ${snapshot()?.timeline?.length ?? 0} buckets`}
                   >
                     {/* Y-axis gridlines & labels */}
                     <For each={chartLayout().yTicks}>
@@ -733,9 +737,32 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                               height={chartLayout().plotH}
                               fill="transparent"
                               tabIndex={0}
-                              aria-label={`${formatTimestamp(bar.bucket.bucketStart)}: ${bar.bucket.completed} completed, ${bar.bucket.failed} failed, ${bar.bucket.expired} expired, avg ${formatDuration(bar.bucket.avgDurationMs)}`}
-                              onMouseEnter={() => setHoveredBucketIdx(bar.idx)}
-                              onMouseLeave={() => setHoveredBucketIdx(null)}
+                              aria-label={`${formatTimestamp(bar.bucket.bucketStart)}: ${Number.isFinite(bar.bucket.completed) ? bar.bucket.completed : 0} completed, ${bar.bucket.failed} failed, ${bar.bucket.expired} expired, avg ${formatDuration(bar.bucket.avgDurationMs)}`}
+                              onPointerEnter={(e) => {
+                                const pt = e.pointerType || '';
+                                if (pt) {
+                                  lastPointerType = pt;
+                                }
+                                if (pt === 'mouse') {
+                                  setHoveredBucketIdx(bar.idx);
+                                }
+                              }}
+                              onPointerLeave={(e) => {
+                                const pt = e.pointerType || lastPointerType;
+                                if (pt === 'mouse') {
+                                  setHoveredBucketIdx(null);
+                                }
+                              }}
+                              onMouseEnter={() => {
+                                if (lastPointerType === 'mouse') {
+                                  setHoveredBucketIdx(bar.idx);
+                                }
+                              }}
+                              onMouseLeave={() => {
+                                if (lastPointerType === 'mouse') {
+                                  setHoveredBucketIdx(null);
+                                }
+                              }}
                               onFocus={() => setHoveredBucketIdx(bar.idx)}
                               onBlur={() => setHoveredBucketIdx(null)}
                               onClick={() =>
@@ -780,7 +807,7 @@ export function ObservabilityPanel(props: ObservabilityPanelProps) {
                         {formatTimestamp(bucket().bucketEnd)}
                       </span>
                       <span class="font-medium text-ok">
-                        {bucket().completed} completed
+                        {Number.isFinite(bucket().completed) ? bucket().completed : 0} completed
                       </span>
                       <Show when={bucket().failed > 0}>
                         <span class="font-medium text-err">

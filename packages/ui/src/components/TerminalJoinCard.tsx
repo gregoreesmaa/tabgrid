@@ -59,15 +59,65 @@ function normalizeBaseUrl(raw: string): string {
   return 'http://127.0.0.1:8765';
 }
 
+export function isLocalHttpsUrl(urlStr: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') {
+    return false;
+  }
+  const rawHost = parsed.hostname.toLowerCase();
+  const host =
+    rawHost.startsWith('[') && rawHost.endsWith(']')
+      ? rawHost.slice(1, -1)
+      : rawHost;
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    (host.endsWith('.local') && host.length > 6) ||
+    (host.endsWith('.home.arpa') && host.length > 10)
+  ) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    const c = Number(ipv4Match[3]);
+    const d = Number(ipv4Match[4]);
+    if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+      if (a === 10) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+    }
+  }
+  return false;
+}
+
 export function buildTerminalJoinCommand(
   platform: TerminalPlatform,
   coordinatorUrl: string
 ): string {
   const baseUrl = normalizeBaseUrl(coordinatorUrl);
-  const curlFlags = baseUrl.includes('[') ? '-g -fsSL' : '-fsSL';
+  const isIpv6 = baseUrl.includes('[');
+  const isLocalHttps = isLocalHttpsUrl(baseUrl);
+  const curlFlags = isLocalHttps
+    ? isIpv6
+      ? '-gkfsSL'
+      : '-kfsSL'
+    : isIpv6
+      ? '-g -fsSL'
+      : '-fsSL';
   switch (platform) {
     case 'powershell':
-      return `irm '${baseUrl}/join.ps1' | iex`;
+      return isLocalHttps
+        ? `[Net.ServicePointManager]::ServerCertificateValidationCallback={$true}; irm '${baseUrl}/join.ps1' | iex`
+        : `irm '${baseUrl}/join.ps1' | iex`;
     case 'node':
       return `curl ${curlFlags} '${baseUrl}/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs`;
     case 'posix':
@@ -352,6 +402,13 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
           )}
         </button>
       </div>
+
+      <p class="mt-2 text-[11px] leading-relaxed text-dim">
+        Optional native GPU/NPU:{' '}
+        <code class="rounded bg-subtle px-1 py-0.5 font-mono text-[10px] text-muted">
+          npm i -g onnxruntime-node webgpu
+        </code>
+      </p>
 
       <Show when={copyHint()}>
         {(hint) => (

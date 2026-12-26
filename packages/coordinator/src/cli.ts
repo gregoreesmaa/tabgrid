@@ -33,7 +33,8 @@ const BOOLEAN_FLAGS = new Set([
   'require-npu',
   'coop-coep',
   'no-benchmark',
-  'trust-proxy'
+  'trust-proxy',
+  'insecure'
 ]);
 
 const REPEATABLE_FLAGS = new Set(['tag']);
@@ -700,7 +701,7 @@ export function buildJobSpecFromFlags(flags: ParsedCliArgs['flags']): JobSpec {
 
   const executor = getStringFlag(flags, 'executor') as ExecutorKind | undefined;
   if (!executor) {
-    throw new Error('enqueue requires --executor (js-module|wasm-kernel|webgpu-compute|builtin-demo)');
+    throw new Error('enqueue requires --executor (js-module|wasm-kernel|webgpu-compute|onnx-runtime|builtin-demo)');
   }
 
   const payloadRaw = getStringFlag(flags, 'payload') ?? '{}';
@@ -776,6 +777,7 @@ Usage:
 
 Global Options:
   --url <url>        Coordinator base URL (env TABGRID_URL, default http://127.0.0.1:8765)
+  --insecure         Disable TLS certificate verification (env TABGRID_INSECURE=1)
   --json             Emit structured JSON output
   -h, --help         Show this help text
 
@@ -788,7 +790,7 @@ Commands:
   join               Subscribe this terminal machine as a worker node
                      (alias: subscribe)
                      [--url http://127.0.0.1:8765] [--name <host>]
-                     [--concurrency 1] [--tag <t>] [--no-benchmark] [--json]
+                     [--concurrency 1] [--tag <t>] [--no-benchmark] [--insecure] [--json]
   nodes              List connected/registered worker nodes and capabilities
   telemetry <id>     Show recent runner performance & goal telemetry for a worker
                      [--since 1h|24h|7d|<ms>] [--limit 50] [--json]
@@ -807,7 +809,7 @@ Commands:
                      [--worker <id>] [--reason "..."] [--json]
   enqueue <file|->   Submit a JobSpec JSON file (or stdin with '-')
                      Or quick single-task flags:
-                     --name <str> --executor <js-module|wasm-kernel|webgpu-compute|builtin-demo>
+                     --name <str> --executor <js-module|wasm-kernel|webgpu-compute|onnx-runtime|builtin-demo>
                      [--entrypoint <url>] [--payload <json>]
                      [--require-webgpu] [--require-f16] [--require-wasm-simd] [--require-npu]
                      [--min-cores N] [--min-ram N] [--min-buffer-bytes N] [--min-disk-bytes N]
@@ -911,6 +913,11 @@ export async function runCli(
   }
 
   const jsonMode = getBoolFlag(parsed.flags, 'json');
+  const rawEnvInsecure = env.TABGRID_INSECURE?.trim().toLowerCase();
+  const insecure =
+    parsed.flags.insecure !== undefined
+      ? getBoolFlag(parsed.flags, 'insecure')
+      : rawEnvInsecure === '1' || rawEnvInsecure === 'true';
   const baseUrl = (
     getStringFlag(parsed.flags, 'url') ??
     env.TABGRID_URL ??
@@ -946,6 +953,10 @@ export async function runCli(
       io.stdout(HELP_TEXT.trimEnd());
     }
     return 0;
+  }
+
+  if (insecure) {
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
   }
 
   try {
@@ -1054,10 +1065,13 @@ export async function runCli(
             stopping = true;
             process.removeListener('SIGINT', shutdown);
             process.removeListener('SIGTERM', shutdown);
-            void coord.stop().finally(() => {
-              store.close();
-              resolve();
-            });
+            void coord
+              .stop()
+              .catch(() => {})
+              .finally(() => {
+                store.close();
+                resolve();
+              });
           };
           process.on('SIGINT', shutdown);
           process.on('SIGTERM', shutdown);

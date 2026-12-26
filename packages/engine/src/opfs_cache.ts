@@ -248,7 +248,6 @@ interface InFlightEntry {
   waiters: number;
   totalCallers: number;
   settled: boolean;
-  expectedHash?: string;
   progressListeners: Set<(loaded: number, total: number) => void>;
 }
 
@@ -473,12 +472,16 @@ export class OpfsAssetCache {
 
     const inFlightKey = `${key}\0${validatedUrl}\0${expectedHash ?? ''}`;
     let entry = this.inFlight.get(inFlightKey);
+    if (entry?.controller.signal.aborted) {
+      entry = undefined;
+    }
     if (!entry) {
       const controller = new AbortController();
       const progressListeners = new Set<(loaded: number, total: number) => void>();
       const promise = (async (): Promise<ArrayBuffer> => {
         const response = await this.fetchImpl(validatedUrl, { signal: controller.signal });
         if (!response.ok) {
+          await response.body?.cancel?.().catch(() => {});
           throw new Error(
             `Failed to fetch asset "${asset.id}" (${validatedUrl}): HTTP ${response.status}`
           );
@@ -525,7 +528,6 @@ export class OpfsAssetCache {
         waiters: 0,
         totalCallers: 0,
         settled: false,
-        expectedHash,
         progressListeners
       };
       // Prevent unhandled rejection if every waiter aborts independently.
@@ -541,23 +543,14 @@ export class OpfsAssetCache {
 
     try {
       const shared = await raceWithSignal(entry.promise, opts.signal);
-      const result = entry.totalCallers === 1 ? shared : shared.slice(0);
-      if (expectedHash && expectedHash !== entry.expectedHash) {
-        const actualHash = await computeSha256Hex(result);
-        if (actualHash !== expectedHash) {
-          await this.deleteFromCache(key);
-          throw new Error(
-            `SHA-256 mismatch for asset "${asset.id}": expected ${expectedHash}, got ${actualHash}`
-          );
-        }
-      }
-      return result;
+      return entry.totalCallers === 1 ? shared : shared.slice(0);
     } finally {
       if (opts.onProgress) {
         entry.progressListeners.delete(opts.onProgress);
       }
       entry.waiters -= 1;
       if (entry.waiters === 0 && !entry.settled && this.inFlight.get(inFlightKey) === entry) {
+        this.inFlight.delete(inFlightKey);
         entry.controller.abort(opts.signal?.reason);
       }
     }

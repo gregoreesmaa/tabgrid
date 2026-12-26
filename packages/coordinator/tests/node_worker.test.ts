@@ -1,4 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { GridClient } from '@tabgrid/engine';
 import { validateCapabilities, type JobRecord, type TaskRecord } from '@tabgrid/protocol';
@@ -12,9 +15,11 @@ import {
   type MetricsPayload
 } from '../src/cli.js';
 import {
+  detectOnnxExecutionProviders,
   probeNodeCapabilities,
   reportCliDiagnostic,
-  runTerminalWorker
+  runTerminalWorker,
+  type OnnxRuntimeNodeModule
 } from '../src/node_worker.js';
 import { createCoordinatorServer, type CoordinatorServer } from '../src/server.js';
 import { GridStore, type DiagnosticEventRecord } from '../src/store.js';
@@ -922,5 +927,275 @@ describe('Unified diagnostics backend, CLI errors, and terminal worker reporting
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('supports optional injected native webgpu and onnxruntime-node backends', async () => {
+    const harness = await createHarness();
+    const admin = new GridClient(harness.url);
+
+    let released = false;
+    let fetchedAssetKey: string | null = null;
+    const mockOrt: OnnxRuntimeNodeModule = {
+      listSupportedBackends: () => [{ name: 'coreml' }, { name: 'cpu' }],
+      Tensor: class MockTensor {
+        readonly type: string;
+        readonly dims: readonly number[];
+        readonly data: ArrayLike<unknown>;
+        constructor(type: string, data: ArrayLike<unknown> | string[] | boolean[], dims?: readonly number[]) {
+          this.type = type;
+          this.data = data;
+          this.dims = dims ?? [data.length];
+        }
+      },
+      InferenceSession: {
+        async create(_buf, opts) {
+          const ep = opts?.executionProviders?.[0] ?? 'cpu';
+          return {
+            executionProvider: ep,
+            async run(feeds) {
+              const x = Array.from(feeds.x!.data as ArrayLike<number>);
+              return {
+                y: {
+                  type: 'float32',
+                  dims: [x.length],
+                  data: Float32Array.from(x.map((v) => v * 2))
+                },
+                idx: {
+                  type: 'int64',
+                  dims: [1],
+                  data: BigInt64Array.from([42n])
+                }
+              };
+            },
+            release() {
+              released = true;
+            }
+          };
+        }
+      }
+    };
+
+    const detected = detectOnnxExecutionProviders(mockOrt, 'darwin', 'arm64');
+    expect(detected.providers).toEqual(['coreml', 'cpu']);
+    expect(detected.primaryBackend).toBe('coreml');
+
+    const mockGpuMod = {
+      create: () => ({
+        async requestAdapter() {
+          return {
+            info: { vendor: 'nvidia', description: 'Mock RTX' },
+            features: { has: (f: string) => f === 'shader-f16' },
+            limits: { maxBufferSize: 512 * 1024 * 1024 },
+            async requestDevice() {
+              return {
+                queue: {
+                  writeBuffer() {},
+                  submit() {},
+                  async onSubmittedWorkDone() {}
+                },
+                createBuffer: () => ({
+                  async mapAsync() {},
+                  getMappedRange: () => Float32Array.from([10, 20]).buffer,
+                  unmap() {},
+                  destroy() {}
+                }),
+                createShaderModule: () => ({}),
+                createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+                createBindGroup: () => ({}),
+                createCommandEncoder: () => ({
+                  beginComputePass: () => ({
+                    setPipeline() {},
+                    setBindGroup() {},
+                    dispatchWorkgroups() {},
+                    end() {}
+                  }),
+                  copyBufferToBuffer() {},
+                  finish: () => ({})
+                }),
+                destroy() {}
+              };
+            }
+          };
+        }
+      })
+    };
+
+    const assetData = new Uint8Array([0x08, 0x07, 0x12, 0x00]);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.endsWith('/assets/mock-model.onnx')) {
+        fetchedAssetKey = urlStr;
+        return new Response(assetData, { status: 200 });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const lines: string[] = [];
+    const controller = new AbortController();
+    try {
+      const ortJob = await admin.createJob({
+        name: 'native-backends-test',
+        tasks: [
+          {
+            key: 'ort-task',
+            executor: 'onnx-runtime',
+            assets: [{ id: 'my-model', url: `${harness.url}/assets/mock-model.onnx` }],
+            payload: {
+              modelAssetKey: 'my-model',
+              inputs: { x: { type: 'float32', dims: [3], data: [1, 2, 3] } }
+            },
+            requirements: { npu: true }
+          },
+          {
+            key: 'gpu-task',
+            executor: 'webgpu-compute',
+            payload: {
+              wgsl: '@compute @workgroup_size(1) fn main() {}',
+              input: [5, 10],
+              outputLength: 2
+            },
+            requirements: { webgpu: true, shaderF16: true }
+          }
+        ]
+      });
+
+      const workerPromise = runTerminalWorker({
+        url: harness.url,
+        workerId: 'term-native-1',
+        name: 'native-box',
+        runBenchmark: false,
+        json: false,
+        signal: controller.signal,
+        pollMinBackoffMs: 20,
+        pollMaxBackoffMs: 50,
+        loadWebGpu: async () => mockGpuMod,
+        loadOnnxRuntime: async () => mockOrt,
+        stdout: (l) => lines.push(l)
+      });
+
+      const done = await waitForJobTerminal(harness.url, ortJob.job.id);
+      expect(done.job.status).toBe('completed');
+
+      const ortRes = done.tasks.find((t) => t.key === 'ort-task')!.result as {
+        executionProvider: string;
+        outputs: { y: { data: number[] }; idx: { data: number[] } };
+      };
+      expect(ortRes.outputs.y.data).toEqual([2, 4, 6]);
+      expect(ortRes.outputs.idx.data).toEqual([42]);
+      expect(typeof ortRes.executionProvider).toBe('string');
+      expect(fetchedAssetKey).toContain('/assets/mock-model.onnx');
+      expect(released).toBe(true);
+
+      const gpuRes = done.tasks.find((t) => t.key === 'gpu-task')!.result as { output: number[] };
+      expect(gpuRes.output).toEqual([10, 20]);
+
+      controller.abort();
+      await workerPromise;
+
+      const worker = harness.store.getWorker('term-native-1');
+      expect(worker?.capabilities.webgpu).toBe(true);
+      expect(worker?.capabilities.shaderF16).toBe(true);
+      expect(worker?.capabilities.gpuVendor).toBe('nvidia');
+      expect(worker?.capabilities.gpuRenderer).toBe('Mock RTX');
+      expect(worker?.capabilities.npu).toBe(true);
+      expect(worker?.capabilities.npuBackend).toBeTruthy();
+
+      const banner = lines.join('\n');
+      expect(banner).toContain('webgpu=true');
+      expect(banner).toContain('shaderF16=true');
+      expect(banner).toContain('npu=true');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('skips oversized non-reload SSE snapshot frames without disconnecting or reconnecting', async () => {
+    const harness = await createHarness();
+    const lines: string[] = [];
+    const controller = new AbortController();
+    const origFetch = globalThis.fetch;
+    let sseConnections = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.endsWith('/api/events')) {
+        sseConnections += 1;
+        const enc = new TextEncoder();
+        const hugePayload = 'x'.repeat(300 * 1024);
+        const body = new ReadableStream<Uint8Array>({
+          start(stream) {
+            stream.enqueue(enc.encode(`event: snapshot\ndata: {"blob":"${hugePayload}"`));
+            stream.enqueue(enc.encode(`}\n\n`));
+            stream.enqueue(
+              enc.encode(
+                `event: worker.reload\ndata: ${JSON.stringify({
+                  type: 'worker.reload',
+                  timestamp: Date.now(),
+                  data: { buildVersion: 'v-after-big-snap', reason: 'sse-test' }
+                })}\n\n`
+              )
+            );
+          }
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' }
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const workerPromise = runTerminalWorker({
+        url: harness.url,
+        workerId: 'term-sse-skip-1',
+        name: 'sse-box',
+        runBenchmark: false,
+        json: true,
+        signal: controller.signal,
+        pollMinBackoffMs: 50,
+        pollMaxBackoffMs: 100,
+        stdout: (l) => lines.push(l)
+      });
+
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        if (lines.some((l) => l.includes('v-after-big-snap'))) {
+          break;
+        }
+        await sleep(20);
+      }
+
+      controller.abort();
+      await workerPromise;
+
+      expect(sseConnections).toBe(1);
+      expect(lines.some((l) => l.includes('v-after-big-snap'))).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('rejects invalid boolean flag values in standalone join bundle and accepts --insecure', () => {
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const bundlePath = path.resolve(thisDir, '..', 'dist', 'join-bundle.mjs');
+
+    for (const badFlag of ['--json=yes', '--no-benchmark=invalid', '--insecure=maybe']) {
+      const res = spawnSync(process.execPath, [bundlePath, badFlag], { encoding: 'utf8' });
+      expect(res.status).toBe(1);
+      expect(res.stderr).toMatch(/valid boolean/i);
+    }
+
+    const helpRes = spawnSync(process.execPath, [bundlePath, '--help', '--json'], {
+      encoding: 'utf8'
+    });
+    expect(helpRes.status).toBe(0);
+    const parsed = JSON.parse(helpRes.stdout) as { flags: string[] };
+    expect(parsed.flags).toContain('--insecure');
+
+    const cliParsed = parseCliArgs(['join', '--insecure']);
+    expect(cliParsed.flags.insecure).toBe(true);
+    expect(() => parseCliArgs(['join', '--insecure=maybe'])).toThrow(/valid boolean/i);
   });
 });

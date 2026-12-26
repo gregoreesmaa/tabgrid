@@ -137,6 +137,9 @@ export function App() {
 
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
+        if (enqueueOpen() && enqueueSubmitting()) {
+          return;
+        }
         setPaletteOpen((prev) => {
           const next = !prev;
           if (next) {
@@ -622,6 +625,7 @@ export function App() {
             wakeLockEnabled={store.wakeLockEnabled()}
             wakeLockSupported={store.wakeLockSupported}
             wakeLockActive={store.wakeLockActive()}
+            wakeLockNeedsGesture={store.wakeLockNeedsGesture()}
             tagsInput={store.tagsInput()}
             coordinatorUrl={store.coordinatorUrl()}
             httpsUrl={store.serverHttpsUrl()}
@@ -639,6 +643,7 @@ export function App() {
             onDeviceNameChange={store.setDeviceName}
             onConcurrencyChange={store.setConcurrency}
             onWakeLockToggle={store.setWakeLockEnabled}
+            onWakeLockGesture={store.retryWakeLockFromGesture}
             onTagsInputChange={store.setTagsInput}
             onCoordinatorUrlApply={(url) => void store.applyCoordinatorUrl(url)}
             onSubscribe={() => void store.subscribe()}

@@ -20,6 +20,8 @@
         var MAX_CONSECUTIVE_FAILURES = 5;
         var RETRY_DELAYS = [5000, 10000, 20000, 30000];
         var PAUSED_MSG = 'Recovery paused after repeated failures \u2013 waiting for a newer build';
+        var INITIAL_CONNECT_PAUSED_MSG = 'Could not reach coordinator after repeated attempts \u2013 check connection or URL';
+        var RF_PARAM = '_rf';
         var booted = false;
         var recovering = false;
         var autoReloadPaused = false;
@@ -29,10 +31,18 @@
         var pollAttempt = 0;
         var bufferedDiagnostic = null;
         var failedBuildVersion = null;
+        var latchedBrokenInCurrentRecovery = false;
+        var rfFallbackCount = null;
         var recoveryPhase = null;
         var overlayEl = null;
         var statusEl = null;
         var domReadyHandler = null;
+
+        function getPausedMessage() {
+          return recoveryPhase === 'initial_connect'
+            ? INITIAL_CONNECT_PAUSED_MSG
+            : PAUSED_MSG;
+        }
 
         function ssGet(key) {
           try {
@@ -46,8 +56,10 @@
           try {
             if (window.sessionStorage) {
               window.sessionStorage.setItem(key, value);
+              return true;
             }
           } catch (e) {}
+          return false;
         }
 
         function ssRemove(key) {
@@ -56,6 +68,36 @@
               window.sessionStorage.removeItem(key);
             }
           } catch (e) {}
+        }
+
+        function readQueryFailureCount() {
+          try {
+            var u = new URL(window.location.href);
+            var raw = u.searchParams.get(RF_PARAM);
+            var n = parseInt(raw || '0', 10);
+            return isFinite(n) && n > 0 ? n : 0;
+          } catch (e) {
+            return 0;
+          }
+        }
+
+        function readFailureCount() {
+          try {
+            if (window.sessionStorage) {
+              var val = window.sessionStorage.getItem(FAIL_KEY);
+              var parsed = parseInt(val || '0', 10);
+              return isFinite(parsed) && parsed > 0 ? parsed : 0;
+            }
+          } catch (e) {}
+          return readQueryFailureCount();
+        }
+
+        function writeFailureCount(count) {
+          if (ssSet(FAIL_KEY, String(count))) {
+            rfFallbackCount = null;
+          } else {
+            rfFallbackCount = count;
+          }
         }
 
         function lsGet(key) {
@@ -83,7 +125,7 @@
           return trimmed.length > 0 ? trimmed : null;
         }
 
-        function getTargetOrigin() {
+        function getTargetBaseUrl() {
           var raw = getCustomCoordinatorRaw();
           if (!raw) {
             return '';
@@ -91,10 +133,87 @@
           try {
             var parsed = new URL(raw);
             if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-              return parsed.origin;
+              var cleanPath = parsed.pathname.replace(/\/+$/, '');
+              return parsed.origin + cleanPath;
             }
           } catch (e) {}
           return '';
+        }
+
+        function fetchJsonWithTimeout(url, fetchOpts, timeoutMs, requireStatus200) {
+          var opts = {};
+          if (fetchOpts) {
+            for (var k in fetchOpts) {
+              if (Object.prototype.hasOwnProperty.call(fetchOpts, k)) {
+                opts[k] = fetchOpts[k];
+              }
+            }
+          }
+          var controller =
+            typeof AbortController === 'function' ? new AbortController() : null;
+          var timer = null;
+          if (controller) {
+            opts.signal = controller.signal;
+            timer = setTimeout(function () {
+              try {
+                controller.abort();
+              } catch (e) {}
+            }, timeoutMs);
+          }
+          function clearTimer() {
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+          }
+          var req;
+          try {
+            req = window.fetch(url, opts);
+          } catch (err) {
+            clearTimer();
+            return Promise.reject(err);
+          }
+          if (!req || typeof req.then !== 'function') {
+            clearTimer();
+            return Promise.reject(new Error('Invalid fetch response'));
+          }
+          return req.then(
+            function (res) {
+              if (!res || !res.ok || (requireStatus200 && res.status !== 200)) {
+                clearTimer();
+                throw new Error('HTTP error');
+              }
+              if (typeof res.json !== 'function') {
+                clearTimer();
+                throw new Error('Missing JSON parser');
+              }
+              var jsonPromise;
+              try {
+                jsonPromise = res.json();
+              } catch (err) {
+                clearTimer();
+                throw err;
+              }
+              if (!jsonPromise || typeof jsonPromise.then !== 'function') {
+                clearTimer();
+                throw new Error('Invalid JSON response');
+              }
+              return jsonPromise.then(
+                function (data) {
+                  clearTimer();
+                  return data;
+                },
+                function (err) {
+                  clearTimer();
+                  throw err;
+                }
+              );
+            },
+            function (err) {
+              clearTimer();
+              throw err;
+            }
+          );
         }
 
         function fetchWithTimeout(url, fetchOpts, timeoutMs) {
@@ -140,11 +259,16 @@
           return req;
         }
 
-        function buildReloadUrl() {
+        function buildReloadUrl(clearRf) {
           var now = String(Date.now());
           try {
             var u = new URL(window.location.href);
             u.searchParams.set('_v', now);
+            if (clearRf) {
+              u.searchParams.delete(RF_PARAM);
+            } else if (rfFallbackCount !== null) {
+              u.searchParams.set(RF_PARAM, String(rfFallbackCount));
+            }
             return u.toString();
           } catch (e) {
             var href = String((window.location && window.location.href) || '/');
@@ -152,11 +276,12 @@
             var hash = hashIdx >= 0 ? href.slice(hashIdx) : '';
             var base = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
             var sep = base.indexOf('?') >= 0 ? '&' : '?';
-            return base + sep + '_v=' + now + hash;
+            var rfPart = !clearRf && rfFallbackCount !== null ? '&' + RF_PARAM + '=' + rfFallbackCount : '';
+            return base + sep + '_v=' + now + rfPart + hash;
           }
         }
 
-        function triggerReload() {
+        function triggerReload(clearRf) {
           if (booted) {
             return;
           }
@@ -164,7 +289,7 @@
             clearTimeout(pollTimer);
             pollTimer = null;
           }
-          var nextUrl = buildReloadUrl();
+          var nextUrl = buildReloadUrl(Boolean(clearRf));
           if (window.location && typeof window.location.replace === 'function') {
             window.location.replace(nextUrl);
           } else if (window.location) {
@@ -291,7 +416,7 @@
           footer.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;';
 
           statusEl = document.createElement('span');
-          statusEl.textContent = autoReloadPaused ? PAUSED_MSG : 'Checking server health...';
+          statusEl.textContent = autoReloadPaused ? getPausedMessage() : 'Checking server health...';
           statusEl.style.cssText = 'font-size:12px;color:#9ca3af;';
           footer.appendChild(statusEl);
 
@@ -307,7 +432,8 @@
               lsRemove(COORD_URL_KEY);
               ssRemove(FAIL_KEY);
               ssRemove(BROKEN_VER_KEY);
-              triggerReload();
+              rfFallbackCount = null;
+              triggerReload(true);
             };
             actions.appendChild(resetBtn);
           }
@@ -338,7 +464,7 @@
             clearTimeout(pollTimer);
             pollTimer = null;
           }
-          updateStatus(PAUSED_MSG);
+          updateStatus(getPausedMessage());
         }
 
         function scheduleHealthPoll(statusPrefix) {
@@ -346,14 +472,14 @@
             return;
           }
           if (autoReloadPaused && recoveryPhase === 'initial_connect') {
-            updateStatus(PAUSED_MSG);
+            updateStatus(getPausedMessage());
             return;
           }
           var delay = RETRY_DELAYS[Math.min(pollAttempt, RETRY_DELAYS.length - 1)];
           pollAttempt += 1;
           updateStatus(
             autoReloadPaused
-              ? PAUSED_MSG
+              ? getPausedMessage()
               : statusPrefix
                 ? statusPrefix + ' (retrying in ' + Math.round(delay / 1000) + 's...)'
                 : 'Retrying in ' + Math.round(delay / 1000) + 's...'
@@ -364,39 +490,32 @@
           }, delay);
         }
 
-        function verifySnapshotAndReload(targetOrigin) {
-          var snapReq;
-          try {
-            snapReq = fetchWithTimeout(
-              targetOrigin + '/api/snapshot?_t=' + Date.now(),
-              { cache: 'no-store' },
-              HEALTH_TIMEOUT_MS
-            );
-          } catch (e) {
-            scheduleHealthPoll();
-            return;
-          }
-          if (!snapReq || typeof snapReq.then !== 'function') {
-            scheduleHealthPoll();
-            return;
-          }
-          snapReq.then(
-            function (snapRes) {
+        function verifySnapshotAndReload(targetBaseUrl) {
+          fetchJsonWithTimeout(
+            targetBaseUrl + '/api/snapshot?_t=' + Date.now(),
+            { cache: 'no-store' },
+            HEALTH_TIMEOUT_MS,
+            true
+          ).then(
+            function (snapData) {
               if (booted || !recovering) {
                 return;
               }
-              if (!snapRes || !snapRes.ok || snapRes.status !== 200) {
+              if (!snapData || typeof snapData !== 'object' || Array.isArray(snapData)) {
                 scheduleHealthPoll();
                 return;
               }
               if (autoReloadPaused) {
-                updateStatus(PAUSED_MSG);
+                updateStatus(getPausedMessage());
                 return;
               }
               updateStatus('Server is back. Reloading...');
               flushAndReload();
             },
             function () {
+              if (booted || !recovering) {
+                return;
+              }
               scheduleHealthPoll();
             }
           );
@@ -407,85 +526,65 @@
             return;
           }
           if (autoReloadPaused && recoveryPhase === 'initial_connect') {
-            updateStatus(PAUSED_MSG);
+            updateStatus(getPausedMessage());
             return;
           }
-          var targetOrigin = recoveryPhase === 'initial_connect' ? getTargetOrigin() : '';
-          var req;
-          try {
-            req = fetchWithTimeout(
-              targetOrigin + '/api/health?_t=' + Date.now(),
-              { cache: 'no-store' },
-              HEALTH_TIMEOUT_MS
-            );
-          } catch (e) {
-            scheduleHealthPoll();
-            return;
-          }
-          if (!req || typeof req.then !== 'function') {
-            scheduleHealthPoll();
-            return;
-          }
-          req.then(
-            function (res) {
+          var targetBaseUrl = recoveryPhase === 'initial_connect' ? getTargetBaseUrl() : '';
+          fetchJsonWithTimeout(
+            targetBaseUrl + '/api/health?_t=' + Date.now(),
+            { cache: 'no-store' },
+            HEALTH_TIMEOUT_MS,
+            false
+          ).then(
+            function (data) {
               if (booted || !recovering) {
                 return;
               }
-              if (!res || !res.ok) {
+              if (!data || data.ok !== true) {
                 scheduleHealthPoll();
                 return;
               }
-              res.json().then(
-                function (data) {
-                  if (booted || !recovering) {
-                    return;
-                  }
-                  if (!data || data.ok !== true) {
-                    scheduleHealthPoll();
-                    return;
-                  }
-                  if (recoveryPhase === 'initial_connect') {
-                    verifySnapshotAndReload(targetOrigin);
-                    return;
-                  }
-                  var seenVersion =
-                    typeof data.buildVersion === 'string' && data.buildVersion.trim()
-                      ? data.buildVersion.trim()
-                      : null;
-                  if (!seenVersion) {
-                    missingVersionPolls += 1;
-                    if (autoReloadPaused || missingVersionPolls >= MAX_CONSECUTIVE_FAILURES) {
-                      pauseAutoReload();
-                      return;
-                    }
-                    scheduleHealthPoll('Waiting for server buildVersion...');
-                    return;
-                  }
-                  missingVersionPolls = 0;
-                  if (!failedBuildVersion) {
-                    failedBuildVersion = seenVersion;
-                    ssSet(BROKEN_VER_KEY, seenVersion);
-                    scheduleHealthPoll(
-                      'Waiting for a newer build than ' + failedBuildVersion + '...'
-                    );
-                    return;
-                  }
-                  if (seenVersion === failedBuildVersion) {
-                    scheduleHealthPoll(
-                      'Waiting for a newer build than ' + failedBuildVersion + '...'
-                    );
-                    return;
-                  }
-                  ssSet(BROKEN_VER_KEY, seenVersion);
-                  updateStatus('New build detected. Reloading...');
-                  flushAndReload();
-                },
-                function () {
-                  scheduleHealthPoll();
+              if (recoveryPhase === 'initial_connect') {
+                verifySnapshotAndReload(targetBaseUrl);
+                return;
+              }
+              var seenVersion =
+                typeof data.buildVersion === 'string' && data.buildVersion.trim()
+                  ? data.buildVersion.trim()
+                  : null;
+              if (!seenVersion) {
+                missingVersionPolls += 1;
+                if (autoReloadPaused || missingVersionPolls >= MAX_CONSECUTIVE_FAILURES) {
+                  pauseAutoReload();
+                  return;
                 }
-              );
+                scheduleHealthPoll('Waiting for server buildVersion...');
+                return;
+              }
+              missingVersionPolls = 0;
+              if (!failedBuildVersion) {
+                failedBuildVersion = seenVersion;
+                latchedBrokenInCurrentRecovery = true;
+                ssSet(BROKEN_VER_KEY, seenVersion);
+                scheduleHealthPoll(
+                  'Waiting for a newer build than ' + failedBuildVersion + '...'
+                );
+                return;
+              }
+              if (seenVersion === failedBuildVersion) {
+                scheduleHealthPoll(
+                  'Waiting for a newer build than ' + failedBuildVersion + '...'
+                );
+                return;
+              }
+              ssSet(BROKEN_VER_KEY, seenVersion);
+              updateStatus('New build detected. Reloading...');
+              flushAndReload();
             },
             function () {
+              if (booted || !recovering) {
+                return;
+              }
               scheduleHealthPoll();
             }
           );
@@ -508,10 +607,9 @@
           recoveryPhase = phase || 'runtime_error';
           detachStartupListeners();
 
-          var prevFailures = parseInt(ssGet(FAIL_KEY) || '0', 10);
-          var consecutiveFailures =
-            (isFinite(prevFailures) && prevFailures > 0 ? prevFailures : 0) + 1;
-          ssSet(FAIL_KEY, String(consecutiveFailures));
+          var prevFailures = readFailureCount();
+          var consecutiveFailures = prevFailures + 1;
+          writeFailureCount(consecutiveFailures);
 
           var pendingFrom = ssGet(PENDING_KEY);
           var lastBuildVersion = ssGet(LAST_VER_KEY);
@@ -552,7 +650,7 @@
           }
           mountOverlay(safeMessage);
           if (autoReloadPaused && recoveryPhase === 'initial_connect') {
-            updateStatus(PAUSED_MSG);
+            updateStatus(getPausedMessage());
             return;
           }
           scheduleHealthPoll();
@@ -624,7 +722,24 @@
           if (booted) {
             return;
           }
-          enterRecovery(phase || 'initial_connect', message, stack);
+          var nextPhase = phase || 'initial_connect';
+          if (recovering && recoveryPhase === 'boot_timeout' && nextPhase === 'initial_connect') {
+            recoveryPhase = 'initial_connect';
+            failedBuildVersion = null;
+            if (latchedBrokenInCurrentRecovery) {
+              ssRemove(BROKEN_VER_KEY);
+              latchedBrokenInCurrentRecovery = false;
+            }
+            if (autoReloadPaused) {
+              if (pollTimer !== null) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+              }
+              updateStatus(getPausedMessage());
+            }
+            return;
+          }
+          enterRecovery(nextPhase, message, stack);
         };
 
         window.addEventListener('error', onError, true);

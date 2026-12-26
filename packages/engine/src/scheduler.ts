@@ -25,7 +25,7 @@ import {
 import type { ReportGoalInput, SaveCheckpointOptions } from './executors/types.js';
 import { OpfsAssetCache } from './opfs_cache.js';
 import { GoalProgressTracker, TelemetryTracker } from './telemetry.js';
-import { WakeLockManager } from './wake_lock.js';
+import { WakeLockManager, type WakeLockState } from './wake_lock.js';
 import {
   runTaskWithTimeout,
   TaskAbortedError,
@@ -69,6 +69,7 @@ export interface VolunteerNodeSnapshot {
   tags: string[];
   sseConnected: boolean;
   wakeLockActive: boolean;
+  wakeLockNeedsGesture?: boolean;
   lastError: string | null;
   lastGoal?: TaskGoalTelemetry;
   lastTelemetry?: RunnerPerformanceTelemetry;
@@ -111,6 +112,7 @@ export interface VolunteerNodeOptions {
   runBenchmarkOnProbe?: boolean;
   probeFn?: (opts?: CapabilityProbeOptions) => Promise<DeviceCapabilities>;
   onActivity?: (entry: ActivityEntry) => void;
+  onWakeLockChange?: (state: WakeLockState) => void;
   onReloadRequest?: (data: {
     workerId?: string;
     reason?: string;
@@ -229,6 +231,7 @@ export class VolunteerNode {
   private readonly runBenchmarkOnProbe: boolean;
   private readonly probeFn: (opts?: CapabilityProbeOptions) => Promise<DeviceCapabilities>;
   private readonly onActivityCallback?: (entry: ActivityEntry) => void;
+  private readonly onWakeLockChange?: (state: WakeLockState) => void;
   private readonly onReloadRequest?: (data: {
     workerId?: string;
     reason?: string;
@@ -264,6 +267,7 @@ export class VolunteerNode {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectInFlight = false;
   private reconnectRequestedAfterInFlight = false;
+  private reconnectSeq = 0;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private currentBackoffMs: number;
   private isClaiming = false;
@@ -335,9 +339,16 @@ export class VolunteerNode {
     this.runBenchmarkOnProbe = opts.runBenchmarkOnProbe ?? true;
     this.probeFn = opts.probeFn ?? ((probeOpts) => probeCapabilities(probeOpts));
     this.onActivityCallback = opts.onActivity;
+    this.onWakeLockChange = opts.onWakeLockChange;
     this.onReloadRequest = opts.onReloadRequest;
     this.now = opts.now ?? (() => Date.now());
     this.currentBackoffMs = this.pollMinBackoffMs;
+    if (typeof this.wakeLock.onStateChange === 'function') {
+      this.wakeLock.onStateChange((state) => {
+        this.onWakeLockChange?.(state);
+        this.emitState();
+      });
+    }
   }
 
   getState(): VolunteerState {
@@ -370,6 +381,16 @@ export class VolunteerNode {
     return this.sseConnected;
   }
 
+  getWakeLockState(): WakeLockState {
+    if (typeof this.wakeLock.getState === 'function') {
+      return this.wakeLock.getState();
+    }
+    return {
+      active: this.wakeLock.isActive(),
+      needsGesture: false
+    };
+  }
+
   getActiveTasks(): TaskRecord[] {
     return Array.from(this.activeLanes.values(), (lane) => lane.task);
   }
@@ -391,6 +412,7 @@ export class VolunteerNode {
       }
     }
 
+    const wakeLockState = this.getWakeLockState();
     const snapshot: VolunteerNodeSnapshot = {
       state: this.state,
       connectionState: this.connectionState,
@@ -402,7 +424,8 @@ export class VolunteerNode {
       maxConcurrency: this.maxConcurrency,
       tags: this.getTags(),
       sseConnected: this.sseConnected,
-      wakeLockActive: this.wakeLock.isActive(),
+      wakeLockActive: wakeLockState.active,
+      wakeLockNeedsGesture: wakeLockState.needsGesture,
       lastError: this.lastError,
       reconnectAttempts: this.reconnectAttempts,
       activity: [...this.activity],
@@ -428,6 +451,9 @@ export class VolunteerNode {
   }
 
   async subscribe(): Promise<WorkerRecord> {
+    if (this.state === 'draining') {
+      throw new Error('Cannot subscribe while volunteer node is draining');
+    }
     if (this.state === 'running' && this.worker) {
       return this.worker;
     }
@@ -439,6 +465,14 @@ export class VolunteerNode {
       return this.worker;
     }
 
+    if (this.state === 'reconnecting') {
+      this.clearReconnectTimer();
+      this.reconnectRequestedAfterInFlight = false;
+      this.reconnectInFlight = false;
+      this.reconnectSeq += 1;
+      this.subscribeEpoch += 1;
+    }
+
     this.stopRequested = false;
     this.forceStopping = false;
     this.pausedIntent = false;
@@ -446,7 +480,10 @@ export class VolunteerNode {
     this.lastError = null;
     this.setState('subscribing');
 
-    const promise = this.performSubscribe().finally(() => {
+    // Start wake lock synchronously BEFORE any await to preserve iOS/iPadOS user gesture.
+    const wakeLockPromise = this.useWakeLock ? this.tryEnableWakeLock() : undefined;
+
+    const promise = this.performSubscribe(wakeLockPromise).finally(() => {
       if (this.subscribePromise === promise) {
         this.subscribePromise = null;
       }
@@ -456,7 +493,7 @@ export class VolunteerNode {
   }
 
   pause(): void {
-    if (this.state === 'idle' || this.state === 'paused') {
+    if (this.state === 'idle' || this.state === 'paused' || this.state === 'draining') {
       return;
     }
     this.pausedIntent = true;
@@ -475,6 +512,10 @@ export class VolunteerNode {
       return;
     }
     if (this.state === 'idle' || this.state === 'error' || !this.worker) {
+      this.pausedIntent = false;
+      if (this.subscribePromise && this.useWakeLock) {
+        void this.tryEnableWakeLock();
+      }
       await this.subscribe();
       return;
     }
@@ -496,7 +537,11 @@ export class VolunteerNode {
     if (this.connectionState !== 'connected') {
       this.enterReconnectingState('resume-disconnected');
       this.clearReconnectTimer();
-      void this.attemptReconnect();
+      if (this.reconnectInFlight) {
+        this.reconnectRequestedAfterInFlight = true;
+      } else {
+        void this.attemptReconnect();
+      }
       return;
     }
 
@@ -714,10 +759,15 @@ export class VolunteerNode {
     return nextCaps;
   }
 
-  private async performSubscribe(): Promise<WorkerRecord> {
+  private async performSubscribe(wakeLockPromise?: Promise<void>): Promise<WorkerRecord> {
     const epoch = ++this.subscribeEpoch;
     const isStale = (): boolean =>
       this.stopRequested || this.subscribeEpoch !== epoch;
+    const isSupersededByLiveWorker = (registeredId: string): boolean =>
+      this.subscribeEpoch !== epoch &&
+      !this.stopRequested &&
+      this.state !== 'idle' &&
+      (this.workerId === registeredId || this.worker?.id === registeredId);
 
     let probed: DeviceCapabilities;
     try {
@@ -728,6 +778,9 @@ export class VolunteerNode {
         this.lastError = msg;
         this.setState('error');
         this.recordActivity('error', `Capability probe failed: ${msg}`, { error: msg });
+        if (wakeLockPromise) {
+          await this.wakeLock.disable().catch(() => {});
+        }
       }
       throw err;
     }
@@ -760,12 +813,17 @@ export class VolunteerNode {
         this.lastError = msg;
         this.setState('error');
         this.recordActivity('error', `Worker registration failed: ${msg}`, { error: msg });
+        if (wakeLockPromise) {
+          await this.wakeLock.disable().catch(() => {});
+        }
       }
       throw err;
     }
 
     if (isStale()) {
-      await this.safeSetOffline(worker.id);
+      if (!isSupersededByLiveWorker(worker.id)) {
+        await this.safeSetOffline(worker.id);
+      }
       if (this.subscribeEpoch === epoch && this.state !== 'idle') {
         this.worker = null;
         this.setState('idle');
@@ -773,12 +831,14 @@ export class VolunteerNode {
       return worker;
     }
 
-    if (this.useWakeLock && !this.pausedIntent) {
-      await this.tryEnableWakeLock();
+    if (wakeLockPromise && !this.pausedIntent) {
+      await wakeLockPromise;
     }
 
     if (isStale()) {
-      await this.safeSetOffline(worker.id);
+      if (!isSupersededByLiveWorker(worker.id)) {
+        await this.safeSetOffline(worker.id);
+      }
       if (this.stopRequested || this.state === 'idle') {
         await this.wakeLock.disable().catch(() => {});
       }
@@ -1014,25 +1074,42 @@ export class VolunteerNode {
           body.capabilities = this.capabilities;
         }
 
-        const res = await this.client.heartbeat(workerId, body);
-        if (this.shouldAbortInFlight(workerId)) {
-          return;
-        }
-        this.worker = res.worker;
-        this.recordHeartbeatRtt(res.rttMs);
-        this.consecutiveNetworkFailures = 0;
-        if (this.activeLanes.get(lane.task.id) === lane) {
-          if (res.leaseExpiresAt !== undefined) {
-            lane.leaseExpiresAt = res.leaseExpiresAt;
-          } else {
-            lane.abortedForCancel = true;
-            this.client.releaseLeaseTracking?.(lane.leaseToken);
-            this.recordActivity(
-              'warn',
-              `Lease for task "${lane.task.key}" is no longer recognized by coordinator; aborting`,
-              { taskId: lane.task.id, jobId: lane.task.jobId }
-            );
-            lane.abortController.abort(new Error('Lease no longer recognized by coordinator'));
+        try {
+          const res = await this.client.heartbeat(workerId, body);
+          if (this.shouldAbortInFlight(workerId)) {
+            return;
+          }
+          this.worker = res.worker;
+          this.recordHeartbeatRtt(res.rttMs);
+          this.consecutiveNetworkFailures = 0;
+          if (this.activeLanes.get(lane.task.id) === lane) {
+            if (res.leaseExpiresAt !== undefined) {
+              lane.leaseExpiresAt = res.leaseExpiresAt;
+            } else {
+              lane.abortedForCancel = true;
+              this.client.releaseLeaseTracking?.(lane.leaseToken);
+              this.recordActivity(
+                'warn',
+                `Lease for task "${lane.task.key}" is no longer recognized by coordinator; aborting`,
+                { taskId: lane.task.id, jobId: lane.task.jobId }
+              );
+              lane.abortController.abort(new Error('Lease no longer recognized by coordinator'));
+            }
+          }
+        } catch (err) {
+          if (this.shouldAbortInFlight(workerId)) {
+            return;
+          }
+          this.recordActivity('warn', `Heartbeat failed for task "${lane.task.key}"`, {
+            taskId: lane.task.id,
+            jobId: lane.task.jobId,
+            error: errorToString(err)
+          });
+          if (isNetworkError(err)) {
+            this.recordNetworkFailure('heartbeat-failure');
+            if (this.getState() === 'reconnecting') {
+              return;
+            }
           }
         }
       }
@@ -1161,6 +1238,14 @@ export class VolunteerNode {
       return;
     }
 
+    const epoch = this.subscribeEpoch;
+    const reconnectSeq = ++this.reconnectSeq;
+    const isStaleAttempt = (): boolean =>
+      this.stopRequested ||
+      this.getState() !== 'reconnecting' ||
+      this.subscribeEpoch !== epoch ||
+      this.reconnectSeq !== reconnectSeq;
+
     this.reconnectInFlight = true;
     this.reconnectAttempts += 1;
     this.emitState();
@@ -1175,14 +1260,18 @@ export class VolunteerNode {
       healthOk = false;
     }
 
-    if (this.stopRequested || this.getState() !== 'reconnecting') {
-      this.reconnectInFlight = false;
-      this.reconnectRequestedAfterInFlight = false;
+    if (isStaleAttempt()) {
+      if (this.reconnectSeq === reconnectSeq) {
+        this.reconnectInFlight = false;
+        this.reconnectRequestedAfterInFlight = false;
+      }
       return;
     }
 
     if (!healthOk) {
-      this.reconnectInFlight = false;
+      if (this.reconnectSeq === reconnectSeq) {
+        this.reconnectInFlight = false;
+      }
       if (this.reconnectRequestedAfterInFlight) {
         this.reconnectRequestedAfterInFlight = false;
         void this.attemptReconnect();
@@ -1210,18 +1299,28 @@ export class VolunteerNode {
         capabilities
       });
 
-      if (this.stopRequested || this.getState() !== 'reconnecting') {
-        await this.safeSetOffline(worker.id);
-        this.reconnectInFlight = false;
-        if (
+      if (isStaleAttempt()) {
+        const supersededByLiveWorker =
+          this.subscribeEpoch !== epoch &&
           !this.stopRequested &&
-          this.getState() === 'reconnecting' &&
-          this.reconnectRequestedAfterInFlight
-        ) {
-          this.reconnectRequestedAfterInFlight = false;
-          void this.attemptReconnect();
-        } else {
-          this.reconnectRequestedAfterInFlight = false;
+          this.getState() !== 'idle' &&
+          (this.workerId === worker.id || this.worker?.id === worker.id);
+        if (!supersededByLiveWorker) {
+          await this.safeSetOffline(worker.id);
+        }
+        if (this.reconnectSeq === reconnectSeq) {
+          this.reconnectInFlight = false;
+          if (
+            !this.stopRequested &&
+            this.getState() === 'reconnecting' &&
+            this.subscribeEpoch === epoch &&
+            this.reconnectRequestedAfterInFlight
+          ) {
+            this.reconnectRequestedAfterInFlight = false;
+            void this.attemptReconnect();
+          } else {
+            this.reconnectRequestedAfterInFlight = false;
+          }
         }
         return;
       }
@@ -1257,9 +1356,13 @@ export class VolunteerNode {
         this.schedulePump(0);
       }
     } catch (err) {
-      this.reconnectInFlight = false;
-      if (this.stopRequested || this.getState() !== 'reconnecting') {
-        this.reconnectRequestedAfterInFlight = false;
+      if (this.reconnectSeq === reconnectSeq) {
+        this.reconnectInFlight = false;
+      }
+      if (isStaleAttempt()) {
+        if (this.reconnectSeq === reconnectSeq) {
+          this.reconnectRequestedAfterInFlight = false;
+        }
         return;
       }
       if (this.reconnectRequestedAfterInFlight) {
@@ -1854,7 +1957,9 @@ export class VolunteerNode {
     this.worker = null;
     this.connectionState = 'disconnected';
     this.reconnectAttempts = 0;
+    this.reconnectInFlight = false;
     this.reconnectRequestedAfterInFlight = false;
+    this.reconnectSeq += 1;
     this.consecutiveNetworkFailures = 0;
     this.preferredResumeTaskId = undefined;
     this.pausedIntent = false;

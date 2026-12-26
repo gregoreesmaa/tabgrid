@@ -43,6 +43,7 @@ export interface VolunteerHeroProps {
   wakeLockEnabled: boolean;
   wakeLockSupported: boolean;
   wakeLockActive: boolean;
+  wakeLockNeedsGesture?: boolean;
   tagsInput: string;
   coordinatorUrl: string;
   httpsUrl?: string | null;
@@ -61,6 +62,7 @@ export interface VolunteerHeroProps {
   onDeviceNameChange: (name: string) => void;
   onConcurrencyChange: (value: number) => void;
   onWakeLockToggle: (enabled: boolean) => void;
+  onWakeLockGesture?: () => void;
   onTagsInputChange: (raw: string) => void;
   onCoordinatorUrlApply: (url: string) => void;
   onSubscribe: () => void;
@@ -226,7 +228,12 @@ function formatGoalEta(etaMs?: number): string | null {
 
 function formatGoalLine(goal: TaskGoalTelemetry): string {
   const parts: string[] = [];
-  if (typeof goal.unitsDone === 'number' && typeof goal.unitsTotal === 'number') {
+  if (
+    typeof goal.unitsDone === 'number' &&
+    Number.isFinite(goal.unitsDone) &&
+    typeof goal.unitsTotal === 'number' &&
+    Number.isFinite(goal.unitsTotal)
+  ) {
     const suffix = goal.unitLabel ? ` ${goal.unitLabel}` : '';
     parts.push(`${goal.unitsDone}/${goal.unitsTotal}${suffix}`);
   } else {
@@ -537,6 +544,19 @@ export function VolunteerHero(props: VolunteerHeroProps) {
         <p class="mt-4 max-w-full text-sm text-muted tabular-nums">
           {summaryLine()}
         </p>
+
+        {/* iOS keep-awake gesture hint after remote reload + auto-resubscribe */}
+        <Show when={Boolean(props.wakeLockNeedsGesture) && isSubscribed()}>
+          <button
+            type="button"
+            class="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-warn/35 bg-warn/10 px-3.5 py-1.5 text-xs font-medium text-warn transition-colors hover:border-warn/55 hover:bg-warn/15 active:scale-[0.985]"
+            data-testid="wakelock-gesture-pill"
+            onClick={() => props.onWakeLockGesture?.()}
+          >
+            <span class="h-1.5 w-1.5 rounded-full bg-warn" aria-hidden="true" />
+            <span>Tap anywhere to keep screen awake</span>
+          </button>
+        </Show>
 
         {/* Persistent mini-receipt for last 3 completed/failed local runs */}
         <Show when={(props.recentRuns?.length ?? 0) > 0}>
@@ -1011,7 +1031,9 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                 {(goal) => {
                   const hasUnits = () =>
                     typeof goal().unitsDone === 'number' &&
-                    typeof goal().unitsTotal === 'number';
+                    Number.isFinite(goal().unitsDone) &&
+                    typeof goal().unitsTotal === 'number' &&
+                    Number.isFinite(goal().unitsTotal);
                   const etaText = () => formatGoalEta(goal().etaMs);
                   return (
                     <span class="ml-auto inline-flex flex-wrap items-center gap-1.5 font-mono text-ink">

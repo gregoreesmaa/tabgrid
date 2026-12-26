@@ -383,7 +383,10 @@ async function tryMatmulWebGpu(
   if (!adapter) {
     return null;
   }
-  const device: GpuDeviceLike = await adapter.requestDevice();
+  const device: GpuDeviceLike | null = await adapter.requestDevice();
+  if (!device) {
+    return null;
+  }
   const g = globalThis as {
     GPUBufferUsage?: {
       COPY_SRC?: number;
@@ -551,7 +554,7 @@ async function tryMatmulWebGpu(
     bufC?.destroy?.();
     bufDims?.destroy?.();
     bufRead?.destroy?.();
-    device.destroy?.();
+    device?.destroy?.();
   }
 }
 

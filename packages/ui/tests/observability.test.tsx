@@ -474,4 +474,55 @@ describe('ObservabilityPanel', () => {
     fireEvent.click(hitTargets[1]!);
     expect(container.querySelector('.tg-obs-tooltip')).toBeNull();
   });
+
+  it('guards partial summary/timeline, non-finite bucket.completed, and touch pointerenter on bars', () => {
+    const { container } = render(() => (
+      <ObservabilityPanel
+        metrics={{
+          generatedAt: Date.now(),
+          summary: {} as MetricsSnapshot['summary'],
+          devices: [],
+          executors: [],
+          timeline: [
+            {
+              bucketStart: Date.now() - 60_000,
+              bucketEnd: Date.now(),
+              completed: Number.NaN,
+              failed: 0,
+              expired: 0,
+              avgDurationMs: 0,
+              totalComputeMs: 0,
+              byWorker: {}
+            }
+          ],
+          recent: []
+        }}
+        loading={false}
+        error={null}
+        range="24h"
+        onRangeChange={vi.fn()}
+        onRefresh={vi.fn()}
+        selectedWorkerId=""
+        onSelectWorker={vi.fn()}
+      />
+    ));
+
+    const hit = container.querySelector('.tg-obs-hit') as SVGRectElement;
+    expect(hit).toBeInTheDocument();
+    // Touch pointerenter must NOT open the tooltip before click.
+    const touchEnter = new Event('pointerenter', { bubbles: true });
+    Object.defineProperty(touchEnter, 'pointerType', { value: 'touch' });
+    hit.dispatchEvent(touchEnter);
+    expect(container.querySelector('.tg-obs-tooltip')).toBeNull();
+    // Compatibility mouseEnter after touch must also be ignored.
+    fireEvent.mouseEnter(hit);
+    expect(container.querySelector('.tg-obs-tooltip')).toBeNull();
+    // Tap click opens cleanly with guarded finite count (0, not NaN), second click closes cleanly.
+    fireEvent.click(hit);
+    expect(container.querySelector('.tg-obs-tooltip')).toHaveTextContent('0 completed');
+    fireEvent.click(hit);
+    expect(container.querySelector('.tg-obs-tooltip')).toBeNull();
+    // Non-finite completed must not crash or render NaN rect heights.
+    expect(container.querySelectorAll('.tg-obs-bar-segment')).toHaveLength(0);
+  });
 });

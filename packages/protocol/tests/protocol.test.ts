@@ -1011,6 +1011,8 @@ describe('telemetry and checkpoint protocol types', () => {
       'data:text/plain,hello',
       'file:///etc/passwd',
       '//evil.example/a.bin',
+      '/\\evil.com/a.bin',
+      'https://example.com/bad\\path.bin',
       'relative/no-leading-slash.bin',
       'https://example.com/bad\nurl'
     ]) {
@@ -1022,6 +1024,14 @@ describe('telemetry and checkpoint protocol types', () => {
         }).ok
       ).toBe(false);
     }
+
+    // Native onnx-runtime executor is accepted.
+    expect(
+      validateJobSpec({
+        name: 'ort-job',
+        tasks: [{ executor: 'onnx-runtime', payload: { modelAssetKey: 'm', inputs: {} } }]
+      }).ok
+    ).toBe(true);
 
     // Asset array cap (<= 128).
     const okAssets = Array.from({ length: 128 }, (_, i) => ({

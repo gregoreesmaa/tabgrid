@@ -77,10 +77,29 @@ function safeStorageSet(key: string, value: string): void {
   }
 }
 
+function validateCoordinatorUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\x00-\x1f\x7f\s]/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.href.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
 function getDefaultCoordinatorUrl(): string {
   const saved = safeStorageGet(STORAGE_KEY_URL);
-  if (saved && saved.trim().length > 0) {
-    return saved.trim().replace(/\/+$/, '');
+  if (saved) {
+    const validated = validateCoordinatorUrl(saved);
+    if (validated) {
+      return validated;
+    }
   }
   if (typeof window !== 'undefined' && window.location?.origin) {
     return window.location.origin.replace(/\/+$/, '');
@@ -122,22 +141,6 @@ function syncThemeToDom(mode: ThemeMode): void {
   }
 }
 
-function validateCoordinatorUrl(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || /[\x00-\x1f\x7f\s]/.test(trimmed)) {
-    return null;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return parsed.href.replace(/\/+$/, '');
-  } catch {
-    return null;
-  }
-}
-
 type ExtendedVolunteerNode = VolunteerNode & {
   handleExternalEvent?: (ev: GridEvent) => void;
   setUseWakeLock?: (enabled: boolean) => void;
@@ -146,6 +149,7 @@ type ExtendedVolunteerNode = VolunteerNode & {
 
 type ExtendedVolunteerNodeOptions = ConstructorParameters<typeof VolunteerNode>[0] & {
   externalEvents?: boolean;
+  onWakeLockChange?: (state: { active: boolean; needsGesture: boolean }) => void;
 };
 
 type SnapshotWithHttps = ClusterSnapshot & {
@@ -273,6 +277,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   const [concurrency, setConcurrencySignal] = createSignal(initialConcurrency);
   const [wakeLockEnabled, setWakeLockEnabledSignal] = createSignal(true);
   const [wakeLockActive, setWakeLockActive] = createSignal(false);
+  const [wakeLockNeedsGesture, setWakeLockNeedsGesture] = createSignal(false);
   const [tagsInput, setTagsInputSignal] = createSignal(
     safeStorageGet(STORAGE_KEY_TAGS) ?? ''
   );
@@ -332,6 +337,8 @@ export function createGridStore(options: GridStoreOptions = {}) {
   let isReloading = false;
   let shouldAutoResubscribe = false;
   let autoResubscribeDone = false;
+  let autoResubscribeCancelled = false;
+  let switchingCoordinator = false;
   let initialProbePromise: Promise<void> | null = null;
   const reloadDrainTimeoutMs = options.reloadDrainTimeoutMs ?? DEFAULT_RELOAD_DRAIN_TIMEOUT_MS;
   const navigateTo =
@@ -634,11 +641,11 @@ export function createGridStore(options: GridStoreOptions = {}) {
         shouldAutoResubscribe = false;
         if (initialProbePromise) {
           void initialProbePromise.finally(() => {
-            if (!disposed) {
+            if (!disposed && !autoResubscribeCancelled && nodeStatus() === 'idle') {
               void subscribe();
             }
           });
-        } else {
+        } else if (!disposed && !autoResubscribeCancelled && nodeStatus() === 'idle') {
           void subscribe();
         }
       }
@@ -921,6 +928,12 @@ export function createGridStore(options: GridStoreOptions = {}) {
       wakeLock: wakeLockManager,
       runBenchmarkOnProbe: true,
       externalEvents: true,
+      onWakeLockChange: (state: { active: boolean; needsGesture: boolean }) => {
+        if (!disposed && (instance === node || (node === null && instance === drainingNode))) {
+          setWakeLockActive(state.active);
+          setWakeLockNeedsGesture(state.needsGesture);
+        }
+      },
       onActivity: (entry: EngineActivityEntry) => {
         pushActivity(entry.level, 'worker', entry.message, entry.timestamp);
         recordLocalRun(entry);
@@ -988,6 +1001,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     setNodeStatus('idle');
     setActiveTasks([]);
     setWakeLockActive(false);
+    setWakeLockNeedsGesture(false);
     setReconnectAttempts(0);
     setLastGoal(null);
   }
@@ -1082,6 +1096,8 @@ export function createGridStore(options: GridStoreOptions = {}) {
 
   async function dispose() {
     disposed = true;
+    autoResubscribeCancelled = true;
+    setWakeLockNeedsGesture(false);
     clearAllToastTimers();
     if (cleanupErrorCapture) {
       cleanupErrorCapture();
@@ -1096,6 +1112,10 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   async function subscribe() {
+    autoResubscribeCancelled = true;
+    if (switchingCoordinator || disposed) {
+      return;
+    }
     setErrorMessage(null);
     const activeNode = ensureNode();
     try {
@@ -1145,8 +1165,14 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
     try {
       await node.resume();
+      if (disposed) {
+        return;
+      }
       pushToast('info', 'Volunteer resumed and accepting tasks.');
     } catch (error) {
+      if (disposed) {
+        return;
+      }
       const msg = error instanceof Error ? error.message : 'Failed to resume volunteer node';
       setErrorMessage(msg);
       pushActivity('error', 'worker', msg);
@@ -1163,12 +1189,15 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   async function drain() {
+    autoResubscribeCancelled = true;
     if (!node) {
+      setWakeLockNeedsGesture(false);
       return;
     }
     const target = node;
     node = null;
     drainingNode = target;
+    setWakeLockNeedsGesture(false);
     const hadActive = activeTasks().length > 0;
     pushToast(
       'info',
@@ -1188,6 +1217,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
           setNodeStatus('idle');
           setActiveTasks([]);
           setWakeLockActive(false);
+          setWakeLockNeedsGesture(false);
           setReconnectAttempts(0);
           setLastGoal(null);
           if (drainedCleanly && !disposed) {
@@ -1201,6 +1231,8 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   async function stop() {
+    autoResubscribeCancelled = true;
+    setWakeLockNeedsGesture(false);
     await teardownNode(true);
     pushActivity('warn', 'worker', 'Volunteer node stopped immediately');
     pushToast('warn', 'Volunteer node stopped immediately.', { title: 'Stopped' });
@@ -1247,6 +1279,24 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
   }
 
+  function retryWakeLockFromGesture() {
+    if (disposed) {
+      return;
+    }
+    const seq = ++wakeLockSeq;
+    void wakeLockManager
+      .enable()
+      .then((active) => {
+        if (!disposed && seq === wakeLockSeq) {
+          setWakeLockActive(active);
+          if (active) {
+            setWakeLockNeedsGesture(false);
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
   function setTagsInput(raw: string) {
     setTagsInputSignal(raw);
     safeStorageSet(STORAGE_KEY_TAGS, raw);
@@ -1259,6 +1309,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   async function applyCoordinatorUrl(rawUrl: string) {
+    autoResubscribeCancelled = true;
     const normalized = validateCoordinatorUrl(rawUrl);
     if (!normalized) {
       if (rawUrl.trim().length > 0) {
@@ -1271,35 +1322,40 @@ export function createGridStore(options: GridStoreOptions = {}) {
     const isUserDraining = drainingNode !== null && node === null;
     const wasSubscribed =
       !isUserDraining && nodeStatus() !== 'idle' && nodeStatus() !== 'error';
-    await teardownNode(true);
-    if (disposed) {
-      return;
-    }
-    taskMetaById.clear();
-    setCoordinatorUrl(normalized);
-    setServerHttpsUrl(null);
-    setWorkers([]);
-    setJobs([]);
-    setDiagnostics([]);
-    setMetrics(null);
-    setMetricsError(null);
-    setMetricsLoading(false);
-    setSelectedMetricsWorkerIdSignal(null);
-    setSseConnected(false);
-    knownBuildVersion = undefined;
-    metricsRequestSeq += 1;
-    diagnosticsRequestSeq += 1;
-    safeStorageSet(STORAGE_KEY_URL, normalized);
     client = new GridClient(normalized);
-    setErrorMessage(null);
-    pushActivity('info', 'coordinator', `Switched coordinator to ${normalized}`);
-    pushToast('info', `Coordinator set to ${normalized}`);
-    connectClusterFeed();
-    if (metricsInitialized) {
-      void fetchMetrics();
-      void fetchDiagnostics();
+    switchingCoordinator = true;
+    try {
+      await teardownNode(true);
+      if (disposed) {
+        return;
+      }
+      taskMetaById.clear();
+      setCoordinatorUrl(normalized);
+      setServerHttpsUrl(null);
+      setWorkers([]);
+      setJobs([]);
+      setDiagnostics([]);
+      setMetrics(null);
+      setMetricsError(null);
+      setMetricsLoading(false);
+      setSelectedMetricsWorkerIdSignal(null);
+      setSseConnected(false);
+      knownBuildVersion = undefined;
+      metricsRequestSeq += 1;
+      diagnosticsRequestSeq += 1;
+      safeStorageSet(STORAGE_KEY_URL, normalized);
+      setErrorMessage(null);
+      pushActivity('info', 'coordinator', `Switched coordinator to ${normalized}`);
+      pushToast('info', `Coordinator set to ${normalized}`);
+      connectClusterFeed();
+      if (metricsInitialized) {
+        void fetchMetrics();
+        void fetchDiagnostics();
+      }
+    } finally {
+      switchingCoordinator = false;
     }
-    if (wasSubscribed) {
+    if (wasSubscribed && !disposed) {
       await subscribe();
     }
   }
@@ -1308,6 +1364,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
     setJobActionBusy(true);
     try {
       const response = await client.createJob(spec);
+      if (disposed) {
+        return;
+      }
       if (response?.job) {
         setJobs((prev) => upsertById(prev, response.job));
         const msg = `Enqueued "${response.job.name}" (${response.job.totalTasks} tasks)`;
@@ -1315,20 +1374,24 @@ export function createGridStore(options: GridStoreOptions = {}) {
         pushToast('success', msg, { title: 'Job Launched' });
       }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Failed to enqueue job';
-      pushActivity('error', 'jobs', msg);
-      pushToast('error', msg, { title: 'Job Launch Failed' });
-      reportClientDiagnostic(coordinatorUrl(), {
-        source: 'ui',
-        level: 'error',
-        category: 'jobs.enqueue',
-        message: msg,
-        ...(error instanceof Error && error.stack ? { stack: error.stack } : {}),
-        ...(workerId() ? { workerId: workerId()! } : {})
-      });
+      if (!disposed) {
+        const msg = error instanceof Error ? error.message : 'Failed to enqueue job';
+        pushActivity('error', 'jobs', msg);
+        pushToast('error', msg, { title: 'Job Launch Failed' });
+        reportClientDiagnostic(coordinatorUrl(), {
+          source: 'ui',
+          level: 'error',
+          category: 'jobs.enqueue',
+          message: msg,
+          ...(error instanceof Error && error.stack ? { stack: error.stack } : {}),
+          ...(workerId() ? { workerId: workerId()! } : {})
+        });
+      }
       throw error;
     } finally {
-      setJobActionBusy(false);
+      if (!disposed) {
+        setJobActionBusy(false);
+      }
     }
   }
 
@@ -1348,10 +1411,16 @@ export function createGridStore(options: GridStoreOptions = {}) {
         `${coordinatorUrl()}/api/jobs/${encodeURIComponent(jobId)}/cancel`,
         { method: 'POST' }
       );
+      if (disposed) {
+        return;
+      }
       if (!res.ok) {
         throw new Error(`Cancel failed (HTTP ${res.status})`);
       }
       const data = (await res.json()) as { job?: JobRecord } | JobRecord;
+      if (disposed) {
+        return;
+      }
       const updated = 'job' in data && data.job ? data.job : (data as JobRecord);
       if (updated?.id) {
         setJobs((prev) => upsertById(prev, updated));
@@ -1360,6 +1429,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
       pushActivity('warn', 'jobs', msg);
       pushToast('warn', msg, { title: 'Job Cancelled' });
     } catch (error) {
+      if (disposed) {
+        return;
+      }
       const msg = error instanceof Error ? error.message : 'Failed to cancel job';
       pushActivity('error', 'jobs', msg);
       pushToast('error', msg, { title: 'Cancel Failed' });
@@ -1373,7 +1445,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
         context: { jobId }
       });
     } finally {
-      setJobActionBusy(false);
+      if (!disposed) {
+        setJobActionBusy(false);
+      }
     }
   }
 
@@ -1405,6 +1479,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     wakeLockEnabled,
     wakeLockSupported,
     wakeLockActive,
+    wakeLockNeedsGesture,
     tagsInput,
     coordinatorUrl,
     serverHttpsUrl,
@@ -1442,6 +1517,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     setDeviceName,
     setConcurrency,
     setWakeLockEnabled,
+    retryWakeLockFromGesture,
     setTagsInput,
     applyCoordinatorUrl,
     launchDemoJob,

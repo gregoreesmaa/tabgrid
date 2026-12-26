@@ -40,6 +40,7 @@ const VALID_EXECUTORS: ReadonlySet<string> = new Set<ExecutorKind>([
   'js-module',
   'wasm-kernel',
   'webgpu-compute',
+  'onnx-runtime',
   'builtin-demo'
 ]);
 
@@ -159,6 +160,9 @@ function validateAssetUrl(raw: string, field: string): ValidationResult<string> 
   }
   if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
     return err(`${field} must not contain control characters`);
+  }
+  if (trimmed.includes('\\')) {
+    return err(`${field} must not contain backslashes`);
   }
   if (trimmed.startsWith('//')) {
     return err(`${field} must not be protocol-relative`);

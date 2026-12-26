@@ -180,6 +180,43 @@ function joinAssetUrl(baseUrl, target) {
   return `${cleanBase}/${cleanPath}`;
 }
 
+function validateExplicitUrl(raw, flagName) {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`Flag --${flagName} must be a non-empty URL or path`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new Error(`Flag --${flagName} must not contain control characters`);
+  }
+  if (trimmed.includes('\\')) {
+    throw new Error(`Flag --${flagName} must not contain backslashes`);
+  }
+  if (trimmed.startsWith('//')) {
+    throw new Error(`Protocol-relative URL is not allowed for --${flagName}: ${trimmed}`);
+  }
+  const schemeMatch = /^([a-zA-Z][a-zA-Z\d+.-]*):/.exec(trimmed);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') {
+      throw new Error(
+        `Flag --${flagName} must use http:, https:, or a relative / path (got "${scheme}:")`,
+      );
+    }
+    try {
+      new URL(trimmed);
+    } catch {
+      throw new Error(`Invalid URL for --${flagName}: "${trimmed}"`);
+    }
+    return trimmed;
+  }
+  if (!trimmed.startsWith('/')) {
+    throw new Error(
+      `Flag --${flagName} must use http:, https:, or a relative / path (got "${trimmed}")`,
+    );
+  }
+  return trimmed;
+}
+
 export function parseManifestText(text) {
   const trimmed = text.trim();
   if (trimmed.length === 0) {
@@ -332,9 +369,13 @@ export function buildOmrJobSpec(entries, options) {
   }
 
   const entrypoint =
-    options.entrypoint ?? joinAssetUrl(assetsBaseUrl, 'omr/omr_task_module.js');
+    options.entrypoint !== undefined
+      ? validateExplicitUrl(options.entrypoint, 'entrypoint')
+      : joinAssetUrl(assetsBaseUrl, 'omr/omr_task_module.js');
   const runtimeUrl =
-    options.runtimeUrl ?? joinAssetUrl(assetsBaseUrl, 'omr/v2_runtime.js');
+    options.runtimeUrl !== undefined
+      ? validateExplicitUrl(options.runtimeUrl, 'runtime-url')
+      : joinAssetUrl(assetsBaseUrl, 'omr/v2_runtime.js');
   const ocrUrl = options.ocrPath
     ? joinAssetUrl(assetsBaseUrl, options.ocrPath)
     : undefined;

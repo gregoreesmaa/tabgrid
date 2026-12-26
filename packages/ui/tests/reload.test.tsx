@@ -215,6 +215,10 @@ describe('reload_control helpers', () => {
       'http://127.0.0.1:8765/'
     );
     expect(stripCacheBustParam('/dashboard?_v=5&a=1#top')).toBe('/dashboard?a=1#top');
+    expect(stripCacheBustParam('/dashboard?_rf=3&a=1#top')).toBe('/dashboard?a=1#top');
+    expect(stripCacheBustParam('http://127.0.0.1:8765/?_v=5&_rf=4&foo=bar#sec')).toBe(
+      'http://127.0.0.1:8765/?foo=bar#sec'
+    );
     expect(stripCacheBustParam('/dashboard?a=1')).toBe('/dashboard?a=1');
   });
 
@@ -601,7 +605,7 @@ describe('index.html inline boot-failure self-healing watchdog', () => {
     const overlay = document.querySelector('[data-tabgrid-recovery="1"]') as HTMLElement;
     expect(overlay).toBeInTheDocument();
     expect(overlay.textContent).toContain(
-      'Recovery paused after repeated failures – waiting for a newer build'
+      'Could not reach coordinator after repeated attempts – check connection or URL'
     );
 
     // Must NOT auto-reload after reaching consecutiveFailures === 5.
@@ -633,10 +637,10 @@ describe('index.html inline boot-failure self-healing watchdog', () => {
       if (input === '/api/diagnostics') {
         return new Response(JSON.stringify({ ok: true }), { status: 201 });
       }
-      if (input.startsWith('http://192.168.1.50:9000/api/health?_t=')) {
+      if (input.startsWith('http://192.168.1.50:9000/sub/api/health?_t=')) {
         return new Response(JSON.stringify({ ok: true, buildVersion: 'v1' }), { status: 200 });
       }
-      if (input.startsWith('http://192.168.1.50:9000/api/snapshot?_t=')) {
+      if (input.startsWith('http://192.168.1.50:9000/sub/api/snapshot?_t=')) {
         return new Response(snapshotStatus === 200 ? '{}' : 'unavailable', {
           status: snapshotStatus
         });
@@ -651,8 +655,8 @@ describe('index.html inline boot-failure self-healing watchdog', () => {
     // Poll 1 (5s): health OK, snapshot 503 -> MUST NOT reload.
     await vi.advanceTimersByTimeAsync(5_000);
     await flushAsync();
-    expect(requestedUrls.some((u) => u.startsWith('http://192.168.1.50:9000/api/health?_t='))).toBe(true);
-    expect(requestedUrls.some((u) => u.startsWith('http://192.168.1.50:9000/api/snapshot?_t='))).toBe(true);
+    expect(requestedUrls.some((u) => u.startsWith('http://192.168.1.50:9000/sub/api/health?_t='))).toBe(true);
+    expect(requestedUrls.some((u) => u.startsWith('http://192.168.1.50:9000/sub/api/snapshot?_t='))).toBe(true);
     expect(replace).not.toHaveBeenCalled();
 
     // Poll 2 (10s): health OK, snapshot 200 -> reloads!
@@ -856,6 +860,177 @@ describe('index.html inline boot-failure self-healing watchdog', () => {
 
     expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBeNull();
     expect(navigateTo).toHaveBeenCalledTimes(1);
+    await store.dispose();
+  });
+
+  it('rejects non-JSON HTTP 200 /api/snapshot during initial_connect and upgrades boot_timeout to initial_connect cleanly', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+
+    let snapshotBody = '<html>captive portal</html>';
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/api/diagnostics') {
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      }
+      if (input.startsWith('/api/health?_t=')) {
+        return new Response(JSON.stringify({ ok: true, buildVersion: 'v1' }), { status: 200 });
+      }
+      if (input.startsWith('/api/snapshot?_t=')) {
+        return new Response(snapshotBody, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const { mockWindow, replace } = mountWatchdogInHarness({ fetchMock });
+
+    // Trigger boot_timeout first, let pollHealth latch brokenBuildVersion.
+    await vi.advanceTimersByTimeAsync(12_000);
+    await flushAsync();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushAsync();
+    expect(window.sessionStorage.getItem('tabgrid.brokenBuildVersion')).toBe('v1');
+
+    // Upgrade to initial_connect: clears latched brokenBuildVersion.
+    mockWindow.__TABGRID_BOOT_FAIL__?.('initial_connect', 'Snapshot failed');
+    expect(window.sessionStorage.getItem('tabgrid.brokenBuildVersion')).toBeNull();
+
+    // Non-JSON 200 snapshot must NOT reload.
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushAsync();
+    expect(replace).not.toHaveBeenCalled();
+
+    // Valid JSON object snapshot reloads.
+    snapshotBody = '{"workers":[]}';
+    await vi.advanceTimersByTimeAsync(20_000);
+    await flushAsync();
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem('tabgrid.brokenBuildVersion')).toBeNull();
+  });
+
+  it('tracks failure count via _rf query param when sessionStorage throws', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="root"></div>';
+
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+      setItem: () => {
+        throw new Error('SecurityError');
+      },
+      removeItem: () => {
+        throw new Error('SecurityError');
+      }
+    };
+
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/api/diagnostics') {
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      }
+      if (input.startsWith('/api/health?_t=')) {
+        return new Response(JSON.stringify({ ok: true, buildVersion: 'v1' }), { status: 200 });
+      }
+      if (input.startsWith('/api/snapshot?_t=')) {
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const replace = vi.fn();
+    const mockWindow = {
+      sessionStorage: throwingStorage,
+      localStorage: window.localStorage,
+      fetch: fetchMock,
+      location: {
+        href: 'http://127.0.0.1:8765/?_rf=3',
+        pathname: '/',
+        replace
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    } as unknown as {
+      __TABGRID_BOOT_FAIL__?: (phase: string, msg: string) => void;
+    };
+
+    const runner = new Function(
+      'window',
+      'document',
+      'setTimeout',
+      'clearTimeout',
+      'URL',
+      'Date',
+      extractWatchdogScript()
+    );
+    runner(mockWindow, document, globalThis.setTimeout, globalThis.clearTimeout, URL, Date);
+
+    mockWindow.__TABGRID_BOOT_FAIL__?.('initial_connect', 'offline');
+    await flushAsync();
+
+    // _rf=3 + 1 = 4 -> polls once and reloads with _rf=4.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushAsync();
+    expect(replace).toHaveBeenCalledTimes(1);
+    const nextUrl = new URL(String(replace.mock.calls[0]?.[0]));
+    expect(nextUrl.searchParams.get('_rf')).toBe('4');
+
+    // _rf=4 + 1 = 5 -> pauses immediately without reloading.
+    document.body.innerHTML = '<div id="root"></div>';
+    const replace2 = vi.fn();
+    const mockWindow2 = {
+      sessionStorage: throwingStorage,
+      localStorage: window.localStorage,
+      fetch: fetchMock,
+      location: {
+        href: 'http://127.0.0.1:8765/?_rf=4',
+        pathname: '/',
+        replace: replace2
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    } as unknown as {
+      __TABGRID_BOOT_FAIL__?: (phase: string, msg: string) => void;
+    };
+    runner(mockWindow2, document, globalThis.setTimeout, globalThis.clearTimeout, URL, Date);
+    mockWindow2.__TABGRID_BOOT_FAIL__?.('initial_connect', 'offline');
+    await flushAsync();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await flushAsync();
+    expect(replace2).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-tabgrid-recovery="1"]')?.textContent).toContain(
+      'Could not reach coordinator after repeated attempts – check connection or URL'
+    );
+  });
+
+  it('validates saved coordinatorUrl, cancels deferred autoResubscribe on stop(), and resets wakeLockNeedsGesture', async () => {
+    installMockEventSource();
+    window.localStorage.setItem('tabgrid.coordinatorUrl', 'javascript:alert(1)');
+    window.sessionStorage.setItem(AUTO_RESUBSCRIBE_KEY, '1');
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const subscribeSpy = vi
+      .spyOn(VolunteerNode.prototype, 'subscribe')
+      .mockResolvedValue(makeWorker('w-1'));
+
+    const store = createGridStore({
+      initialCapabilities: SAMPLE_CAPS
+    });
+
+    // Invalid javascript: URL must be ignored and fall back to location origin.
+    expect(store.coordinatorUrl()).toBe(window.location.origin.replace(/\/+$/, ''));
+
+    // Cancel autoResubscribe before init finishes.
+    await store.stop();
+    await store.init();
+    await flushAsync();
+    expect(subscribeSpy).not.toHaveBeenCalled();
+
+    expect(store.wakeLockNeedsGesture()).toBe(false);
     await store.dispose();
   });
 });

@@ -8,10 +8,19 @@ import type {
 } from '@tabgrid/protocol';
 import {
   benchmarkCpuGflops,
+  benchmarkGpuGflops,
+  BuiltinDemoExecutor,
   createDefaultRegistry,
   GridClient,
   VolunteerNode,
+  WebGpuComputeExecutor,
   type ActivityEntry,
+  type ExecutorContext,
+  type GpuAdapterInfoLike,
+  type GpuFeaturesLike,
+  type GpuLike,
+  type GpuLimitsLike,
+  type TaskExecutor,
   type VolunteerNodeSnapshot,
   type VolunteerState
 } from '@tabgrid/engine';
@@ -32,9 +41,56 @@ const WASM_SIMD_PROBE = new Uint8Array([
   0x0b // end
 ]);
 
+export interface NodeGpuAdapterLike {
+  features?: GpuFeaturesLike;
+  limits?: GpuLimitsLike;
+  info?: GpuAdapterInfoLike;
+  requestAdapterInfo?(): Promise<GpuAdapterInfoLike>;
+  requestDevice?(descriptor?: unknown): Promise<unknown>;
+}
+
+export interface NodeWebGpuModule {
+  create?: (flags?: string[]) => GpuLike | null | undefined;
+  globals?: Record<string, unknown>;
+}
+
+export interface OnnxTensorLike {
+  readonly type: string;
+  readonly dims: readonly number[];
+  readonly data: ArrayLike<unknown>;
+}
+
+export interface OnnxInferenceSessionLike {
+  readonly executionProvider?: string;
+  readonly inputNames?: readonly string[];
+  readonly outputNames?: readonly string[];
+  run(
+    feeds: Record<string, OnnxTensorLike>,
+    fetches?: string[]
+  ): Promise<Record<string, OnnxTensorLike>>;
+  release?(): Promise<void> | void;
+}
+
+export interface OnnxRuntimeNodeModule {
+  InferenceSession?: {
+    create(
+      buffer: Uint8Array | ArrayBuffer,
+      options?: { executionProviders?: string[] }
+    ): Promise<OnnxInferenceSessionLike>;
+  };
+  Tensor?: new (
+    type: string,
+    data: ArrayLike<unknown> | string[] | boolean[],
+    dims?: readonly number[]
+  ) => OnnxTensorLike;
+  listSupportedBackends?: () => Array<{ name: string; bundled?: boolean }>;
+}
+
 export interface ProbeNodeCapabilitiesOptions {
   tags?: string[];
   runBenchmark?: boolean;
+  loadWebGpu?: () => Promise<NodeWebGpuModule | null>;
+  loadOnnxRuntime?: () => Promise<OnnxRuntimeNodeModule | null>;
 }
 
 export interface TerminalWorkerOptions {
@@ -56,6 +112,10 @@ export interface TerminalWorkerOptions {
   pollMaxBackoffMs?: number;
   /** Report fatal thrown errors to /api/diagnostics (default true). */
   reportFatalDiagnostic?: boolean;
+  /** Optional loader override for native Node WebGPU (`webgpu` / Dawn). */
+  loadWebGpu?: () => Promise<NodeWebGpuModule | null>;
+  /** Optional loader override for native ONNX Runtime (`onnxruntime-node`). */
+  loadOnnxRuntime?: () => Promise<OnnxRuntimeNodeModule | null>;
 }
 
 export interface CliDiagnosticReport {
@@ -294,6 +354,14 @@ function formatCapabilityBanner(opts: {
     caps.cpuGflops && caps.cpuGflops > 0
       ? `${caps.cpuGflops.toFixed(2)} GFLOPS`
       : 'skipped';
+  const gpuPerf =
+    caps.webgpu && caps.gpuGflops && caps.gpuGflops > 0
+      ? ` (${caps.gpuGflops.toFixed(2)} GFLOPS)`
+      : '';
+  const gpuDesc = caps.webgpu
+    ? `${caps.gpuVendor || 'unknown'}/${caps.gpuRenderer || 'unknown'}${caps.shaderF16 ? ' f16' : ''}${gpuPerf}`
+    : 'none';
+  const npuDesc = caps.npu ? caps.npuBackend || 'yes' : 'false';
   const tagsLabel = caps.tags.length > 0 ? caps.tags.join(', ') : '(none)';
   return [
     'TabGrid Terminal Worker Subscribed',
@@ -301,12 +369,454 @@ function formatCapabilityBanner(opts: {
     `  Worker      : ${workerName} (${workerId})`,
     `  Platform    : ${caps.platform} (${os.arch()})`,
     `  CPU / RAM   : ${caps.cores} core(s) | ${caps.memoryGb} GB RAM | ${cpuPerf}`,
+    `  GPU / NPU   : ${gpuDesc} | npu=${npuDesc}`,
     `  Disk        : ${disk}`,
-    `  Features    : wasmSimd=${caps.wasmSimd} webgpu=false npu=false opfs=false wakeLock=false`,
+    `  Features    : wasmSimd=${caps.wasmSimd} webgpu=${caps.webgpu} shaderF16=${caps.shaderF16} npu=${Boolean(caps.npu)} opfs=false wakeLock=false`,
     `  Concurrency : ${concurrency}`,
     `  Tags        : ${tagsLabel}`,
     'Listening for tasks. Press Ctrl+C to drain and stop.'
   ].join('\n');
+}
+
+/**
+ * Dynamically attempts to load the optional `webgpu` (Google Dawn) native package.
+ * Returns null if not installed or if native initialization fails.
+ */
+export async function tryLoadNodeWebGpu(): Promise<NodeWebGpuModule | null> {
+  try {
+    const pkgName = 'webgpu';
+    const mod = (await import(pkgName)) as unknown as NodeWebGpuModule | null;
+    if (mod && typeof mod.create === 'function') {
+      return mod;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Dynamically attempts to load the optional `onnxruntime-node` native package.
+ * Returns null if not installed or if native bindings fail to load.
+ */
+export async function tryLoadOnnxRuntimeNode(): Promise<OnnxRuntimeNodeModule | null> {
+  try {
+    const pkgName = 'onnxruntime-node';
+    const mod = (await import(pkgName)) as unknown as OnnxRuntimeNodeModule | null;
+    if (mod && typeof mod.InferenceSession?.create === 'function' && typeof mod.Tensor === 'function') {
+      return mod;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function mapProviderToBackendLabel(provider: string): string {
+  switch (provider.toLowerCase()) {
+    case 'coreml':
+      return 'coreml';
+    case 'dml':
+    case 'directml':
+      return 'directml';
+    case 'cuda':
+      return 'cuda';
+    case 'tensorrt':
+      return 'tensorrt';
+    default:
+      return 'onnxruntime-node';
+  }
+}
+
+/**
+ * Determines candidate native ONNX Runtime execution providers for the current
+ * OS/architecture, optionally filtered by `ort.listSupportedBackends()`.
+ */
+export function detectOnnxExecutionProviders(
+  ort: OnnxRuntimeNodeModule,
+  platform: string = os.platform(),
+  arch: string = os.arch()
+): { providers: string[]; primaryBackend: string } {
+  const candidates: string[] =
+    platform === 'darwin'
+      ? arch === 'arm64'
+        ? ['coreml', 'cpu']
+        : ['cpu']
+      : platform === 'win32'
+        ? ['cuda', 'dml', 'cpu']
+        : platform === 'linux'
+          ? ['tensorrt', 'cuda', 'cpu']
+          : ['cpu'];
+
+  let supported: Set<string> | null = null;
+  if (typeof ort.listSupportedBackends === 'function') {
+    try {
+      const list = ort.listSupportedBackends();
+      if (Array.isArray(list) && list.length > 0) {
+        supported = new Set(list.map((b) => b.name.toLowerCase()));
+      }
+    } catch {
+      supported = null;
+    }
+  }
+
+  let providers = supported
+    ? candidates.filter((p) => p === 'cpu' || supported!.has(p.toLowerCase()))
+    : candidates;
+
+  if (providers.length === 0) {
+    providers = ['cpu'];
+  } else if (!providers.includes('cpu')) {
+    providers = [...providers, 'cpu'];
+  }
+
+  const firstHardware = providers.find((p) => p !== 'cpu');
+  const primaryBackend = firstHardware
+    ? mapProviderToBackendLabel(firstHardware)
+    : 'onnxruntime-node';
+
+  return { providers, primaryBackend };
+}
+
+function validateRemoteModelUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || /[\u0000-\u001f\u007f]/.test(trimmed) || trimmed.includes('\\')) {
+    throw new Error('onnx-runtime payload "modelUrl" is invalid');
+  }
+  if (trimmed.startsWith('//')) {
+    throw new Error('onnx-runtime payload "modelUrl" must not be protocol-relative');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`onnx-runtime payload "modelUrl" is not a valid URL: "${trimmed}"`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(
+      `onnx-runtime payload "modelUrl" must use http: or https: scheme (got "${parsed.protocol}")`
+    );
+  }
+  return trimmed;
+}
+
+function toTypedOnnxData(
+  type: string,
+  raw: unknown
+): ArrayLike<unknown> | string[] | boolean[] {
+  if (
+    raw instanceof Float32Array ||
+    raw instanceof Float64Array ||
+    raw instanceof Int32Array ||
+    raw instanceof Uint32Array ||
+    raw instanceof Int16Array ||
+    raw instanceof Uint16Array ||
+    raw instanceof Int8Array ||
+    raw instanceof Uint8Array ||
+    raw instanceof BigInt64Array ||
+    raw instanceof BigUint64Array
+  ) {
+    return raw;
+  }
+  if (!Array.isArray(raw)) {
+    throw new Error(`onnx-runtime input data for type "${type}" must be an array or TypedArray`);
+  }
+  switch (type) {
+    case 'float32':
+      return Float32Array.from(raw.map((v) => Number(v)));
+    case 'float64':
+      return Float64Array.from(raw.map((v) => Number(v)));
+    case 'int32':
+      return Int32Array.from(raw.map((v) => Number(v)));
+    case 'uint32':
+      return Uint32Array.from(raw.map((v) => Number(v)));
+    case 'int16':
+      return Int16Array.from(raw.map((v) => Number(v)));
+    case 'uint16':
+      return Uint16Array.from(raw.map((v) => Number(v)));
+    case 'int8':
+      return Int8Array.from(raw.map((v) => Number(v)));
+    case 'uint8':
+      return Uint8Array.from(raw.map((v) => Number(v)));
+    case 'int64':
+      return BigInt64Array.from(raw.map((v) => BigInt(v as string | number | bigint)));
+    case 'uint64':
+      return BigUint64Array.from(raw.map((v) => BigInt(v as string | number | bigint)));
+    case 'bool':
+      return raw.map((v) => Boolean(v));
+    case 'string':
+      return raw.map((v) => String(v));
+    default:
+      throw new Error(`Unsupported onnx-runtime tensor type: "${type}"`);
+  }
+}
+
+function serializeOnnxOutputTensor(tensor: OnnxTensorLike): {
+  type: string;
+  dims: number[];
+  data: Array<number | string | boolean>;
+} {
+  const rawArr = Array.from(tensor.data as ArrayLike<unknown>);
+  const data = rawArr.map((v) => {
+    if (typeof v === 'bigint') {
+      const asNum = Number(v);
+      return Number.isSafeInteger(asNum) ? asNum : v.toString();
+    }
+    if (typeof v === 'boolean' || typeof v === 'number' || typeof v === 'string') {
+      return v;
+    }
+    return String(v);
+  });
+  return {
+    type: tensor.type,
+    dims: Array.from(tensor.dims),
+    data
+  };
+}
+
+/**
+ * Native terminal ONNX Runtime executor backed by optional `onnxruntime-node`.
+ */
+export class OnnxRuntimeNodeExecutor implements TaskExecutor {
+  readonly kind = 'onnx-runtime' as const;
+  private readonly ort: OnnxRuntimeNodeModule;
+  private readonly defaultProviders: string[];
+
+  constructor(ort: OnnxRuntimeNodeModule, defaultProviders: string[] = ['cpu']) {
+    this.ort = ort;
+    this.defaultProviders = defaultProviders.length > 0 ? defaultProviders : ['cpu'];
+  }
+
+  async execute(ctx: ExecutorContext): Promise<{
+    outputs: Record<string, { type: string; dims: number[]; data: Array<number | string | boolean> }>;
+    executionProvider: string;
+  }> {
+    if (ctx.signal.aborted) {
+      throw ctx.signal.reason instanceof Error
+        ? ctx.signal.reason
+        : new Error('Task execution aborted');
+    }
+    const payload = ctx.task.payload ?? {};
+    const assetKey =
+      typeof payload.modelAssetKey === 'string' && payload.modelAssetKey.trim().length > 0
+        ? payload.modelAssetKey.trim()
+        : typeof payload.modelAssetId === 'string' && payload.modelAssetId.trim().length > 0
+          ? payload.modelAssetId.trim()
+          : undefined;
+    const modelUrl =
+      typeof payload.modelUrl === 'string' && payload.modelUrl.trim().length > 0
+        ? payload.modelUrl.trim()
+        : undefined;
+
+    let modelBytes: ArrayBuffer;
+    if (assetKey) {
+      modelBytes = await ctx.fetchAsset(assetKey);
+    } else if (modelUrl) {
+      const safeUrl = validateRemoteModelUrl(modelUrl);
+      const res = await fetch(safeUrl, { signal: ctx.signal });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch ONNX model (${res.status} ${res.statusText})`);
+      }
+      modelBytes = await res.arrayBuffer();
+    } else {
+      throw new Error('onnx-runtime payload requires "modelAssetKey" or "modelUrl"');
+    }
+
+    const rawInputs = payload.inputs;
+    if (typeof rawInputs !== 'object' || rawInputs === null || Array.isArray(rawInputs)) {
+      throw new Error('onnx-runtime payload requires an "inputs" object');
+    }
+
+    const requestedProviders = Array.isArray(payload.executionProviders)
+      ? payload.executionProviders
+          .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+          .map((p) => p.trim())
+      : this.defaultProviders;
+    const providers = requestedProviders.length > 0 ? requestedProviders : ['cpu'];
+
+    const SessionCtor = this.ort.InferenceSession;
+    const TensorCtor = this.ort.Tensor;
+    if (!SessionCtor || !TensorCtor) {
+      throw new Error('onnxruntime-node module is missing InferenceSession or Tensor');
+    }
+
+    let session: OnnxInferenceSessionLike;
+    let activeProvider = providers[0] ?? 'cpu';
+    try {
+      session = await SessionCtor.create(new Uint8Array(modelBytes), {
+        executionProviders: providers
+      });
+    } catch (err) {
+      if (providers.length === 1 && providers[0] === 'cpu') {
+        throw err;
+      }
+      session = await SessionCtor.create(new Uint8Array(modelBytes), {
+        executionProviders: ['cpu']
+      });
+      activeProvider = 'cpu';
+    }
+
+    if (typeof session.executionProvider === 'string' && session.executionProvider.trim().length > 0) {
+      activeProvider = session.executionProvider.trim();
+    }
+
+    try {
+      const feeds: Record<string, OnnxTensorLike> = {};
+      for (const [name, spec] of Object.entries(rawInputs as Record<string, unknown>)) {
+        if (Array.isArray(spec)) {
+          feeds[name] = new TensorCtor('float32', toTypedOnnxData('float32', spec), [spec.length]);
+        } else if (typeof spec === 'object' && spec !== null) {
+          const obj = spec as { type?: unknown; data?: unknown; dims?: unknown };
+          const tensorType =
+            typeof obj.type === 'string' && obj.type.trim().length > 0
+              ? obj.type.trim().toLowerCase()
+              : 'float32';
+          if (
+            !Array.isArray(obj.dims) ||
+            obj.dims.some((d) => typeof d !== 'number' || !Number.isInteger(d) || d < 0)
+          ) {
+            throw new Error(`onnx-runtime input "${name}" requires non-negative integer "dims"`);
+          }
+          const data = toTypedOnnxData(tensorType, obj.data);
+          feeds[name] = new TensorCtor(tensorType, data, obj.dims as number[]);
+        } else {
+          throw new Error(`onnx-runtime input "${name}" must be a tensor descriptor or array`);
+        }
+      }
+
+      const fetches = Array.isArray(payload.outputNames)
+        ? payload.outputNames.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+        : undefined;
+
+      const rawOutputs = await session.run(feeds, fetches);
+      const outputs: Record<string, { type: string; dims: number[]; data: Array<number | string | boolean> }> = {};
+      for (const [name, tensor] of Object.entries(rawOutputs)) {
+        outputs[name] = serializeOnnxOutputTensor(tensor);
+      }
+      return { outputs, executionProvider: activeProvider };
+    } finally {
+      await session.release?.();
+    }
+  }
+}
+
+export interface ProbedNativeBackends {
+  gpu: GpuLike | null;
+  ort: OnnxRuntimeNodeModule | null;
+  ortProviders: string[];
+  capabilities: DeviceCapabilities;
+}
+
+/**
+ * Probes native Node OS resources plus optional native `webgpu` (Dawn) and
+ * `onnxruntime-node` backends asynchronously.
+ */
+export async function probeNodeCapabilitiesAsync(
+  opts: ProbeNodeCapabilitiesOptions = {}
+): Promise<ProbedNativeBackends> {
+  const runBenchmark = opts.runBenchmark !== false;
+  const base = probeNodeCapabilities({
+    tags: opts.tags,
+    runBenchmark
+  });
+
+  const loadWebGpu = opts.loadWebGpu ?? tryLoadNodeWebGpu;
+  const loadOnnxRuntime = opts.loadOnnxRuntime ?? tryLoadOnnxRuntimeNode;
+
+  let gpu: GpuLike | null = null;
+  let webgpu = false;
+  let shaderF16 = false;
+  let maxBufferSize = 0;
+  let gpuVendor = '';
+  let gpuRenderer = '';
+  let gpuGflops = 0;
+
+  try {
+    const gpuMod = await loadWebGpu();
+    if (gpuMod && typeof gpuMod.create === 'function') {
+      const candidateGpu = gpuMod.create([]);
+      if (candidateGpu && typeof candidateGpu.requestAdapter === 'function') {
+        const adapter = (await candidateGpu.requestAdapter()) as NodeGpuAdapterLike | null;
+        if (adapter) {
+          gpu = candidateGpu;
+          webgpu = true;
+          shaderF16 = Boolean(adapter.features?.has?.('shader-f16'));
+          const limitVal = adapter.limits?.maxBufferSize;
+          maxBufferSize =
+            typeof limitVal === 'number' && Number.isFinite(limitVal) && limitVal > 0
+              ? limitVal
+              : 0;
+          let info: GpuAdapterInfoLike | undefined = adapter.info;
+          if (!info && typeof adapter.requestAdapterInfo === 'function') {
+            try {
+              info = await adapter.requestAdapterInfo();
+            } catch {
+              info = undefined;
+            }
+          }
+          if (info) {
+            gpuVendor = (info.vendor ?? '').trim();
+            gpuRenderer = (info.description || info.device || info.architecture || '').trim();
+          }
+          if (runBenchmark) {
+            try {
+              gpuGflops = await benchmarkGpuGflops(
+                adapter as Parameters<typeof benchmarkGpuGflops>[0],
+                100
+              );
+            } catch {
+              gpuGflops = 0;
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    gpu = null;
+    webgpu = false;
+  }
+
+  let ort: OnnxRuntimeNodeModule | null = null;
+  let ortProviders: string[] = [];
+  let npu = false;
+  let npuBackend = '';
+
+  try {
+    const ortMod = await loadOnnxRuntime();
+    if (
+      ortMod &&
+      typeof ortMod.InferenceSession?.create === 'function' &&
+      typeof ortMod.Tensor === 'function'
+    ) {
+      ort = ortMod;
+      const detected = detectOnnxExecutionProviders(ortMod);
+      ortProviders = detected.providers;
+      npu = true;
+      npuBackend = detected.primaryBackend;
+    }
+  } catch {
+    ort = null;
+    ortProviders = [];
+    npu = false;
+    npuBackend = '';
+  }
+
+  return {
+    gpu,
+    ort,
+    ortProviders,
+    capabilities: {
+      ...base,
+      webgpu,
+      shaderF16,
+      maxBufferSize,
+      gpuVendor,
+      gpuRenderer,
+      gpuGflops,
+      npu,
+      npuBackend
+    }
+  };
 }
 
 /**
@@ -365,6 +875,20 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
 
   const client = new GridClient(normalizedUrl);
   const registry = createDefaultRegistry();
+  let registeredNativeOrt: OnnxRuntimeNodeModule | null = null;
+  let registeredNativeGpu: GpuLike | null = null;
+
+  const configureNativeBackends = (probed: ProbedNativeBackends): void => {
+    if (probed.gpu && probed.gpu !== registeredNativeGpu) {
+      registeredNativeGpu = probed.gpu;
+      registry.register(new WebGpuComputeExecutor({ gpu: probed.gpu }));
+      registry.register(new BuiltinDemoExecutor({ gpu: probed.gpu }));
+    }
+    if (probed.ort && probed.ort !== registeredNativeOrt) {
+      registeredNativeOrt = probed.ort;
+      registry.register(new OnnxRuntimeNodeExecutor(probed.ort, probed.ortProviders));
+    }
+  };
 
   const emitJson = (payload: Record<string, unknown>): void => {
     stdout(JSON.stringify(payload));
@@ -453,11 +977,16 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     reconnectMaxMs: opts.reconnectMaxMs,
     pollMinBackoffMs: opts.pollMinBackoffMs,
     pollMaxBackoffMs: opts.pollMaxBackoffMs,
-    probeFn: async (probeOpts) =>
-      probeNodeCapabilities({
+    probeFn: async (probeOpts) => {
+      const probed = await probeNodeCapabilitiesAsync({
         tags: opts.tags,
-        runBenchmark: probeOpts?.runBenchmark ?? runBenchmark
-      }),
+        runBenchmark: probeOpts?.runBenchmark ?? runBenchmark,
+        loadWebGpu: opts.loadWebGpu,
+        loadOnnxRuntime: opts.loadOnnxRuntime
+      });
+      configureNativeBackends(probed);
+      return probed.capabilities;
+    },
     onActivity: (entry) => {
       if (entry.level === 'error' && !draining) {
         const context: Record<string, unknown> = {};
@@ -765,16 +1294,21 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
           let currentEvent = '';
           let currentDataLines: string[] = [];
           let currentDataBytes = 0;
+          let discardingOversizedFrame = false;
+          let discardingLine = false;
 
-          const processLines = (lines: string[]): boolean => {
+          const processLines = (lines: string[]): void => {
             for (const line of lines) {
               if (line.length === 0) {
-                if (currentDataLines.length > 0) {
+                if (!discardingOversizedFrame && currentDataLines.length > 0) {
                   handleReloadFrame(currentEvent, currentDataLines.join('\n'));
                 }
+                discardingOversizedFrame = false;
                 currentEvent = '';
                 currentDataLines = [];
                 currentDataBytes = 0;
+              } else if (discardingOversizedFrame) {
+                continue;
               } else if (line.startsWith(':')) {
                 continue;
               } else if (line.startsWith('event:')) {
@@ -783,44 +1317,51 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
                 const piece = line.slice(5).trimStart();
                 currentDataBytes += Buffer.byteLength(piece, 'utf8') + 1;
                 if (currentDataBytes > MAX_SSE_BUFFER_BYTES) {
-                  return false;
+                  discardingOversizedFrame = true;
+                  currentEvent = '';
+                  currentDataLines = [];
+                  currentDataBytes = 0;
+                  continue;
                 }
                 currentDataLines.push(piece);
               }
             }
-            return true;
           };
 
           while (!controller.signal.aborted) {
             const { value, done } = await reader.read();
             if (done) {
-              buffer += decoder.decode();
-              if (buffer.length > 0) {
-                processLines(buffer.split(/\r?\n/));
+              if (!discardingLine) {
+                buffer += decoder.decode();
+                if (buffer.length > 0) {
+                  processLines(buffer.split(/\r?\n/));
+                }
               }
-              if (currentDataLines.length > 0) {
+              if (!discardingOversizedFrame && currentDataLines.length > 0) {
                 handleReloadFrame(currentEvent, currentDataLines.join('\n'));
               }
               break;
             }
-            buffer += decoder.decode(value, { stream: true });
+            let chunkText = decoder.decode(value, { stream: true });
+            if (discardingLine) {
+              const nlIdx = chunkText.indexOf('\n');
+              if (nlIdx === -1) {
+                continue;
+              }
+              chunkText = chunkText.slice(nlIdx + 1);
+              discardingLine = false;
+            }
+            buffer += chunkText;
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+            processLines(lines);
             if (Buffer.byteLength(buffer, 'utf8') > MAX_SSE_BUFFER_BYTES) {
               buffer = '';
               currentEvent = '';
               currentDataLines = [];
               currentDataBytes = 0;
-              await reader.cancel().catch(() => {});
-              break;
-            }
-            const lines = buffer.split(/\r?\n/);
-            buffer = lines.pop() ?? '';
-            if (!processLines(lines)) {
-              buffer = '';
-              currentEvent = '';
-              currentDataLines = [];
-              currentDataBytes = 0;
-              await reader.cancel().catch(() => {});
-              break;
+              discardingOversizedFrame = true;
+              discardingLine = true;
             }
           }
         } catch {

@@ -12,6 +12,7 @@ await build({
   platform: 'node',
   format: 'esm',
   target: 'node20',
+  external: ['webgpu', 'onnxruntime-node'],
   banner: {
     js: '#!/usr/bin/env node'
   },

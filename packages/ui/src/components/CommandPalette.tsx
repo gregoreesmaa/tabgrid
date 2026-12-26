@@ -330,6 +330,10 @@ export function CommandPalette(props: CommandPaletteProps) {
       return;
     }
     if (event.key === 'Enter') {
+      const target = event.target;
+      if (target instanceof HTMLElement && target.closest('button')) {
+        return;
+      }
       const cmd = activeCommand();
       if (cmd) {
         event.preventDefault();

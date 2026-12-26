@@ -16,7 +16,7 @@ import {
   parseCliArgs,
   runCli
 } from '../src/cli.js';
-import { createCoordinatorServer, type CoordinatorServer } from '../src/server.js';
+import { createCoordinatorServer, isLocalHttpsOrigin, type CoordinatorServer } from '../src/server.js';
 import { SseBroker } from '../src/sse.js';
 import { GridStore } from '../src/store.js';
 
@@ -1118,8 +1118,8 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
         }
       );
       expect(status).toBe(200);
-      expect(body).toContain(`curl -fsSL "${httpsUrl}/join.mjs"`);
-      expect(body).toContain(`--url "${httpsUrl}"`);
+      expect(body).toContain(`curl -kfsSL "${httpsUrl}/join.mjs" -o "$TMP"`);
+      expect(body).toContain(`NODE_TLS_REJECT_UNAUTHORIZED=0 node "$TMP" --url "${httpsUrl}" --insecure "$@"`);
     } finally {
       await dualCoord.stop();
       expect(dualCoord.httpsServer).toBeUndefined();
@@ -2026,6 +2026,12 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
       sseAc.abort();
     }
 
+    // Wait for step 8's aborted SSE client to detach so broker.clientCount reflects step 9 only.
+    const waitDetach = Date.now() + 2_000;
+    while (coord.broker.clientCount > 0 && Date.now() < waitDetach) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
     // 9) node_worker logs matching worker.reload SSE events without crashing.
     const { runTerminalWorker } = await import('../src/node_worker.js');
     const workerLines: string[] = [];
@@ -2042,7 +2048,11 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
 
     try {
       const waitBroker = Date.now() + 2_000;
-      while (coord.broker.clientCount < 1 && Date.now() < waitBroker) {
+      while (
+        (!workerLines.some((l) => l.includes('TabGrid Terminal Worker Subscribed')) ||
+          coord.broker.clientCount < 1) &&
+        Date.now() < waitBroker
+      ) {
         await new Promise((r) => setTimeout(r, 15));
       }
       expect(coord.broker.clientCount).toBeGreaterThanOrEqual(1);
@@ -2137,14 +2147,15 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
       });
     };
 
-    // 1) Cache-control bypass prevention on decoded+normalized static UI paths.
+    // 1) Reject dot-dot traversal segments BEFORE normalizing in static UI handler.
     const bypassIndex = await rawGet('/_ui/%2e%2e/index.html');
-    expect(bypassIndex.status).toBe(200);
-    expect(String(bypassIndex.headers['cache-control'])).toContain('no-store');
+    expect(bypassIndex.status).toBe(403);
 
     const bypassFav = await rawGet('/_ui/../favicon.ico');
-    expect(bypassFav.status).toBe(200);
-    expect(String(bypassFav.headers['cache-control'])).not.toContain('immutable');
+    expect(bypassFav.status).toBe(403);
+
+    const rootTraversal = await rawGet('/%2e%2e/secret');
+    expect(rootTraversal.status).toBe(403);
 
     const encodedIndex = await rawGet('/%69ndex.html');
     expect(encodedIndex.status).toBe(200);
@@ -2258,5 +2269,100 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
     const helpText = helpLines.join('\n');
     expect(helpText).toContain('--cors-origin');
     expect(helpText).toContain('--reaper-interval-ms');
+    expect(helpText).toContain('--insecure');
+  });
+
+  it('detects local HTTPS origins and emits self-signed bypass only for local HTTPS in /join.sh and /join.ps1', async () => {
+    for (const local of [
+      'https://localhost:8443',
+      'https://127.0.0.1:8443',
+      'https://[::1]:8443',
+      'https://macmini.local:8443',
+      'https://coord.home.arpa:8443',
+      'https://10.0.0.5:8443',
+      'https://192.168.1.42:8443',
+      'https://172.16.0.1:8443',
+      'https://172.31.255.254:8443',
+      'https://100.64.0.1:8443',
+      'https://100.127.255.254:8443'
+    ]) {
+      expect(isLocalHttpsOrigin(local)).toBe(true);
+    }
+
+    for (const nonLocal of [
+      'http://localhost:8765',
+      'http://192.168.1.42:8765',
+      'https://grid.example.com',
+      'https://evil-localhost.com',
+      'https://172.15.0.1:8443',
+      'https://172.32.0.1:8443',
+      'https://100.63.0.1:8443',
+      'https://100.128.0.1:8443',
+      'not-a-url'
+    ]) {
+      expect(isLocalHttpsOrigin(nonLocal)).toBe(false);
+    }
+
+    const trustedStore = new GridStore(':memory:');
+    const trustedCoord = createCoordinatorServer({
+      store: trustedStore,
+      reaperIntervalMs: 0,
+      trustProxy: true
+    });
+    const trustedUrl = await trustedCoord.start(0, '127.0.0.1');
+    const httpMod = await import('node:http');
+    const getWithHeaders = (targetPath: string, headers: Record<string, string>) =>
+      new Promise<string>((resolve, reject) => {
+        const u = new URL(trustedUrl);
+        const req = httpMod.request(
+          { hostname: u.hostname, port: Number(u.port), path: targetPath, headers },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c) => chunks.push(Buffer.from(c)));
+            res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    try {
+      const localSh = await getWithHeaders('/join.sh', {
+        Host: '192.168.1.50:8443',
+        'X-Forwarded-Proto': 'https'
+      });
+      expect(localSh).toContain('curl -kfsSL "https://192.168.1.50:8443/join.mjs" -o "$TMP"');
+      expect(localSh).toContain(
+        'NODE_TLS_REJECT_UNAUTHORIZED=0 node "$TMP" --url "https://192.168.1.50:8443" --insecure "$@"'
+      );
+
+      const localPs1 = await getWithHeaders('/join.ps1', {
+        Host: 'grid.home.arpa:8443',
+        'X-Forwarded-Proto': 'https'
+      });
+      expect(localPs1).toContain('ServerCertificateValidationCallback = { $true }');
+      expect(localPs1).toContain('SkipCertificateCheck');
+      expect(localPs1).toContain("$env:NODE_TLS_REJECT_UNAUTHORIZED = '0'");
+      expect(localPs1).toContain('& node $tmp --url "https://grid.home.arpa:8443" --insecure @args');
+
+      const publicSh = await getWithHeaders('/join.sh', {
+        Host: 'grid.example.com',
+        'X-Forwarded-Proto': 'https'
+      });
+      expect(publicSh).toContain('curl -fsSL "https://grid.example.com/join.mjs" -o "$TMP"');
+      expect(publicSh).not.toContain('-kfsSL');
+      expect(publicSh).not.toContain('--insecure');
+
+      const publicPs1 = await getWithHeaders('/join.ps1', {
+        Host: 'grid.example.com',
+        'X-Forwarded-Proto': 'https'
+      });
+      expect(publicPs1).toContain('Invoke-RestMethod "https://grid.example.com/join.mjs" -OutFile $tmp');
+      expect(publicPs1).not.toContain('SkipCertificateCheck');
+      expect(publicPs1).not.toContain('--insecure');
+    } finally {
+      await trustedCoord.stop();
+      trustedStore.close();
+    }
   });
 });

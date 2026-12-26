@@ -94,6 +94,7 @@ interface RadarNodeLayout {
   worker: WorkerRecord;
   x: number;
   y: number;
+  labelX: number;
   labelY: number;
   displayLabel: string;
   tier: NodeTier;
@@ -360,6 +361,7 @@ export function FleetRadar(props: FleetRadarProps) {
           ? 'GPU+NPU'
           : palette.shortTag;
       const displayLabel = `${shortName} \u00b7 ${tagSuffix}`;
+      const labelX = Math.max(56, Math.min(VIEWBOX_W - 56, pos.x));
       const labelY = pos.y > HUB_Y + 62 ? pos.y - 20 : pos.y + 23;
       const beamPath = `M ${HUB_X} ${HUB_Y} L ${pos.x.toFixed(1)} ${pos.y.toFixed(1)}`;
       const ariaLabel = `${rawName}, ${palette.label}, ${worker.status}${isLocal ? ', local device' : ''}, ${worker.completedTasks} tasks completed`;
@@ -368,6 +370,7 @@ export function FleetRadar(props: FleetRadarProps) {
         worker,
         x: pos.x,
         y: pos.y,
+        labelX,
         labelY,
         displayLabel,
         tier,
@@ -876,6 +879,7 @@ export function FleetRadar(props: FleetRadarProps) {
 
                     <text
                       class="tg-radar-node-label"
+                      x={node.labelX - node.x}
                       y={node.labelY - node.y}
                       text-anchor="middle"
                       dominant-baseline="middle"

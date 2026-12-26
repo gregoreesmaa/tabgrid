@@ -8,11 +8,12 @@ import {
   type GpuAdapterLike
 } from '../src/capabilities.js';
 import { OpfsAssetCache } from '../src/opfs_cache.js';
-import { WakeLockManager } from '../src/wake_lock.js';
+import { WakeLockManager, ScreenWakeLock } from '../src/wake_lock.js';
 import { GoalProgressTracker, TelemetryTracker } from '../src/telemetry.js';
 
 const originalNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
 const originalDocumentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
 
 function setMockNavigator(value: unknown): void {
   Object.defineProperty(globalThis, 'navigator', {
@@ -30,6 +31,14 @@ function setMockDocument(value: unknown): void {
   });
 }
 
+function setMockWindow(value: unknown): void {
+  Object.defineProperty(globalThis, 'window', {
+    value,
+    configurable: true,
+    writable: true
+  });
+}
+
 function restoreGlobals(): void {
   if (originalNavigatorDescriptor) {
     Object.defineProperty(globalThis, 'navigator', originalNavigatorDescriptor);
@@ -40,6 +49,11 @@ function restoreGlobals(): void {
     Object.defineProperty(globalThis, 'document', originalDocumentDescriptor);
   } else {
     delete (globalThis as Record<string, unknown>).document;
+  }
+  if (originalWindowDescriptor) {
+    Object.defineProperty(globalThis, 'window', originalWindowDescriptor);
+  } else {
+    delete (globalThis as Record<string, unknown>).window;
   }
 }
 
@@ -849,6 +863,63 @@ describe('OpfsAssetCache', () => {
     files2.clear();
     expect(await healCache2.has('heal')).toBe(false);
   });
+
+  it('evicts aborted single-flight entry immediately, ignores aborted entry on re-fetch, and cancels non-ok body', async () => {
+    setMockNavigator({});
+    const nonOkCancel = vi.fn().mockResolvedValue(undefined);
+    const nonOkCache = new OpfsAssetCache({
+      fetchImpl: async () =>
+        ({
+          ok: false,
+          status: 500,
+          body: { cancel: nonOkCancel }
+        }) as unknown as Response
+    });
+    await expect(
+      nonOkCache.getOrFetch({ id: 'err500', url: 'https://example.com/500.bin' })
+    ).rejects.toThrow(/HTTP 500/);
+    expect(nonOkCancel).toHaveBeenCalledTimes(1);
+
+    // First caller aborts while fetch is pending; second caller starts a brand-new fetch
+    // immediately (even before the aborted fetch promise settles) and succeeds.
+    const signals: AbortSignal[] = [];
+    let callCount = 0;
+    let rejectFirst!: (err: unknown) => void;
+    const fetchMock = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+      callCount += 1;
+      signals.push(init!.signal!);
+      if (callCount === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return Promise.resolve(new Response(new Uint8Array([9, 8, 7]), { status: 200 }));
+    });
+
+    const cache = new OpfsAssetCache({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const ac1 = new AbortController();
+    const asset: AssetRef = { id: 'abort-race', url: 'https://example.com/race.bin' };
+
+    const p1 = cache.getOrFetch(asset, { signal: ac1.signal });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    ac1.abort(new Error('caller-1-cancelled'));
+    await expect(p1).rejects.toThrow(/caller-1-cancelled/);
+    expect(signals[0]!.aborted).toBe(true);
+
+    // First fetch promise has NOT settled yet, but second call must NOT reuse it.
+    const p2 = cache.getOrFetch(asset);
+    const out = await p2;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(new Uint8Array(out)).toEqual(new Uint8Array([9, 8, 7]));
+
+    // Now settle the stale aborted first fetch; it must not evict the new entry or break cache.
+    rejectFirst(new Error('aborted late'));
+    await Promise.resolve();
+    expect(await cache.has('abort-race')).toBe(true);
+  });
 });
 
 describe('WakeLockManager', () => {
@@ -981,6 +1052,189 @@ describe('WakeLockManager', () => {
       removeEventListener: vi.fn()
     });
     expect(await Promise.all([p1, p2])).toEqual([true, true]);
+  });
+
+  it('ScreenWakeLock starts native + 1x1 looping MP4 video synchronously, retries on gesture, and cleans up on disable', async () => {
+    const docTarget = createMockEventTarget();
+    const winTarget = createMockEventTarget();
+    const appended: unknown[] = [];
+
+    interface MockVideo {
+      src: string;
+      muted: boolean;
+      loop: boolean;
+      playsInline: boolean;
+      width: number;
+      height: number;
+      paused: boolean;
+      style: { cssText: string };
+      attrs: Record<string, string>;
+      removed: boolean;
+      loadCalled: boolean;
+      setAttribute: (k: string, v: string) => void;
+      play: ReturnType<typeof vi.fn>;
+      pause: ReturnType<typeof vi.fn>;
+      load: () => void;
+      remove: () => void;
+      addEventListener: (type: string, fn: () => void) => void;
+      removeEventListener: (type: string, fn: () => void) => void;
+      dispatch: (type: string) => void;
+    }
+
+    const videos: MockVideo[] = [];
+    let playShouldReject = true;
+    let wakeLockShouldReject = true;
+
+    const doc = {
+      visibilityState: 'visible',
+      body: {
+        appendChild: (node: unknown) => {
+          appended.push(node);
+        }
+      },
+      createElement: (tag: string) => {
+        expect(tag).toBe('video');
+        const target = createMockEventTarget();
+        const video: MockVideo = {
+          src: '',
+          muted: false,
+          loop: false,
+          playsInline: false,
+          width: 0,
+          height: 0,
+          paused: true,
+          style: { cssText: '' },
+          attrs: {},
+          removed: false,
+          loadCalled: false,
+          setAttribute: (k, v) => {
+            video.attrs[k] = v;
+          },
+          play: vi.fn(() => {
+            if (playShouldReject) {
+              return Promise.reject(new DOMException('NotAllowedError', 'NotAllowedError'));
+            }
+            video.paused = false;
+            return Promise.resolve();
+          }),
+          pause: vi.fn(() => {
+            video.paused = true;
+          }),
+          load: () => {
+            video.loadCalled = true;
+          },
+          remove: () => {
+            video.removed = true;
+          },
+          addEventListener: target.addEventListener,
+          removeEventListener: target.removeEventListener,
+          dispatch: target.dispatch
+        };
+        videos.push(video);
+        return video;
+      },
+      addEventListener: docTarget.addEventListener,
+      removeEventListener: docTarget.removeEventListener
+    };
+
+    const win = {
+      addEventListener: vi.fn((type: string, listener: () => void, _opts?: AddEventListenerOptions) => {
+        winTarget.addEventListener(type, listener);
+      }),
+      removeEventListener: vi.fn((type: string, listener: () => void) => {
+        winTarget.removeEventListener(type, listener);
+      })
+    };
+
+    const request = vi.fn(() => {
+      if (wakeLockShouldReject) {
+        return Promise.reject(new DOMException('NotAllowedError', 'NotAllowedError'));
+      }
+      return Promise.resolve({
+        released: false,
+        release: vi.fn().mockResolvedValue(undefined),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn()
+      });
+    });
+
+    setMockDocument(doc);
+    setMockWindow(win);
+    setMockNavigator({ wakeLock: { request } });
+
+    const states: Array<{ active: boolean; needsGesture: boolean }> = [];
+    const wake = new ScreenWakeLock({ onStateChange: (s) => states.push(s) });
+
+    // Both native wakeLock.request and video.play MUST be called synchronously before any await.
+    const firstEnable = wake.enable();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(videos).toHaveLength(1);
+    expect(videos[0]!.play).toHaveBeenCalledTimes(1);
+    expect(videos[0]!.src.startsWith('data:video/mp4;base64,')).toBe(true);
+    expect(videos[0]!.muted).toBe(true);
+    expect(videos[0]!.loop).toBe(true);
+    expect(videos[0]!.playsInline).toBe(true);
+    expect(videos[0]!.width).toBe(1);
+    expect(videos[0]!.height).toBe(1);
+    expect(videos[0]!.attrs).toMatchObject({
+      playsinline: '',
+      'webkit-playsinline': '',
+      'aria-hidden': 'true'
+    });
+    expect(videos[0]!.style.cssText).toContain('left:-9999px');
+    expect(appended).toHaveLength(1);
+
+    // Both reject -> needsGesture = true, gesture listeners attached on window, video removed.
+    expect(await firstEnable).toBe(false);
+    expect(wake.isActive).toBe(false);
+    expect(wake.needsGesture).toBe(true);
+    expect(videos[0]!.removed).toBe(true);
+    expect(videos[0]!.src).toBe('');
+    expect(winTarget.listenerCount('pointerdown')).toBe(1);
+    expect(winTarget.listenerCount('touchstart')).toBe(1);
+    expect(winTarget.listenerCount('keydown')).toBe(1);
+    expect(states[states.length - 1]).toEqual({ active: false, needsGesture: true });
+
+    // Simulate user tap where native Wake Lock still fails (iOS fallback) but <video>.play() succeeds!
+    playShouldReject = false;
+    winTarget.dispatch('pointerdown');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(wake.isActive).toBe(true);
+    expect(wake.needsGesture).toBe(false);
+    expect(winTarget.listenerCount('pointerdown')).toBe(0);
+    expect(winTarget.listenerCount('touchstart')).toBe(0);
+    expect(winTarget.listenerCount('keydown')).toBe(0);
+    expect(states[states.length - 1]).toEqual({ active: true, needsGesture: false });
+
+    const activeVideo = videos[videos.length - 1]!;
+    expect(activeVideo.paused).toBe(false);
+    expect(activeVideo.removed).toBe(false);
+
+    // Simulate visibilitychange -> visible while native wakeLock succeeds now.
+    wakeLockShouldReject = false;
+    activeVideo.paused = true;
+    activeVideo.dispatch('pause');
+    expect(wake.isActive).toBe(false);
+    doc.visibilityState = 'visible';
+    docTarget.dispatch('visibilitychange');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(wake.isActive).toBe(true);
+
+    // disable() cleanly pauses, clears src, removes video, and detaches listeners.
+    await wake.disable();
+    expect(wake.isActive).toBe(false);
+    expect(wake.needsGesture).toBe(false);
+    expect(activeVideo.pause).toHaveBeenCalled();
+    expect(activeVideo.src).toBe('');
+    expect(activeVideo.loadCalled).toBe(true);
+    expect(activeVideo.removed).toBe(true);
+    expect(docTarget.listenerCount('visibilitychange')).toBe(0);
+    expect(winTarget.listenerCount('pointerdown')).toBe(0);
   });
 });
 

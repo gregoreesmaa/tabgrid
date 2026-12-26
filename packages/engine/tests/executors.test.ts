@@ -1194,5 +1194,19 @@ describe('WebGpuComputeExecutor', () => {
       height: 8,
     });
     await expect(gpuExec.execute(makeContext(oversizedTile).ctx)).rejects.toThrow(/maximum/);
+
+    // tryMatmulWebGpu falls back cleanly to CPU when adapter.requestDevice() returns null.
+    const nullDeviceGpu: GpuLike = {
+      requestAdapter: vi.fn(async () => ({
+        requestDevice: vi.fn(async () => null as unknown as GpuDeviceLike),
+      })),
+    };
+    const nullDeviceRes = (await new BuiltinDemoExecutor({ gpu: nullDeviceGpu }).execute(
+      makeContext(makeTask('builtin-demo', { demo: 'matmul', size: 4, useWebGpu: true }), {
+        capabilities: { webgpu: true },
+      }).ctx,
+    )) as MatmulResult;
+    expect(nullDeviceRes.backend).toBe('cpu');
+    expect(nullDeviceRes.size).toBe(4);
   });
 });

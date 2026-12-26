@@ -277,6 +277,39 @@ describe('generate_omr_job.mjs', () => {
         assetsBaseUrl: 'javascript:alert(1)',
       }),
     ).toThrow(/http: or https:/);
+
+    for (const badUrl of [
+      'javascript:alert(1)',
+      'data:text/javascript,alert(1)',
+      'file:///etc/passwd',
+      '//evil.example/mod.js',
+      '/\\evil.example/mod.js',
+      'relative/mod.js',
+    ]) {
+      expect(() =>
+        buildOmrJobSpec([{ pageId: 'p1', image: 'a.png' }], {
+          name: 'bad-entry',
+          assetsBaseUrl: 'http://host.local/assets',
+          entrypoint: badUrl,
+        }),
+      ).toThrow(/entrypoint/i);
+      expect(() =>
+        buildOmrJobSpec([{ pageId: 'p1', image: 'a.png' }], {
+          name: 'bad-runtime',
+          assetsBaseUrl: 'http://host.local/assets',
+          runtimeUrl: badUrl,
+        }),
+      ).toThrow(/runtime-url/i);
+    }
+
+    const okUrls = buildOmrJobSpec([{ pageId: 'p1', image: 'a.png' }], {
+      name: 'ok-urls',
+      assetsBaseUrl: 'http://host.local/assets',
+      entrypoint: '/assets/omr/custom.js',
+      runtimeUrl: 'https://cdn.example.com/omr/v2_runtime.js',
+    });
+    expect(okUrls.tasks[0]?.entrypoint).toBe('/assets/omr/custom.js');
+    expect(okUrls.tasks[0]?.payload.runtimeUrl).toBe('https://cdn.example.com/omr/v2_runtime.js');
   });
 
   it('validates CLI flags strictly (unknown, booleans, whitespace, maxAttempts, timeoutMs, negative priority)', async () => {

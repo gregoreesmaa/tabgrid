@@ -707,9 +707,10 @@ export class GridStore {
          WHERE worker_id = ?
            AND lease_token = ?
            AND status = 'leased'
-           AND (lease_expires_at IS NULL OR lease_expires_at >= ?)`
+           AND (lease_expires_at IS NULL OR lease_expires_at >= ?)
+           AND (started_at IS NULL OR timeout_ms IS NULL OR started_at + timeout_ms >= ?)`
       )
-      .get(workerId, leaseToken, now) as TaskRow | undefined;
+      .get(workerId, leaseToken, now, now) as TaskRow | undefined;
   }
 
   private findAnyLeasedTask(workerId: string, now: number): TaskRow | undefined {
@@ -719,10 +720,11 @@ export class GridStore {
          WHERE worker_id = ?
            AND status = 'leased'
            AND (lease_expires_at IS NULL OR lease_expires_at >= ?)
+           AND (started_at IS NULL OR timeout_ms IS NULL OR started_at + timeout_ms >= ?)
          ORDER BY started_at ASC, rowid ASC
          LIMIT 1`
       )
-      .get(workerId, now) as TaskRow | undefined;
+      .get(workerId, now, now) as TaskRow | undefined;
   }
 
   private leaseDurationFor(timeoutMs: number): number {
@@ -1199,10 +1201,11 @@ export class GridStore {
                  lease_expires_at = NULL,
                  error = ?,
                  updated_at = ?,
-                 finished_at = ?
+                 finished_at = ?,
+                 duration_ms = ?
              WHERE id = ?`
           )
-          .run(exhaustedError, now, now, task.id);
+          .run(exhaustedError, now, now, execDurationMs, task.id);
         events.push({
           type: 'task.failed',
           timestamp: now,
@@ -1850,7 +1853,7 @@ export class GridStore {
 
     const task = this.runInTransaction(() => {
       const leased = this.readLeasedTaskByToken(sub.workerId, sub.leaseToken, now);
-      if (!leased) {
+      if (!leased || (sub.taskId !== undefined && sub.taskId !== leased.id)) {
         return null;
       }
 
@@ -1983,7 +1986,7 @@ export class GridStore {
 
     const task = this.runInTransaction(() => {
       const leased = this.readLeasedTaskByToken(sub.workerId, sub.leaseToken, now);
-      if (!leased) {
+      if (!leased || (sub.taskId !== undefined && sub.taskId !== leased.id)) {
         return null;
       }
 
@@ -2238,10 +2241,11 @@ export class GridStore {
                    lease_expires_at = NULL,
                    error = ?,
                    updated_at = ?,
-                   finished_at = ?
+                   finished_at = ?,
+                   duration_ms = ?
                WHERE id = ?`
             )
-            .run(execError, now, now, task.id);
+            .run(execError, now, now, execDurationMs, task.id);
           events.push({
             type: 'task.failed',
             timestamp: now,
@@ -2914,16 +2918,18 @@ export class GridStore {
 
       const insertedId = Number(res.lastInsertRowid);
 
-      this.db
+      const cutoff = this.db
         .prepare(
-          `DELETE FROM diagnostic_events
-           WHERE id NOT IN (
-             SELECT id FROM diagnostic_events
-             ORDER BY id DESC
-             LIMIT ?
-           )`
+          `SELECT id FROM diagnostic_events
+           ORDER BY id DESC
+           LIMIT 1 OFFSET ?`
         )
-        .run(MAX_DIAGNOSTIC_EVENTS);
+        .get(MAX_DIAGNOSTIC_EVENTS) as { id: number } | undefined;
+      if (cutoff) {
+        this.db
+          .prepare('DELETE FROM diagnostic_events WHERE id <= ?')
+          .run(cutoff.id);
+      }
 
       const row = this.db
         .prepare('SELECT * FROM diagnostic_events WHERE id = ?')

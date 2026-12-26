@@ -53,7 +53,12 @@ function formatWorkerGoalLabel(worker: WorkerRecord): string | null {
   if (goal.stage) {
     bits.push(goal.stage);
   }
-  if (typeof goal.unitsDone === 'number' && typeof goal.unitsTotal === 'number') {
+  if (
+    typeof goal.unitsDone === 'number' &&
+    Number.isFinite(goal.unitsDone) &&
+    typeof goal.unitsTotal === 'number' &&
+    Number.isFinite(goal.unitsTotal)
+  ) {
     bits.push(`${goal.unitsDone}/${goal.unitsTotal}`);
   } else if (Number.isFinite(goal.progress)) {
     bits.push(`${Math.round(Math.max(0, Math.min(1, goal.progress)) * 100)}%`);
@@ -91,7 +96,6 @@ export function FleetPanel(props: FleetPanelProps) {
   const summary = createMemo(() => {
     let online = 0;
     let busy = 0;
-    let offline = 0;
     let totalCores = 0;
     let gpuNodes = 0;
     let npuNodes = 0;
@@ -102,11 +106,15 @@ export function FleetPanel(props: FleetPanelProps) {
         online += 1;
       } else if (worker.status === 'busy') {
         busy += 1;
-      } else if (worker.status === 'offline') {
-        offline += 1;
       }
       if (worker.status !== 'offline') {
-        totalCores += worker.capabilities.cores;
+        if (
+          typeof worker.capabilities.cores === 'number' &&
+          Number.isFinite(worker.capabilities.cores) &&
+          worker.capabilities.cores > 0
+        ) {
+          totalCores += worker.capabilities.cores;
+        }
         if (worker.capabilities.webgpu) {
           gpuNodes += 1;
         }
@@ -115,6 +123,7 @@ export function FleetPanel(props: FleetPanelProps) {
         }
         if (
           typeof worker.capabilities.diskAvailableBytes === 'number' &&
+          Number.isFinite(worker.capabilities.diskAvailableBytes) &&
           worker.capabilities.diskAvailableBytes > 0
         ) {
           totalDiskBytes += worker.capabilities.diskAvailableBytes;
@@ -125,7 +134,6 @@ export function FleetPanel(props: FleetPanelProps) {
     return {
       online,
       busy,
-      offline,
       active: online + busy,
       totalCores,
       gpuNodes,
@@ -270,7 +278,7 @@ export function FleetPanel(props: FleetPanelProps) {
           )}
         </Show>
 
-        <div class="w-full overflow-hidden rounded-xl border border-border bg-subtle/30">
+        <div class="w-full overflow-x-auto rounded-xl border border-border bg-subtle/30">
           <table class="block w-full border-collapse md:table">
             <thead class="hidden border-b border-border bg-subtle/80 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-dim md:table-header-group">
               <tr>

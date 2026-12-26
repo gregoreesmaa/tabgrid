@@ -3,6 +3,7 @@ export const PENDING_RELOAD_FROM_KEY = 'tabgrid.pendingReloadFrom';
 export const LAST_BUILD_VERSION_KEY = 'tabgrid.lastBuildVersion';
 
 const CACHE_BUST_PARAM = '_v';
+const RELOAD_FAILURES_PARAM = '_rf';
 const RELATIVE_URL_BASE = 'http://tabgrid.local';
 
 function resolveSessionStorage(storage?: Storage): Storage | null {
@@ -46,17 +47,20 @@ export function buildCacheBustedUrl(href: string, now = Date.now()): string {
 }
 
 /**
- * Return a copy of `href` with the `_v` cache-bust query parameter removed,
- * preserving other query parameters and any hash fragment.
+ * Return a copy of `href` with the `_v` cache-bust and `_rf` retry-counter query
+ * parameters removed, preserving other query parameters and any hash fragment.
  */
 export function stripCacheBustParam(href: string): string {
   const absolute = isAbsoluteUrl(href);
   try {
     const parsed = new URL(href, absolute ? undefined : RELATIVE_URL_BASE);
-    if (!parsed.searchParams.has(CACHE_BUST_PARAM)) {
+    const hasV = parsed.searchParams.has(CACHE_BUST_PARAM);
+    const hasRf = parsed.searchParams.has(RELOAD_FAILURES_PARAM);
+    if (!hasV && !hasRf) {
       return href;
     }
     parsed.searchParams.delete(CACHE_BUST_PARAM);
+    parsed.searchParams.delete(RELOAD_FAILURES_PARAM);
     if (absolute) {
       return parsed.toString();
     }

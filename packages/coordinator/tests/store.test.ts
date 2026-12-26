@@ -1612,4 +1612,123 @@ describe('GridStore', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('enforces task timeout_ms on lease reads, verifies sub.taskId, records duration_ms on terminal failures, and prunes diagnostics via OFFSET', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T15:00:00.000Z'));
+    const store = new GridStore(':memory:', { defaultLeaseMs: 60_000, workerOfflineMs: 5_000 });
+    try {
+      const w = store.registerWorker({ id: 'w-r4', capabilities: makeCaps() });
+      store.createJob({
+        id: 'j-r4',
+        name: 'Round 4',
+        tasks: [
+          { id: 't-timeout', executor: 'builtin-demo', payload: {}, maxAttempts: 1, timeoutMs: 2_000 },
+          { id: 't-mismatch', executor: 'builtin-demo', payload: {}, maxAttempts: 1, timeoutMs: 30_000 },
+          { id: 't-offline', executor: 'builtin-demo', payload: {}, maxAttempts: 1, timeoutMs: 30_000 }
+        ]
+      });
+
+      const timeoutLease = store.claimTask(w.id, { preferredTaskId: 't-timeout' });
+      expect(timeoutLease).not.toBeNull();
+      const mismatchLease = store.claimTask(w.id, {
+        preferredTaskId: 't-mismatch',
+        allowConcurrent: true
+      });
+      expect(mismatchLease).not.toBeNull();
+
+      // Mismatched sub.taskId must be rejected by both completeTask and failTask.
+      expect(
+        store.completeTask({
+          taskId: 't-other',
+          workerId: w.id,
+          leaseToken: mismatchLease!.leaseToken,
+          result: { ok: true }
+        })
+      ).toBeNull();
+      expect(
+        store.failTask({
+          taskId: 't-other',
+          workerId: w.id,
+          leaseToken: mismatchLease!.leaseToken,
+          error: 'wrong task id'
+        })
+      ).toBeNull();
+
+      // Advance past t-timeout's timeoutMs (2s) while lease_expires_at is still in the future.
+      vi.advanceTimersByTime(3_000);
+      expect(
+        store.completeTask({
+          taskId: 't-timeout',
+          workerId: w.id,
+          leaseToken: timeoutLease!.leaseToken,
+          result: { late: true }
+        })
+      ).toBeNull();
+      expect(
+        store.failTask({
+          taskId: 't-timeout',
+          workerId: w.id,
+          leaseToken: timeoutLease!.leaseToken,
+          error: 'late fail'
+        })
+      ).toBeNull();
+
+      // Reaping t-timeout sets status=failed AND duration_ms >= 3000.
+      const reaped = store.reapExpiredWithEvents();
+      expect(reaped.expiredTasks).toContain('t-timeout');
+      const timedOutTask = store.getTask('t-timeout');
+      expect(timedOutTask?.status).toBe('failed');
+      expect(timedOutTask?.durationMs).toBeGreaterThanOrEqual(3_000);
+
+      // Releasing leased tasks when worker goes offline sets duration_ms on terminal failure.
+      const offlineLease = store.claimTask(w.id, {
+        preferredTaskId: 't-offline',
+        allowConcurrent: true
+      });
+      expect(offlineLease).not.toBeNull();
+      vi.advanceTimersByTime(6_000);
+      const offReaped = store.reapExpiredWithEvents();
+      expect(offReaped.offlineWorkers).toEqual([w.id]);
+      const offlineTask = store.getTask('t-offline');
+      expect(offlineTask?.status).toBe('failed');
+      expect(offlineTask?.durationMs).toBeGreaterThanOrEqual(6_000);
+
+      // Matching taskId completes normally when task is still leased and within timeout.
+      const w2 = store.registerWorker({ id: 'w-r4-2', capabilities: makeCaps() });
+      store.createJob({
+        id: 'j-r4-ok',
+        name: 'Round 4 OK',
+        tasks: [{ id: 't-ok', executor: 'builtin-demo', payload: {}, maxAttempts: 1, timeoutMs: 30_000 }]
+      });
+      const okLease = store.claimTask(w2.id, { preferredTaskId: 't-ok' });
+      expect(
+        store.completeTask({
+          taskId: 't-ok',
+          workerId: w2.id,
+          leaseToken: okLease!.leaseToken,
+          result: { ok: true }
+        })?.status
+      ).toBe('completed');
+
+      // Diagnostic pruning via LIMIT 1 OFFSET 2000 keeps exact newest 2000 rows.
+      for (let i = 0; i < 2005; i++) {
+        store.recordDiagnostic({
+          timestamp: 1000 + i,
+          source: 'cli',
+          level: 'info',
+          category: 'prune-check',
+          message: `diag-${i}`
+        });
+      }
+      const newest = store.listDiagnostics({ limit: 5 });
+      expect(newest[0]?.message).toBe('diag-2004');
+      expect(store.listDiagnostics({ since: 0, limit: 500 })).toHaveLength(500);
+      expect(store.listDiagnostics({ category: 'prune-check', since: 1000, limit: 500 })[0]?.message).toBe('diag-2004');
+      expect(store.listDiagnostics({ category: 'nonexistent' })).toHaveLength(0);
+    } finally {
+      store.close();
+      vi.useRealTimers();
+    }
+  });
 });

@@ -180,6 +180,50 @@ function extractRequestHostname(rawHost: string): string | null {
   }
 }
 
+function isPrivateIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) {
+    return false;
+  }
+  const octets = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : -1));
+  if (octets.some((n) => n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = octets;
+  if (a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+/**
+ * Returns true when `origin` is an `https://` URL pointing at localhost,
+ * link-local / mDNS / `.home.arpa`, or RFC1918 / CGNAT private IP ranges.
+ */
+export function isLocalHttpsOrigin(origin: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') {
+    return false;
+  }
+  const host = parsed.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
+    return true;
+  }
+  if (host.endsWith('.local') || host.endsWith('.home.arpa')) {
+    return true;
+  }
+  return isPrivateIpv4(host);
+}
+
 function requestOrigin(
   req: IncomingMessage,
   trustProxy: boolean,
@@ -1492,14 +1536,21 @@ export function createCoordinatorServer(
 
     if (pathname === '/join.sh' && (method === 'GET' || method === 'HEAD')) {
       const origin = requestOrigin(req, trustProxy, currentUrl);
+      const localHttps = isLocalHttpsOrigin(origin);
+      const curlCmd = localHttps
+        ? `curl -kfsSL "${origin}/join.mjs" -o "$TMP"`
+        : `curl -fsSL "${origin}/join.mjs" -o "$TMP"`;
+      const nodeCmd = localHttps
+        ? `NODE_TLS_REJECT_UNAUTHORIZED=0 node "$TMP" --url "${origin}" --insecure "$@"`
+        : `node "$TMP" --url "${origin}" "$@"`;
       const script = [
         '#!/usr/bin/env sh',
         'set -eu',
         'command -v node >/dev/null 2>&1 || { echo "Error: Node.js (>=20) is required to run TabGrid worker." >&2; exit 1; }',
         'TMP="$(mktemp "${TMPDIR:-/tmp}/tabgrid-join.XXXXXX.mjs")"',
         'trap \'rm -f "$TMP"\' EXIT INT TERM',
-        `curl -fsSL "${origin}/join.mjs" -o "$TMP"`,
-        `node "$TMP" --url "${origin}" "$@"`,
+        curlCmd,
+        nodeCmd,
         ''
       ].join('\n');
       sendText(
@@ -1519,18 +1570,39 @@ export function createCoordinatorServer(
 
     if (pathname === '/join.ps1' && (method === 'GET' || method === 'HEAD')) {
       const origin = requestOrigin(req, trustProxy, currentUrl);
-      const script = [
-        "$ErrorActionPreference = 'Stop'",
-        'if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Error "Node.js (>=20) is required to run TabGrid worker."; exit 1 }',
-        '$tmp = Join-Path ([System.IO.Path]::GetTempPath()) "tabgrid-join-$PID.mjs"',
-        'try {',
-        `  Invoke-RestMethod "${origin}/join.mjs" -OutFile $tmp`,
-        `  & node $tmp --url "${origin}" @args`,
-        '} finally {',
-        '  Remove-Item -Force -ErrorAction SilentlyContinue $tmp',
-        '}',
-        ''
-      ].join('\n');
+      const localHttps = isLocalHttpsOrigin(origin);
+      const script = localHttps
+        ? [
+            "$ErrorActionPreference = 'Stop'",
+            'if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Error "Node.js (>=20) is required to run TabGrid worker."; exit 1 }',
+            '$tmp = Join-Path ([System.IO.Path]::GetTempPath()) "tabgrid-join-$PID.mjs"',
+            'try {',
+            `  $irmParams = @{ Uri = "${origin}/join.mjs"; OutFile = $tmp }`,
+            "  if ((Get-Command Invoke-RestMethod).Parameters.ContainsKey('SkipCertificateCheck')) {",
+            "    $irmParams['SkipCertificateCheck'] = $true",
+            '  } else {',
+            '    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }',
+            '  }',
+            '  Invoke-RestMethod @irmParams',
+            "  $env:NODE_TLS_REJECT_UNAUTHORIZED = '0'",
+            `  & node $tmp --url "${origin}" --insecure @args`,
+            '} finally {',
+            '  Remove-Item -Force -ErrorAction SilentlyContinue $tmp',
+            '}',
+            ''
+          ].join('\n')
+        : [
+            "$ErrorActionPreference = 'Stop'",
+            'if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Error "Node.js (>=20) is required to run TabGrid worker."; exit 1 }',
+            '$tmp = Join-Path ([System.IO.Path]::GetTempPath()) "tabgrid-join-$PID.mjs"',
+            'try {',
+            `  Invoke-RestMethod "${origin}/join.mjs" -OutFile $tmp`,
+            `  & node $tmp --url "${origin}" @args`,
+            '} finally {',
+            '  Remove-Item -Force -ErrorAction SilentlyContinue $tmp',
+            '}',
+            ''
+          ].join('\n');
       sendText(
         res,
         200,
@@ -1569,6 +1641,9 @@ export function createCoordinatorServer(
         throw new HttpError(400, 'Bad Request');
       }
       if (decodedRelPath.includes('\0') || decodedRelPath.includes('\\')) {
+        throw new HttpError(403, 'Forbidden');
+      }
+      if (decodedRelPath.split('/').includes('..')) {
         throw new HttpError(403, 'Forbidden');
       }
       const normalizedRel = path.posix.normalize(decodedRelPath).replace(/^\/+/, '');

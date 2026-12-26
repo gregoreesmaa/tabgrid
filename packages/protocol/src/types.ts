@@ -8,6 +8,7 @@ export type ExecutorKind =
   | 'js-module'
   | 'wasm-kernel'
   | 'webgpu-compute'
+  | 'onnx-runtime'
   | 'builtin-demo';
 
 export type TaskStatus =

@@ -6,6 +6,7 @@ interface ParsedJoinArgs {
   concurrency?: number;
   tags: string[];
   runBenchmark: boolean;
+  insecure: boolean;
   json: boolean;
   help: boolean;
 }
@@ -25,10 +26,24 @@ Options:
   --name <name>         Worker display name (default: hostname)
   --concurrency <N>     Maximum concurrent tasks (default: 1)
   --tag <t>             Worker tag (repeatable or comma-separated)
-  --no-benchmark        Skip startup CPU GFLOPS micro-benchmark
+  --no-benchmark        Skip startup CPU/GPU GFLOPS micro-benchmark
+  --insecure            Disable TLS certificate verification for self-signed HTTPS
   --json                Emit NDJSON lifecycle and activity events
   -h, --help            Show this help message
 `;
+
+function parseBooleanFlagValue(flag: string, value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0') {
+    return false;
+  }
+  throw new Error(
+    `Flag --${flag} must be a valid boolean ("true", "false", "1", or "0") (got "${value}")`
+  );
+}
 
 function parseJoinArgs(argv: string[]): ParsedJoinArgs {
   let url = DEFAULT_URL;
@@ -36,6 +51,8 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
   let concurrency: number | undefined;
   const tags: string[] = [];
   let runBenchmark = true;
+  const envInsecure = process.env.TABGRID_INSECURE?.trim().toLowerCase();
+  let insecure = envInsecure === '1' || envInsecure === 'true';
   let json = false;
   let help = false;
 
@@ -109,7 +126,15 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
         if (explicit === undefined) {
           runBenchmark = false;
         } else {
-          runBenchmark = !(explicit === 'true' || explicit === '1');
+          runBenchmark = !parseBooleanFlagValue(key, explicit);
+        }
+        break;
+      }
+      case 'insecure': {
+        if (explicit === undefined) {
+          insecure = true;
+        } else {
+          insecure = parseBooleanFlagValue(key, explicit);
         }
         break;
       }
@@ -117,7 +142,7 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
         if (explicit === undefined) {
           json = true;
         } else {
-          json = explicit === 'true' || explicit === '1';
+          json = parseBooleanFlagValue(key, explicit);
         }
         break;
       }
@@ -125,7 +150,7 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
         if (explicit === undefined) {
           help = true;
         } else {
-          help = explicit === 'true' || explicit === '1';
+          help = parseBooleanFlagValue(key, explicit);
         }
         break;
       }
@@ -134,7 +159,7 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
     }
   }
 
-  return { url, name, concurrency, tags, runBenchmark, json, help };
+  return { url, name, concurrency, tags, runBenchmark, insecure, json, help };
 }
 
 function extractUrlFromArgv(argv: string[]): string {
@@ -237,13 +262,17 @@ async function main(): Promise<void> {
       process.stdout.write(
         JSON.stringify({
           defaultUrl: DEFAULT_URL,
-          flags: ['--url', '--name', '--concurrency', '--tag', '--no-benchmark', '--json', '--help']
+          flags: ['--url', '--name', '--concurrency', '--tag', '--no-benchmark', '--insecure', '--json', '--help']
         }) + '\n'
       );
     } else {
       process.stdout.write(HELP_TEXT);
     }
     return;
+  }
+
+  if (args.insecure) {
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
   }
 
   await runTerminalWorker({

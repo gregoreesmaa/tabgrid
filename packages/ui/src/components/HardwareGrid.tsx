@@ -166,6 +166,18 @@ function RefreshIcon(props: { spinning: boolean }) {
   );
 }
 
+function isSafeHttpUrl(raw?: string): boolean {
+  if (!raw) {
+    return false;
+  }
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 function EnableGuide(props: { guide: EnableGuidance | null }) {
   return (
     <Show when={props.guide}>
@@ -178,7 +190,7 @@ function EnableGuide(props: { guide: EnableGuidance | null }) {
           <ul class="m-0 flex flex-col gap-0.5 pl-4 list-disc">
             <For each={g().steps}>{(step) => <li>{step}</li>}</For>
           </ul>
-          <Show when={g().actionUrl}>
+          <Show when={isSafeHttpUrl(g().actionUrl) ? g().actionUrl : undefined}>
             {(url) => (
               <a
                 href={url()}
@@ -218,8 +230,12 @@ export function HardwareGrid(props: HardwareGridProps) {
     if (!c) {
       return { free: 0, quota: 0, used: 0, freePct: 0, hasQuota: false };
     }
-    const quota = Math.max(0, c.diskQuotaBytes ?? 0);
-    const free = Math.max(0, c.diskAvailableBytes ?? 0);
+    const rawQuota = c.diskQuotaBytes;
+    const rawFree = c.diskAvailableBytes;
+    const quota =
+      typeof rawQuota === 'number' && Number.isFinite(rawQuota) ? Math.max(0, rawQuota) : 0;
+    const free =
+      typeof rawFree === 'number' && Number.isFinite(rawFree) ? Math.max(0, rawFree) : 0;
     const hasQuota = quota > 0;
     const clampedFree = hasQuota ? Math.min(free, quota) : free;
     const used = hasQuota ? Math.max(0, quota - clampedFree) : 0;

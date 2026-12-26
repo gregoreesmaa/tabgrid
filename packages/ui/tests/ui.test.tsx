@@ -19,7 +19,11 @@ import { FleetRadar } from '../src/components/FleetRadar';
 import { HardwareGrid } from '../src/components/HardwareGrid';
 import { JobsPanel } from '../src/components/JobsPanel';
 import { ObservabilityPanel } from '../src/components/ObservabilityPanel';
-import { TerminalJoinCard, buildTerminalJoinCommand } from '../src/components/TerminalJoinCard';
+import {
+  TerminalJoinCard,
+  buildTerminalJoinCommand,
+  isLocalHttpsUrl
+} from '../src/components/TerminalJoinCard';
 import { ToastHost, type ToastItem } from '../src/components/ToastHost';
 import {
   VolunteerHero,
@@ -3194,5 +3198,207 @@ describe('Round 3 UI polish & regression fixes', () => {
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
     fireEvent.keyDown(tablist, { key: 'ArrowLeft' });
     expect(tabs[3]).toHaveAttribute('aria-selected', 'true');
+  });
+});
+
+describe('Local-SSL TerminalJoinCard, iOS wake-lock UX, and Round 4 UI polish', () => {
+  it('detects local/LAN HTTPS URLs and emits TLS-tolerant curl / PowerShell commands plus GPU/NPU tip', () => {
+    expect(isLocalHttpsUrl('https://localhost:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://127.0.0.1:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://[::1]:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://macbook.local:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://grid.home.arpa:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://10.0.0.5:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://192.168.1.40:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://172.16.0.1:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://172.31.255.1:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://100.64.0.1:8443')).toBe(true);
+    expect(isLocalHttpsUrl('https://100.127.0.1:8443')).toBe(true);
+
+    expect(isLocalHttpsUrl('http://192.168.1.40:8765')).toBe(false);
+    expect(isLocalHttpsUrl('https://172.15.0.1:8443')).toBe(false);
+    expect(isLocalHttpsUrl('https://172.32.0.1:8443')).toBe(false);
+    expect(isLocalHttpsUrl('https://100.63.0.1:8443')).toBe(false);
+    expect(isLocalHttpsUrl('https://100.128.0.1:8443')).toBe(false);
+    expect(isLocalHttpsUrl('https://grid.example.com:8443')).toBe(false);
+    expect(isLocalHttpsUrl('not-a-url')).toBe(false);
+
+    expect(buildTerminalJoinCommand('posix', 'https://192.168.1.40:8443')).toBe(
+      "curl -kfsSL 'https://192.168.1.40:8443/join.sh' | sh"
+    );
+    expect(buildTerminalJoinCommand('posix', 'https://[::1]:8443')).toBe(
+      "curl -gkfsSL 'https://[::1]:8443/join.sh' | sh"
+    );
+    expect(buildTerminalJoinCommand('node', 'https://localhost:8443')).toBe(
+      "curl -kfsSL 'https://localhost:8443/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs"
+    );
+    expect(buildTerminalJoinCommand('powershell', 'https://192.168.1.40:8443')).toBe(
+      "[Net.ServicePointManager]::ServerCertificateValidationCallback={$true}; irm 'https://192.168.1.40:8443/join.ps1' | iex"
+    );
+    expect(buildTerminalJoinCommand('powershell', 'https://grid.example.com')).toBe(
+      "irm 'https://grid.example.com/join.ps1' | iex"
+    );
+
+    render(() => <TerminalJoinCard coordinatorUrl="https://192.168.1.40:8443" />);
+    expect(screen.getByText(/Optional native GPU\/NPU:/i)).toBeInTheDocument();
+    expect(screen.getByText('npm i -g onnxruntime-node webgpu')).toBeInTheDocument();
+  });
+
+  it('shows Tap anywhere to keep screen awake pill when wakeLockNeedsGesture is true while subscribed', () => {
+    const onWakeLockGesture = vi.fn();
+    const { rerender } = (() => {
+      const [status, setStatus] = createSignal<NodeLifecycleState>('idle');
+      const [needsGesture, setNeedsGesture] = createSignal(true);
+      render(() => (
+        <VolunteerHero
+          status={status()}
+          workerId="w-ios"
+          deviceName="iPad"
+          concurrency={2}
+          wakeLockEnabled={true}
+          wakeLockSupported={true}
+          wakeLockActive={false}
+          wakeLockNeedsGesture={needsGesture()}
+          tagsInput=""
+          coordinatorUrl="https://192.168.1.40:8443"
+          activeTasks={[]}
+          completedCount={0}
+          failedCount={0}
+          avgDurationMs={null}
+          errorMessage={null}
+          onDeviceNameChange={vi.fn()}
+          onConcurrencyChange={vi.fn()}
+          onWakeLockToggle={vi.fn()}
+          onWakeLockGesture={onWakeLockGesture}
+          onTagsInputChange={vi.fn()}
+          onCoordinatorUrlApply={vi.fn()}
+          onSubscribe={vi.fn()}
+          onPause={vi.fn()}
+          onResume={vi.fn()}
+          onDrain={vi.fn()}
+          onStop={vi.fn()}
+        />
+      ));
+      return {
+        rerender: (nextStatus: NodeLifecycleState, nextNeeds: boolean) => {
+          setStatus(nextStatus);
+          setNeedsGesture(nextNeeds);
+        }
+      };
+    })();
+
+    // Hidden while idle.
+    expect(screen.queryByTestId('wakelock-gesture-pill')).not.toBeInTheDocument();
+
+    // Visible while subscribed and needs gesture.
+    rerender('online', true);
+    const pill = screen.getByTestId('wakelock-gesture-pill');
+    expect(pill).toHaveTextContent('Tap anywhere to keep screen awake');
+    fireEvent.click(pill);
+    expect(onWakeLockGesture).toHaveBeenCalledTimes(1);
+
+    // Hidden once gesture is no longer needed.
+    rerender('online', false);
+    expect(screen.queryByTestId('wakelock-gesture-pill')).not.toBeInTheDocument();
+  });
+
+  it('blocks Cmd+K/Ctrl+K from closing EnqueueModal while submitting', async () => {
+    let resolveSubmit!: (res: Response) => void;
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/api/jobs') && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveSubmit = resolve;
+        });
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    }) as typeof fetch;
+
+    render(() => <App />);
+    fireEvent.keyDown(window, { key: '3' });
+    fireEvent.click(screen.getByRole('button', { name: /Enqueue JSON/i }));
+    const dialog = screen.getByRole('dialog', { name: /Enqueue JSON Job/i });
+    expect(dialog).toBeInTheDocument();
+
+    const submitBtn = within(dialog).getByRole('button', { name: /Enqueue Job/i });
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(within(dialog).getByRole('button', { name: /Enqueueing/i })).toBeDisabled();
+    });
+
+    // Cmd+K and Ctrl+K must NOT close EnqueueModal or open CommandPalette while submitting.
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(screen.getByRole('dialog', { name: /Enqueue JSON Job/i })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).not.toBeInTheDocument();
+
+    resolveSubmit(
+      new Response(JSON.stringify({ job: { ...SAMPLE_JOBS[0]!, id: 'job-new' } }), { status: 201 })
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /Enqueue JSON Job/i })).not.toBeInTheDocument();
+    });
+  });
+
+  it('does not run active command when pressing Enter on CommandPalette Close button', () => {
+    const runSpy = vi.fn();
+    const onClose = vi.fn();
+    const cmds: CommandItem[] = [
+      { id: 'c1', label: 'Run Me', group: 'G', run: runSpy }
+    ];
+    render(() => <CommandPalette open={true} onClose={onClose} commands={cmds} />);
+    const closeBtn = screen.getByRole('button', { name: 'Close command palette' });
+    closeBtn.focus();
+    fireEvent.keyDown(closeBtn, { key: 'Enter' });
+    expect(runSpy).not.toHaveBeenCalled();
+  });
+
+  it('uses overflow-x-auto on FleetPanel table wrapper and guards non-finite values', () => {
+    const { container } = render(() => (
+      <FleetPanel
+        workers={[
+          {
+            ...REMOTE_WORKERS[0]!,
+            capabilities: {
+              ...REMOTE_WORKERS[0]!.capabilities,
+              cores: Number.NaN,
+              diskAvailableBytes: Number.NaN
+            },
+            goal: { progress: 0.5, unitsDone: Number.NaN, unitsTotal: 10 }
+          }
+        ]}
+        localWorkerId={null}
+        connected={true}
+      />
+    ));
+    const table = container.querySelector('table');
+    expect(table?.parentElement?.className).toContain('overflow-x-auto');
+    expect(container.textContent).toContain('50%');
+  });
+
+  it('clamps FleetRadar outer-orbit node label x inside [56, 464]', () => {
+    const manyWorkers: WorkerRecord[] = Array.from({ length: 12 }, (_, idx) => ({
+      ...REMOTE_WORKERS[0]!,
+      id: `cpu-node-${idx}`,
+      name: `VeryLongNodeName-${idx}`,
+      status: 'online' as const,
+      capabilities: {
+        ...MINIMAL_CAPS,
+        cores: 4
+      }
+    }));
+    const { container } = render(() => <FleetRadar workers={manyWorkers} />);
+    const groups = container.querySelectorAll<SVGGElement>('.tg-radar-node');
+    expect(groups.length).toBe(12);
+    for (const g of groups) {
+      const m = /translate\(([-0-9.]+)\s+([-0-9.]+)\)/.exec(g.getAttribute('transform') ?? '');
+      expect(m).not.toBeNull();
+      const nodeX = Number(m![1]);
+      const label = g.querySelector('.tg-radar-node-label');
+      const offsetX = Number(label?.getAttribute('x') ?? '0');
+      const absX = nodeX + offsetX;
+      expect(absX).toBeGreaterThanOrEqual(55.9);
+      expect(absX).toBeLessThanOrEqual(464.1);
+    }
   });
 });

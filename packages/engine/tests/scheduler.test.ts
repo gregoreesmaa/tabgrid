@@ -2162,6 +2162,226 @@ describe('VolunteerNode', () => {
     await cpNode.stopNow();
     await staleNode.stopNow();
   });
+
+  it('calls wakeLock.enable() synchronously in subscribe(), exposes wakeLock state, and forwards onWakeLockChange', async () => {
+    const probeDeferred = createDeferred<DeviceCapabilities>();
+    const onWakeLockChange = vi.fn();
+    let listener: ((s: { active: boolean; needsGesture: boolean }) => void) | null = null;
+    const wakeLock = {
+      active: false,
+      needsGesture: false,
+      enable: vi.fn(async function (this: { active: boolean; needsGesture: boolean }) {
+        this.active = false;
+        this.needsGesture = true;
+        listener?.({ active: false, needsGesture: true });
+        return false;
+      }),
+      disable: vi.fn(async function (this: { active: boolean; needsGesture: boolean }) {
+        this.active = false;
+        this.needsGesture = false;
+        listener?.({ active: false, needsGesture: false });
+      }),
+      isActive: function () {
+        return this.active;
+      },
+      getState: function () {
+        return { active: this.active, needsGesture: this.needsGesture };
+      },
+      onStateChange: (cb: (s: { active: boolean; needsGesture: boolean }) => void) => {
+        listener = cb;
+        return () => {
+          listener = null;
+        };
+      }
+    };
+
+    const mock = createMockClient([]);
+    const node = new VolunteerNode({
+      client: mock.client,
+      wakeLock: wakeLock as unknown as never,
+      useWakeLock: true,
+      onWakeLockChange,
+      probeFn: () => probeDeferred.promise,
+      registry: new ExecutorRegistry()
+    });
+
+    const subP = node.subscribe();
+    // MUST have fired synchronously before probeDeferred resolved.
+    expect(wakeLock.enable).toHaveBeenCalledTimes(1);
+    expect(node.getWakeLockState()).toEqual({ active: false, needsGesture: true });
+    expect(onWakeLockChange).toHaveBeenCalledWith({ active: false, needsGesture: true });
+
+    probeDeferred.resolve(makeCapabilities());
+    await subP;
+    expect(node.getState()).toBe('running');
+
+    await node.stopNow();
+    expect(node.getWakeLockState()).toEqual({ active: false, needsGesture: false });
+  });
+
+  it('keeps pause() a no-op during draining, rejects subscribe() during draining, and guards reconnecting subscribe()', async () => {
+    const taskDeferred = createDeferred<string>();
+    const task = makeTask({ id: 't-drain-guard', key: 'drain-guard', timeoutMs: 30_000 });
+    const mock = createMockClient([makeLease(task, 'tok-dg'), null]);
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: () => taskDeferred.promise
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+    expect(node.getActiveTasks()).toHaveLength(1);
+
+    const drainP = node.drainAndStop();
+    expect(node.getState()).toBe('draining');
+
+    // pause() must be a no-op while draining.
+    node.pause();
+    expect(node.getState()).toBe('draining');
+
+    // subscribe() must refuse cleanly while draining without deadlocking.
+    await expect(node.subscribe()).rejects.toThrow(/draining/i);
+    expect(node.getState()).toBe('draining');
+
+    taskDeferred.resolve('done');
+    await drainP;
+    expect(node.getState()).toBe('idle');
+    expect(mock.setOffline).toHaveBeenCalledWith('w-1');
+
+    // subscribe() while reconnecting cancels reconnect and prevents stale attemptReconnect()
+    // from calling setOffline() on the newly live worker sharing the same workerId.
+    const regDeferred = createDeferred<WorkerRecord>();
+    const mockReconn = createMockClient([]);
+    const listeners = new Map<string, () => void>();
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn((type: string, fn: () => void) => listeners.set(type, fn)),
+      removeEventListener: vi.fn((type: string) => listeners.delete(type))
+    });
+
+    try {
+      const node2 = new VolunteerNode({
+        client: mockReconn.client,
+        useWakeLock: false,
+        workerId: 'w-shared',
+        reconnectBaseMs: 60_000,
+        reconnectMaxMs: 60_000,
+        probeFn: async () => makeCapabilities(),
+        registry: new ExecutorRegistry()
+      });
+
+      await node2.subscribe();
+      expect(node2.getWorker()?.id).toBe('w-shared');
+
+      listeners.get('offline')!();
+      expect(node2.getState()).toBe('reconnecting');
+
+      // Start reconnect registration and stall it.
+      mockReconn.register.mockReturnValueOnce(regDeferred.promise);
+      listeners.get('online')!();
+      await flushMicrotasks();
+      expect(mockReconn.register).toHaveBeenCalledTimes(2);
+
+      // Fresh subscribe() supersedes the in-flight reconnect with same workerId.
+      mockReconn.register.mockResolvedValueOnce(makeWorker('w-shared'));
+      mockReconn.setOffline.mockClear();
+      await node2.subscribe();
+      expect(node2.getState()).toBe('running');
+      expect(node2.getWorker()?.id).toBe('w-shared');
+
+      // Stale reconnect register resolves; MUST NOT call setOffline('w-shared')!
+      regDeferred.resolve(makeWorker('w-shared'));
+      await flushMicrotasks();
+      expect(mockReconn.setOffline).not.toHaveBeenCalled();
+
+      await node2.stopNow();
+      expect(mockReconn.setOffline).toHaveBeenCalledWith('w-shared');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('transitions to running when pause() then resume() are called during subscribing', async () => {
+    const regDeferred = createDeferred<WorkerRecord>();
+    const mock = createMockClient([]);
+    mock.register.mockReturnValueOnce(regDeferred.promise);
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry()
+    });
+
+    const subP = node.subscribe();
+    await flushMicrotasks();
+    expect(node.getState()).toBe('subscribing');
+
+    node.pause();
+    expect(node.getState()).toBe('paused');
+
+    const resumeP = node.resume();
+    regDeferred.resolve(makeWorker('w-sub-resumed'));
+    await Promise.all([subP, resumeP]);
+    await flushMicrotasks();
+
+    expect(node.getState()).toBe('running');
+    expect(node.getWorker()?.id).toBe('w-sub-resumed');
+    expect(mock.claimTask).toHaveBeenCalled();
+
+    await node.stopNow();
+  });
+
+  it('isolates per-lane heartbeat errors so a 4xx on lane 0 does not starve lane 1', async () => {
+    const t1 = makeTask({ id: 't-iso-1', key: 'iso-1', timeoutMs: 30_000 });
+    const t2 = makeTask({ id: 't-iso-2', key: 'iso-2', timeoutMs: 30_000 });
+    const d1 = createDeferred<string>();
+    const d2 = createDeferred<string>();
+
+    const mock = createMockClient([makeLease(t1, 'tok-iso-1'), makeLease(t2, 'tok-iso-2'), null]);
+    const hbTokens: string[] = [];
+    mock.heartbeat.mockImplementation(async (_workerId: string, body?: HeartbeatBody) => {
+      if (body?.leaseToken) {
+        hbTokens.push(body.leaseToken);
+      }
+      if (body?.leaseToken === 'tok-iso-1') {
+        throw new GridClientError('Conflict on lane 0', 409);
+      }
+      return { worker: makeWorker('w-1'), leaseExpiresAt: 99_999, rttMs: 12 };
+    });
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      maxConcurrency: 2,
+      useWakeLock: false,
+      busyHeartbeatMs: 500,
+      probeFn: async () => makeCapabilities(),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async (ctx) => (ctx.task.id === 't-iso-1' ? d1.promise : d2.promise)
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+    expect(node.getActiveTasks()).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(500);
+    await flushMicrotasks();
+
+    expect(hbTokens).toEqual(['tok-iso-1', 'tok-iso-2']);
+    expect(node.getState()).toBe('running');
+
+    d1.resolve('r1');
+    d2.resolve('r2');
+    await flushMicrotasks();
+    await node.stopNow();
+  });
 });
 
 describe('GridClient new resilience endpoints', () => {

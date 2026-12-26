@@ -46,21 +46,17 @@ export function ThroughputSparkline(props: ThroughputSparklineProps) {
     if (list.length === 0) {
       return {
         latest: null as ThroughputSample | null,
-        maxRate: 0,
-        minRate: 0
+        maxRate: 0
       };
     }
     let maxRate = 0;
-    let minRate = Number.POSITIVE_INFINITY;
     for (const s of list) {
       const rate = Number.isFinite(s.tasksPerMin) && s.tasksPerMin >= 0 ? s.tasksPerMin : 0;
       if (rate > maxRate) maxRate = rate;
-      if (rate < minRate) minRate = rate;
     }
     return {
       latest: list[list.length - 1] ?? null,
-      maxRate,
-      minRate: Number.isFinite(minRate) ? minRate : 0
+      maxRate
     };
   });
 
