@@ -5,6 +5,7 @@ import { FleetPanel } from './components/FleetPanel';
 import { HardwareGrid } from './components/HardwareGrid';
 import { JobsPanel } from './components/JobsPanel';
 import { ObservabilityPanel } from './components/ObservabilityPanel';
+import { TerminalJoinCard } from './components/TerminalJoinCard';
 import { ToastHost } from './components/ToastHost';
 import { VolunteerHero } from './components/VolunteerHero';
 import { createGridStore } from './state/gridStore';
@@ -182,6 +183,13 @@ export function App() {
               onRebenchmark={() => void store.reprobeCapabilities(true)}
             />
 
+            <TerminalJoinCard
+              coordinatorUrl={store.coordinatorUrl()}
+              onCopied={() =>
+                store.pushToast('info', 'Copied terminal join command to clipboard')
+              }
+            />
+
             <ActivityFeed entries={store.activity()} onClear={store.clearActivity} />
           </div>
         </Show>
@@ -193,6 +201,13 @@ export function App() {
             aria-labelledby="tab-fleet"
             class="stack-lg"
           >
+            <TerminalJoinCard
+              coordinatorUrl={store.coordinatorUrl()}
+              onCopied={() =>
+                store.pushToast('info', 'Copied terminal join command to clipboard')
+              }
+            />
+
             <FleetPanel
               workers={store.workers()}
               localWorkerId={store.workerId()}

@@ -15,6 +15,7 @@ import { EnqueueModal } from '../src/components/EnqueueModal';
 import { FleetPanel } from '../src/components/FleetPanel';
 import { HardwareGrid } from '../src/components/HardwareGrid';
 import { JobsPanel } from '../src/components/JobsPanel';
+import { TerminalJoinCard } from '../src/components/TerminalJoinCard';
 import { ToastHost, type ToastItem } from '../src/components/ToastHost';
 import {
   VolunteerHero,
@@ -876,10 +877,12 @@ describe('App', () => {
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', tabs[0]!.id);
     expect(screen.getByRole('heading', { name: /This Device \(Volunteer Node\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: /Join via Terminal/i })).toBeInTheDocument();
 
     fireEvent.click(tabs[1]!);
     expect(tabs[1]).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('heading', { name: /Connected Fleet/i })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: /Join via Terminal/i })).toBeInTheDocument();
 
     fireEvent.click(tabs[2]!);
     expect(tabs[2]).toHaveAttribute('aria-selected', 'true');
@@ -909,5 +912,120 @@ describe('App', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Switch to dark theme/i }));
     expect(document.documentElement.dataset.theme).toBe('dark');
+  });
+});
+
+describe('TerminalJoinCard', () => {
+  const originalClipboard = navigator.clipboard;
+
+  afterEach(() => {
+    vi.useRealTimers();
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: originalClipboard
+    });
+  });
+
+  it('builds all 3 platform commands using the normalized live coordinatorUrl', () => {
+    render(() => <TerminalJoinCard coordinatorUrl="https://grid.example.com:8765///" />);
+
+    const code = screen.getByTestId('terminal-join-command');
+    const group = screen.getByRole('group', { name: 'Terminal platform' });
+
+    const posixBtn = within(group).getByRole('button', { name: 'macOS / Linux' });
+    const psBtn = within(group).getByRole('button', { name: 'PowerShell' });
+    const nodeBtn = within(group).getByRole('button', { name: 'Direct Node' });
+
+    expect(posixBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(code).toHaveTextContent('curl -fsSL https://grid.example.com:8765/join.sh | sh');
+
+    fireEvent.click(psBtn);
+    expect(psBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(posixBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(code).toHaveTextContent('irm https://grid.example.com:8765/join.ps1 | iex');
+
+    fireEvent.click(nodeBtn);
+    expect(nodeBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(psBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(code).toHaveTextContent(
+      'curl -fsSL https://grid.example.com:8765/join.mjs -o tabgrid-join.mjs && node tabgrid-join.mjs'
+    );
+
+    expect(
+      screen.getByText(
+        'No git clone or npm install needed – paste into any terminal with Node 20+.'
+      )
+    ).toBeInTheDocument();
+  });
+
+  it('copies the active command with navigator.clipboard, invokes onCopied, and shows Copied! for 2 seconds', async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText }
+    });
+    const onCopied = vi.fn();
+
+    render(() => (
+      <TerminalJoinCard
+        coordinatorUrl="http://192.168.1.40:8765"
+        onCopied={onCopied}
+        compact
+      />
+    ));
+
+    fireEvent.click(screen.getByRole('button', { name: 'PowerShell' }));
+    const expectedCmd = 'irm http://192.168.1.40:8765/join.ps1 | iex';
+
+    fireEvent.click(screen.getByRole('button', { name: /Copy terminal join command/i }));
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledWith(expectedCmd);
+    expect(onCopied).toHaveBeenCalledWith(expectedCmd);
+    expect(screen.getByRole('button', { name: 'Copied!' })).toBeInTheDocument();
+
+    vi.advanceTimersByTime(2000);
+    expect(
+      screen.getByRole('button', { name: /Copy terminal join command/i })
+    ).toHaveTextContent('Copy');
+  });
+
+  it('falls back to textarea execCommand copy when navigator.clipboard is unavailable', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined
+    });
+    const execCommand = vi.fn(() => true);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand
+    });
+    const onCopied = vi.fn();
+
+    render(() => (
+      <TerminalJoinCard
+        coordinatorUrl="http://10.0.0.5:8765"
+        onCopied={onCopied}
+      />
+    ));
+
+    fireEvent.click(screen.getByRole('button', { name: /Copy terminal join command/i }));
+
+    await waitFor(() => {
+      expect(execCommand).toHaveBeenCalledWith('copy');
+      expect(onCopied).toHaveBeenCalledWith('curl -fsSL http://10.0.0.5:8765/join.sh | sh');
+      expect(screen.getByRole('button', { name: 'Copied!' })).toBeInTheDocument();
+    });
+  });
+
+  it('falls back to window.location.origin when coordinatorUrl is empty', () => {
+    render(() => <TerminalJoinCard coordinatorUrl="" />);
+    expect(screen.getByTestId('terminal-join-command')).toHaveTextContent(
+      `curl -fsSL ${window.location.origin.replace(/\/+$/, '')}/join.sh | sh`
+    );
   });
 });

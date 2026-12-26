@@ -40,6 +40,27 @@ Example output (startup line):
 
 ---
 
+### Zero-Clone Terminal Join (No Repo Required)
+
+Any machine with Node.js (`>= 20`) can join a running coordinator with a single command – no `git clone` or `npm install` required:
+
+```sh
+# Linux / macOS
+curl -fsSL http://<host>:8765/join.sh | sh
+
+# Pass worker flags through to join.mjs
+curl -fsSL http://<host>:8765/join.sh | sh -s -- --name linux-box --concurrency 2 --tag cpu
+```
+
+```powershell
+# Windows PowerShell
+irm http://<host>:8765/join.ps1 | iex
+```
+
+The coordinator also serves the self-contained single-file ESM bundle directly at `GET /join.mjs` with `globalThis.__TABGRID_DEFAULT_URL__` pre-populated from the request origin (`x-forwarded-proto` + `Host`).
+
+---
+
 ### `join` (alias: `subscribe`)
 
 Subscribe the current terminal machine (desktop tower, Mac, Linux SSH host,

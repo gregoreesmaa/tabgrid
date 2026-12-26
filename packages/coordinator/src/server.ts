@@ -1,5 +1,8 @@
+import { readFile } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   validateCapabilities,
   validateJobSpec,
@@ -36,6 +39,55 @@ export interface CoordinatorServer {
 
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_REAPER_INTERVAL_MS = 5_000;
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const JOIN_BUNDLE_CANDIDATES = [
+  path.join(MODULE_DIR, 'join-bundle.mjs'),
+  path.resolve(MODULE_DIR, '..', 'dist', 'join-bundle.mjs')
+];
+const SAFE_HOST_PATTERN = /^[A-Za-z0-9._:\-[\]]+$/;
+
+function requestOrigin(req: IncomingMessage): string {
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  const rawProto = Array.isArray(forwardedProto)
+    ? forwardedProto[0]
+    : typeof forwardedProto === 'string'
+      ? forwardedProto.split(',')[0]
+      : undefined;
+  const candidateProto = rawProto?.trim().toLowerCase();
+  const proto = candidateProto === 'https' || candidateProto === 'http' ? candidateProto : 'http';
+
+  const rawHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  const host = rawHost.length > 0 && SAFE_HOST_PATTERN.test(rawHost) ? rawHost : '127.0.0.1:8765';
+  return `${proto}://${host}`;
+}
+
+async function readJoinBundle(): Promise<string | null> {
+  for (const candidate of JOIN_BUNDLE_CANDIDATES) {
+    try {
+      return await readFile(candidate, 'utf8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT') {
+        continue;
+      }
+      throw err;
+    }
+  }
+  return null;
+}
+
+function sendText(
+  res: ServerResponse,
+  statusCode: number,
+  contentType: string,
+  body: string
+): void {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Content-Length', Buffer.byteLength(body));
+  res.end(body);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -688,6 +740,65 @@ export function createCoordinatorServer(
         throw new HttpError(400, 'Bad Request');
       }
       throw new HttpError(404, 'Asset not found');
+    }
+
+    // ------------------------------------------------------------------
+    // Zero-Clone Terminal Join Endpoints (/join.mjs, /join.sh, /join.ps1)
+    // ------------------------------------------------------------------
+    if (pathname === '/join.mjs' && method === 'GET') {
+      const bundle = await readJoinBundle();
+      if (bundle === null) {
+        sendJson(res, 503, { error: 'Join bundle not built. Run npm run build.' });
+        return;
+      }
+      const origin = requestOrigin(req);
+      const inject = `globalThis.__TABGRID_DEFAULT_URL__ = ${JSON.stringify(origin)};\n`;
+      let payload: string;
+      if (bundle.startsWith('#!')) {
+        const nl = bundle.indexOf('\n');
+        payload =
+          nl !== -1
+            ? `${bundle.slice(0, nl + 1)}${inject}${bundle.slice(nl + 1)}`
+            : `${bundle}\n${inject}`;
+      } else {
+        payload = `${inject}${bundle}`;
+      }
+      sendText(res, 200, 'text/javascript; charset=utf-8', payload);
+      return;
+    }
+
+    if (pathname === '/join.sh' && method === 'GET') {
+      const origin = requestOrigin(req);
+      const script = [
+        '#!/usr/bin/env sh',
+        'set -eu',
+        'command -v node >/dev/null 2>&1 || { echo "Error: Node.js (>=20) is required to run TabGrid worker." >&2; exit 1; }',
+        'TMP="$(mktemp "${TMPDIR:-/tmp}/tabgrid-join.XXXXXX.mjs")"',
+        'trap \'rm -f "$TMP"\' EXIT INT TERM',
+        `curl -fsSL "${origin}/join.mjs" -o "$TMP"`,
+        `exec node "$TMP" --url "${origin}" "$@"`,
+        ''
+      ].join('\n');
+      sendText(res, 200, 'text/x-shellscript; charset=utf-8', script);
+      return;
+    }
+
+    if (pathname === '/join.ps1' && method === 'GET') {
+      const origin = requestOrigin(req);
+      const script = [
+        "$ErrorActionPreference = 'Stop'",
+        'if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Error "Node.js (>=20) is required to run TabGrid worker."; exit 1 }',
+        '$tmp = Join-Path ([System.IO.Path]::GetTempPath()) "tabgrid-join-$PID.mjs"',
+        'try {',
+        `  Invoke-RestMethod "${origin}/join.mjs" -OutFile $tmp`,
+        `  & node $tmp --url "${origin}" @args`,
+        '} finally {',
+        '  Remove-Item -Force -ErrorAction SilentlyContinue $tmp',
+        '}',
+        ''
+      ].join('\n');
+      sendText(res, 200, 'text/plain; charset=utf-8', script);
+      return;
     }
 
     // ------------------------------------------------------------------

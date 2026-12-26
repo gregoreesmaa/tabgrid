@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm, symlink, writeFile, readFile } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
@@ -641,5 +642,81 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
     expect(cancelRes.code).toBe(0);
     const waitCancelled = await run(['wait', stdinJob.job.id, '--timeout', '2', '--poll', '50', '--json']);
     expect(waitCancelled.code).toBe(1);
+  });
+
+  it('serves zero-clone join endpoints (/join.mjs, /join.sh, /join.ps1) and executes standalone outside the repo', async () => {
+    const shRes = await fetch(`${baseUrl}/join.sh`);
+    expect(shRes.status).toBe(200);
+    expect(shRes.headers.get('content-type')).toContain('text/x-shellscript');
+    expect(shRes.headers.get('cache-control')).toBe('no-cache');
+    const shText = await shRes.text();
+    expect(shText).toContain(`curl -fsSL "${baseUrl}/join.mjs" -o "$TMP"`);
+    expect(shText).toContain(`exec node "$TMP" --url "${baseUrl}" "$@"`);
+
+    const psRes = await fetch(`${baseUrl}/join.ps1`);
+    expect(psRes.status).toBe(200);
+    expect(psRes.headers.get('content-type')).toContain('text/plain');
+    expect(psRes.headers.get('cache-control')).toBe('no-cache');
+    const psText = await psRes.text();
+    expect(psText).toContain(`Invoke-RestMethod "${baseUrl}/join.mjs" -OutFile $tmp`);
+    expect(psText).toContain(`& node $tmp --url "${baseUrl}" @args`);
+
+    const mjsRes = await fetch(`${baseUrl}/join.mjs`);
+    expect(mjsRes.status).toBe(200);
+    expect(mjsRes.headers.get('content-type')).toContain('text/javascript');
+    expect(mjsRes.headers.get('cache-control')).toBe('no-cache');
+    const mjsText = await mjsRes.text();
+    expect(mjsText).toContain(
+      `globalThis.__TABGRID_DEFAULT_URL__ = ${JSON.stringify(baseUrl)};`
+    );
+
+    const standaloneFile = path.join(os.tmpdir(), `tabgrid-join-test-${process.pid}-${Date.now()}.mjs`);
+    try {
+      await writeFile(standaloneFile, mjsText, 'utf8');
+      const result = spawnSync(process.execPath, [standaloneFile, '--help'], {
+        cwd: os.tmpdir(),
+        encoding: 'utf8'
+      });
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('TabGrid Standalone Terminal Worker');
+      expect(result.stdout).toContain(baseUrl);
+    } finally {
+      await rm(standaloneFile, { force: true });
+    }
+  });
+
+  it('honors x-forwarded-proto and host headers for join script origin', async () => {
+    const parsedBase = new URL(baseUrl);
+    const { status, body } = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      import('node:http')
+        .then(({ default: http }) => {
+          const req = http.get(
+            {
+              hostname: parsedBase.hostname,
+              port: Number(parsedBase.port),
+              path: '/join.sh',
+              headers: {
+                'x-forwarded-proto': 'https',
+                host: 'grid.example.com'
+              }
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+              res.on('end', () =>
+                resolve({
+                  status: res.statusCode ?? 0,
+                  body: Buffer.concat(chunks).toString('utf8')
+                })
+              );
+            }
+          );
+          req.on('error', reject);
+        })
+        .catch(reject);
+    });
+    expect(status).toBe(200);
+    expect(body).toContain('https://grid.example.com/join.mjs');
+    expect(body).toContain('--url "https://grid.example.com"');
   });
 });

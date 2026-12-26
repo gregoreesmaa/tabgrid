@@ -27,6 +27,7 @@ Node 24 server with SQLite WAL persistence and an AI-first `--json` CLI.
 
 - **1-Click Resource Provider WebUI** – Open the coordinator URL in any browser and click **Subscribe**. The page automatically probes GPU (`WebGPU`, `shader-f16`, max buffer size, vendor/renderer), CPU cores, RAM, OPFS disk quota/availability, WebNN NPU presence, Wake Lock support, and runs startup CPU/GPU micro-benchmarks in GFLOPS. Includes live fleet, active jobs, demo launcher, and activity feed views.
 - **AI-First `--json` CLI** – Every `tabgrid` command (`serve`, `join`/`subscribe`, `nodes`, `metrics`, `history`, `enqueue`, `jobs`, `status`, `wait`, `results`, `cancel`) emits clean, machine-parseable JSON (or NDJSON event streams for `join --json`) for direct automation by AI agents and shell pipelines.
+- **Zero-Clone Terminal Join (`/join.sh`, `/join.ps1`, `/join.mjs`)** – Any machine with Node.js >= 20 can join the grid in one command without cloning the repository or installing packages: `curl -fsSL http://<host>:8765/join.sh | sh` (Linux/macOS) or `irm http://<host>:8765/join.ps1 | iex` (Windows PowerShell).
 - **Headless Terminal Workers (`tabgrid join`)** – Subscribe Linux SSH servers, desktops, Macs, or handhelds directly from a terminal with `tabgrid join` (alias `tabgrid subscribe`). Reports native OS CPU cores, RAM, disk space, WASM SIMD, and CPU GFLOPS, drains active tasks cleanly on `Ctrl+C` / `SIGTERM`, and tracks historical throughput via `tabgrid metrics` and `tabgrid history`.
 - **Pluggable Executors** – Run arbitrary workloads through four built-in executors:
   - `js-module` – Dynamically loads an ES module entrypoint and runs `run(payload, ctx)` or `default(payload, ctx)`.
@@ -52,7 +53,19 @@ node packages/coordinator/dist/cli.js serve --host 0.0.0.0 --port 8765 --assets 
 
 3. **Subscribe a browser tab or terminal machine**:
    - Browser: open `http://localhost:8765/` (or `http://<your-host>:8765/` from another LAN device) and click **Subscribe**.
-   - Terminal (Linux SSH, desktop tower, Mac, handheld):
+   - Terminal (zero-clone, no repo needed, requires Node.js >= 20):
+
+```sh
+# Linux / macOS
+curl -fsSL http://<host>:8765/join.sh | sh
+```
+
+```powershell
+# Windows PowerShell
+irm http://<host>:8765/join.ps1 | iex
+```
+
+   - Terminal (from a cloned repo):
 
 ```bash
 node packages/coordinator/dist/cli.js join --url http://localhost:8765 --name my-host --concurrency 2 --tag cpu
