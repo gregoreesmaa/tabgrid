@@ -1,3 +1,4 @@
+import { TABGRID_RESTART_EXIT_CODE } from '@tabgrid/protocol';
 import { reportCliDiagnostic, runTerminalWorker } from './node_worker.js';
 
 interface ParsedJoinArgs {
@@ -9,6 +10,8 @@ interface ParsedJoinArgs {
   tags: string[];
   runBenchmark: boolean;
   allowRemoteJsModules: boolean;
+  allowTrustedCommands: boolean;
+  allowedCommandPrefixes?: string[];
   insecure: boolean;
   json: boolean;
   help: boolean;
@@ -25,17 +28,19 @@ Usage:
   node join.mjs [options]
 
 Options:
-  --url <url>                 Coordinator base URL (default: ${DEFAULT_URL})
-  --auth-token <token>        Bearer auth token (env TABGRID_AUTH_TOKEN or TABGRID_TOKEN)
-  --name <name>               Worker display name (default: hostname)
-  --concurrency <N>           Maximum concurrent tasks (default: 1)
-  --gpu-concurrency <N>       Maximum concurrent GPU tasks (default: 1 when GPU detected)
-  --tag <t>                   Worker tag (repeatable or comma-separated)
-  --no-benchmark              Skip startup CPU/GPU GFLOPS micro-benchmark
-  --allow-remote-js-modules   Allow loading js-module entrypoints from non-coordinator origins
-  --insecure                  Disable TLS certificate verification for self-signed HTTPS
-  --json                      Emit NDJSON lifecycle and activity events
-  -h, --help                  Show this help message
+  --url <url>                      Coordinator base URL (default: ${DEFAULT_URL})
+  --auth-token <token>             Bearer auth token (env TABGRID_AUTH_TOKEN or TABGRID_TOKEN)
+  --name <name>                    Worker display name (default: hostname)
+  --concurrency <N>                Maximum concurrent tasks (default: 1)
+  --gpu-concurrency <N>            Maximum concurrent GPU tasks (default: 1 when GPU detected)
+  --tag <t>                        Worker tag (repeatable or comma-separated)
+  --no-benchmark                   Skip startup CPU/GPU GFLOPS micro-benchmark
+  --allow-remote-js-modules        Allow loading js-module entrypoints from non-coordinator origins
+  --allow-trusted-commands         Opt in to executing trusted native 'command' tasks (env TABGRID_ALLOW_TRUSTED_COMMANDS=1)
+  --allowed-command-prefixes <p>   Optional comma-separated basename allowlist for 'command' tasks
+  --insecure                       Disable TLS certificate verification for self-signed HTTPS
+  --json                           Emit NDJSON lifecycle and activity events
+  -h, --help                       Show this help message
 `;
 
 function parseBooleanFlagValue(flag: string, value: string): boolean {
@@ -64,6 +69,13 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
   const tags: string[] = [];
   let runBenchmark = true;
   let allowRemoteJsModules = false;
+  const envAllowTrusted = process.env.TABGRID_ALLOW_TRUSTED_COMMANDS?.trim().toLowerCase();
+  let allowTrustedCommands = envAllowTrusted === '1' || envAllowTrusted === 'true';
+  const rawEnvPrefixes = process.env.TABGRID_ALLOWED_COMMAND_PREFIXES?.trim();
+  const allowedCommandPrefixesList: string[] = rawEnvPrefixes
+    ? rawEnvPrefixes.split(',').map((s) => s.trim()).filter((s) => s.length > 0)
+    : [];
+  let hasAllowedCommandPrefixes = Boolean(rawEnvPrefixes);
   const envInsecure = process.env.TABGRID_INSECURE?.trim().toLowerCase();
   let insecure = envInsecure === '1' || envInsecure === 'true';
   let json = false;
@@ -120,6 +132,27 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
           allowRemoteJsModules = true;
         } else {
           allowRemoteJsModules = parseBooleanFlagValue(key, explicit);
+        }
+        break;
+      }
+      case 'allow-trusted-commands': {
+        if (explicit === undefined) {
+          allowTrustedCommands = true;
+        } else {
+          allowTrustedCommands = parseBooleanFlagValue(key, explicit);
+        }
+        break;
+      }
+      case 'allowed-command-prefix':
+      case 'allowed-command-prefixes': {
+        const [value, nextIdx] = takeValue(key, explicit, i);
+        i = nextIdx;
+        hasAllowedCommandPrefixes = true;
+        for (const part of value.split(',')) {
+          const trimmed = part.trim();
+          if (trimmed.length > 0) {
+            allowedCommandPrefixesList.push(trimmed);
+          }
         }
         break;
       }
@@ -206,6 +239,8 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
     tags,
     runBenchmark,
     allowRemoteJsModules,
+    allowTrustedCommands,
+    ...(hasAllowedCommandPrefixes ? { allowedCommandPrefixes: allowedCommandPrefixesList } : {}),
     insecure,
     json,
     help
@@ -349,6 +384,8 @@ async function main(): Promise<void> {
             '--tag',
             '--no-benchmark',
             '--allow-remote-js-modules',
+            '--allow-trusted-commands',
+            '--allowed-command-prefixes',
             '--insecure',
             '--json',
             '--help'
@@ -365,7 +402,7 @@ async function main(): Promise<void> {
     process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
   }
 
-  await runTerminalWorker({
+  const exitCode = await runTerminalWorker({
     url: args.url,
     authToken: args.authToken,
     name: args.name,
@@ -374,9 +411,22 @@ async function main(): Promise<void> {
     tags: args.tags,
     runBenchmark: args.runBenchmark,
     allowRemoteJsModules: args.allowRemoteJsModules,
+    allowTrustedCommands: args.allowTrustedCommands,
+    ...(args.allowedCommandPrefixes !== undefined
+      ? { allowedCommandPrefixes: args.allowedCommandPrefixes }
+      : {}),
     json: args.json,
     reportFatalDiagnostic: false
   });
+  if (exitCode === TABGRID_RESTART_EXIT_CODE || exitCode !== 0) {
+    process.exitCode = exitCode;
+    // Allow aborted SSE/fetch handles a tick to unwind cleanly before forced exit.
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 25);
+      timer.unref?.();
+    });
+    process.exit(exitCode);
+  }
 }
 
 void main().catch((err: unknown) => {

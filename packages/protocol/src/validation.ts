@@ -4,6 +4,8 @@ import type {
   DiagnosticCategory,
   ExecutorKind,
   JobSpec,
+  MlFramework,
+  NativeGpuBackend,
   ProgressUpdate,
   RunnerPerformanceTelemetry,
   TaskCheckpointSubmission,
@@ -41,7 +43,25 @@ const VALID_EXECUTORS: ReadonlySet<string> = new Set<ExecutorKind>([
   'wasm-kernel',
   'webgpu-compute',
   'onnx-runtime',
-  'builtin-demo'
+  'builtin-demo',
+  'command'
+]);
+
+const VALID_NATIVE_GPU_BACKENDS: ReadonlySet<string> = new Set<NativeGpuBackend>([
+  'cuda',
+  'metal',
+  'mps',
+  'mlx',
+  'rocm',
+  'directml'
+]);
+
+const VALID_ML_FRAMEWORKS: ReadonlySet<string> = new Set<MlFramework>([
+  'pytorch',
+  'pytorch-cuda',
+  'pytorch-mps',
+  'mlx',
+  'onnxruntime'
 ]);
 
 const MAX_JOB_TASKS = 10_000;
@@ -110,6 +130,34 @@ function validateStringArray(
   return ok(result);
 }
 
+function validateEnumArray<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<string>,
+  field: string
+): ValidationResult<T[]> {
+  if (!Array.isArray(value)) {
+    return err(`${field} must be an array`);
+  }
+  if (value.length > MAX_TAGS) {
+    return err(`${field} must not exceed ${MAX_TAGS} entries`);
+  }
+  const result: T[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
+    if (typeof item !== 'string' || !allowed.has(item)) {
+      return err(
+        `${field}[${i}] must be one of: ${Array.from(allowed).join(', ')}`
+      );
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      result.push(item as T);
+    }
+  }
+  return ok(result);
+}
+
 function validateRequirements(
   value: unknown,
   field: string
@@ -120,7 +168,14 @@ function validateRequirements(
 
   const out: TaskRequirements = {};
 
-  for (const boolKey of ['webgpu', 'shaderF16', 'wasmSimd', 'npu'] as const) {
+  for (const boolKey of [
+    'webgpu',
+    'shaderF16',
+    'wasmSimd',
+    'npu',
+    'requireCommand',
+    'requireNativeGpu'
+  ] as const) {
     if (value[boolKey] !== undefined) {
       if (typeof value[boolKey] !== 'boolean') {
         return err(`${field}.${boolKey} must be a boolean`);
@@ -249,6 +304,54 @@ function validateAssets(value: unknown, field: string): ValidationResult<AssetRe
   return ok(assets);
 }
 
+function validateCommandPayload(
+  value: Record<string, unknown>,
+  field: string
+): ValidationResult<Record<string, unknown>> {
+  if (!isNonEmptyString(value.command)) {
+    return err(`${field}.command must be a non-empty string`);
+  }
+  if (value.args !== undefined) {
+    if (!Array.isArray(value.args)) {
+      return err(`${field}.args must be an array of strings`);
+    }
+    for (let i = 0; i < value.args.length; i++) {
+      if (typeof value.args[i] !== 'string') {
+        return err(`${field}.args[${i}] must be a string`);
+      }
+    }
+  }
+  if (value.cwd !== undefined && !isNonEmptyString(value.cwd)) {
+    return err(`${field}.cwd must be a non-empty string`);
+  }
+  if (value.env !== undefined) {
+    if (!isRecord(value.env)) {
+      return err(`${field}.env must be an object`);
+    }
+    for (const [k, v] of Object.entries(value.env)) {
+      if (FORBIDDEN_METRIC_KEYS.has(k)) {
+        return err(`${field}.env key "${k}" is forbidden`);
+      }
+      if (typeof v !== 'string') {
+        return err(`${field}.env.${k} must be a string`);
+      }
+    }
+  }
+  if (
+    value.timeoutMs !== undefined &&
+    (!isFiniteNumber(value.timeoutMs) || value.timeoutMs <= 0)
+  ) {
+    return err(`${field}.timeoutMs must be a positive finite number`);
+  }
+  if (
+    value.metricPattern !== undefined &&
+    !isNonEmptyString(value.metricPattern)
+  ) {
+    return err(`${field}.metricPattern must be a non-empty string`);
+  }
+  return ok(value);
+}
+
 function validateTaskSpec(value: unknown, field: string): ValidationResult<TaskSpec> {
   if (!isRecord(value)) {
     return err(`${field} must be an object`);
@@ -260,6 +363,12 @@ function validateTaskSpec(value: unknown, field: string): ValidationResult<TaskS
   }
   if (!isRecord(value.payload)) {
     return err(`${field}.payload must be an object`);
+  }
+  if (value.executor === 'command') {
+    const cmdRes = validateCommandPayload(value.payload, `${field}.payload`);
+    if (!cmdRes.ok) {
+      return cmdRes;
+    }
   }
 
   const task: TaskSpec = {
@@ -401,13 +510,58 @@ export function validateCapabilities(
     'diskQuotaBytes',
     'diskAvailableBytes',
     'cpuGflops',
-    'gpuGflops'
+    'gpuGflops',
+    'unifiedMemoryMb'
   ] as const) {
     if (input[numKey] !== undefined) {
       if (!isFiniteNumber(input[numKey]) || (input[numKey] as number) < 0) {
         return err(`capabilities.${numKey} must be a non-negative finite number`);
       }
       out[numKey] = input[numKey] as number;
+    }
+  }
+
+  if (input.nativeGpuBackends !== undefined) {
+    const backendsRes = validateEnumArray<NativeGpuBackend>(
+      input.nativeGpuBackends,
+      VALID_NATIVE_GPU_BACKENDS,
+      'capabilities.nativeGpuBackends'
+    );
+    if (!backendsRes.ok) {
+      return backendsRes;
+    }
+    out.nativeGpuBackends = backendsRes.value;
+  }
+
+  if (input.mlFrameworks !== undefined) {
+    const frameworksRes = validateEnumArray<MlFramework>(
+      input.mlFrameworks,
+      VALID_ML_FRAMEWORKS,
+      'capabilities.mlFrameworks'
+    );
+    if (!frameworksRes.ok) {
+      return frameworksRes;
+    }
+    out.mlFrameworks = frameworksRes.value;
+  }
+
+  if (input.commandExec !== undefined) {
+    if (typeof input.commandExec !== 'boolean') {
+      return err('capabilities.commandExec must be a boolean');
+    }
+    out.commandExec = input.commandExec;
+  }
+
+  if (input.workerVersion !== undefined) {
+    if (typeof input.workerVersion !== 'string') {
+      return err('capabilities.workerVersion must be a string');
+    }
+    const trimmedVersion = input.workerVersion.trim();
+    if (trimmedVersion.length > 64) {
+      return err('capabilities.workerVersion must not exceed 64 characters');
+    }
+    if (trimmedVersion.length > 0) {
+      out.workerVersion = trimmedVersion;
     }
   }
 

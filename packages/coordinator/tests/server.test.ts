@@ -6,7 +6,12 @@ import type { ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { ClusterSnapshot, DeviceCapabilities, WorkerRecord } from '@tabgrid/protocol';
+import {
+  TABGRID_RESTART_EXIT_CODE,
+  type ClusterSnapshot,
+  type DeviceCapabilities,
+  type WorkerRecord
+} from '@tabgrid/protocol';
 import { getMimeType, resolveSafeAssetPath } from '../src/assets.js';
 import {
   buildJobSpecFromFlags,
@@ -2116,24 +2121,24 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
       await new Promise((r) => setTimeout(r, 10));
     }
 
-    // 9) node_worker logs matching worker.reload SSE events without crashing.
+    // 9) node_worker logs matching worker.reload SSE events and drains cleanly with exit code 75.
     const { runTerminalWorker } = await import('../src/node_worker.js');
-    const workerLines: string[] = [];
-    const workerAc = new AbortController();
-    const workerTask = runTerminalWorker({
+    const worker1Lines: string[] = [];
+    const worker1Ac = new AbortController();
+    const worker1Task = runTerminalWorker({
       url: baseUrl,
       workerId: 'term-reload-1',
       name: 'reload-box',
       runBenchmark: false,
-      signal: workerAc.signal,
+      signal: worker1Ac.signal,
       heartbeatIntervalMs: 100,
-      stdout: (l) => workerLines.push(l)
+      stdout: (l) => worker1Lines.push(l)
     });
 
     try {
       const waitBroker = Date.now() + 2_000;
       while (
-        (!workerLines.some((l) => l.includes('TabGrid Terminal Worker Subscribed')) ||
+        (!worker1Lines.some((l) => l.includes('TabGrid Terminal Worker Subscribed')) ||
           coord.broker.clientCount < 1) &&
         Date.now() < waitBroker
       ) {
@@ -2151,30 +2156,55 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workerId: 'term-reload-1', reason: 'upgrade now' })
       });
+
+      const worker1Exit = await worker1Task;
+      expect(worker1Exit).toBe(TABGRID_RESTART_EXIT_CODE);
+      expect(worker1Lines.some((l) => l.includes('skip me'))).toBe(false);
+      expect(
+        worker1Lines.some((l) => l.includes('upgrade now') && l.includes(expectedV2))
+      ).toBe(true);
+    } finally {
+      worker1Ac.abort();
+      await worker1Task.catch(() => 0);
+    }
+
+    const worker2Lines: string[] = [];
+    const worker2Ac = new AbortController();
+    const worker2Task = runTerminalWorker({
+      url: baseUrl,
+      workerId: 'term-reload-2',
+      name: 'reload-box-2',
+      runBenchmark: false,
+      signal: worker2Ac.signal,
+      heartbeatIntervalMs: 100,
+      stdout: (l) => worker2Lines.push(l)
+    });
+
+    try {
+      const waitBroker2 = Date.now() + 2_000;
+      while (
+        (!worker2Lines.some((l) => l.includes('TabGrid Terminal Worker Subscribed')) ||
+          coord.broker.clientCount < 1) &&
+        Date.now() < waitBroker2
+      ) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(coord.broker.clientCount).toBeGreaterThanOrEqual(1);
+
       await fetch(`${baseUrl}/api/workers/reload`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: 'all reload' })
       });
 
-      const waitLog = Date.now() + 2_000;
-      while (
-        !workerLines.some((l) => l.includes('all reload')) &&
-        Date.now() < waitLog
-      ) {
-        await new Promise((r) => setTimeout(r, 15));
-      }
-
-      expect(workerLines.some((l) => l.includes('skip me'))).toBe(false);
+      const worker2Exit = await worker2Task;
+      expect(worker2Exit).toBe(TABGRID_RESTART_EXIT_CODE);
       expect(
-        workerLines.some((l) => l.includes('upgrade now') && l.includes(expectedV2))
-      ).toBe(true);
-      expect(
-        workerLines.some((l) => l.includes('all reload') && l.includes(expectedV2))
+        worker2Lines.some((l) => l.includes('all reload') && l.includes(expectedV2))
       ).toBe(true);
     } finally {
-      workerAc.abort();
-      await workerTask;
+      worker2Ac.abort();
+      await worker2Task.catch(() => 0);
     }
 
     // 10) Fallback buildVersion when uiDistDir/index.html is missing.

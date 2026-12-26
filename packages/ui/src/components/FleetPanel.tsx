@@ -1,5 +1,5 @@
 import { For, Show, createMemo, createSignal, createUniqueId } from 'solid-js';
-import type { WorkerRecord } from '@tabgrid/protocol';
+import type { DeviceCapabilities, WorkerRecord } from '@tabgrid/protocol';
 import {
   deduplicateFleetWorkers,
   formatBytes,
@@ -8,7 +8,6 @@ import {
   formatRelativeTime,
   formatTimestamp,
   getNativeGpuBackend,
-  hasAnyGpu,
   hasNativeGpu
 } from '../utils/format';
 import { FleetRadar } from './FleetRadar';
@@ -129,6 +128,165 @@ function formatWorkerGoalLabel(worker: WorkerRecord): string | null {
   return bits.length > 0 ? bits.join(' \u00b7 ') : null;
 }
 
+const NATIVE_GPU_BACKENDS = new Set([
+  'cuda',
+  'metal',
+  'mps',
+  'mlx',
+  'rocm',
+  'directml'
+]);
+
+function hasFleetNativeGpu(caps: DeviceCapabilities): boolean {
+  if (hasNativeGpu(caps)) {
+    return true;
+  }
+  if (
+    Array.isArray(caps.nativeGpuBackends) &&
+    caps.nativeGpuBackends.some((backend) =>
+      NATIVE_GPU_BACKENDS.has(String(backend).trim().toLowerCase())
+    )
+  ) {
+    return true;
+  }
+  if (!caps.webgpu && caps.gpuVendor?.trim().toLowerCase() === 'apple') {
+    return true;
+  }
+  return false;
+}
+
+function hasFleetAnyGpu(caps: DeviceCapabilities): boolean {
+  return Boolean(caps.webgpu || hasFleetNativeGpu(caps));
+}
+
+function formatFleetGpuLabel(caps: DeviceCapabilities): string {
+  const label = formatGpuLabel(caps);
+  if (label !== 'No GPU') {
+    return label;
+  }
+  const vendor = caps.gpuVendor?.trim() ?? '';
+  if (vendor.toLowerCase() === 'apple') {
+    return 'Apple Silicon GPU';
+  }
+  if (vendor) {
+    return vendor;
+  }
+  if (
+    Array.isArray(caps.nativeGpuBackends) &&
+    caps.nativeGpuBackends.some((b) =>
+      ['metal', 'mps', 'mlx'].includes(String(b).trim().toLowerCase())
+    )
+  ) {
+    return 'Apple Silicon GPU';
+  }
+  if (Array.isArray(caps.nativeGpuBackends) && caps.nativeGpuBackends.length > 0) {
+    return 'Native GPU';
+  }
+  return 'No GPU';
+}
+
+function getHardwareAcceleratorBadges(caps: DeviceCapabilities): string[] {
+  const badges: string[] = [];
+  const seen = new Set<string>();
+  const add = (badge: string) => {
+    if (!seen.has(badge)) {
+      seen.add(badge);
+      badges.push(badge);
+    }
+  };
+
+  const backends = new Set(
+    (caps.nativeGpuBackends ?? []).map((b) => String(b).trim().toLowerCase())
+  );
+  const frameworks = new Set(
+    (caps.mlFrameworks ?? []).map((f) => String(f).trim().toLowerCase())
+  );
+  const lowerTags = new Set(
+    (caps.tags ?? []).map((t) => t.trim().toLowerCase())
+  );
+  const detectedBackend = !caps.webgpu ? getNativeGpuBackend(caps) : null;
+
+  if (
+    backends.has('cuda') ||
+    frameworks.has('pytorch-cuda') ||
+    lowerTags.has('cuda') ||
+    detectedBackend === 'CUDA'
+  ) {
+    add('CUDA');
+  }
+  if (
+    backends.has('mps') ||
+    frameworks.has('pytorch-mps') ||
+    lowerTags.has('mps')
+  ) {
+    add('MPS');
+  }
+  if (
+    backends.has('mlx') ||
+    frameworks.has('mlx') ||
+    lowerTags.has('mlx')
+  ) {
+    add('MLX');
+  }
+  if (
+    (backends.has('metal') || lowerTags.has('metal') || detectedBackend === 'Metal') &&
+    !seen.has('MPS')
+  ) {
+    add('Metal');
+  }
+  if (
+    backends.has('rocm') ||
+    lowerTags.has('rocm') ||
+    detectedBackend === 'ROCm'
+  ) {
+    add('ROCm');
+  }
+  if (
+    backends.has('directml') ||
+    lowerTags.has('directml') ||
+    lowerTags.has('dml') ||
+    detectedBackend === 'DirectML'
+  ) {
+    add('DirectML');
+  }
+  if (lowerTags.has('vulkan') || detectedBackend === 'Vulkan') {
+    add('Vulkan');
+  }
+  if (
+    frameworks.has('pytorch') ||
+    frameworks.has('pytorch-cuda') ||
+    frameworks.has('pytorch-mps') ||
+    lowerTags.has('pytorch') ||
+    lowerTags.has('torch')
+  ) {
+    add('PyTorch');
+  }
+
+  return badges;
+}
+
+function formatGpuMemoryLabel(caps: DeviceCapabilities): string | null {
+  if (
+    typeof caps.unifiedMemoryMb === 'number' &&
+    Number.isFinite(caps.unifiedMemoryMb) &&
+    caps.unifiedMemoryMb > 0
+  ) {
+    if (caps.unifiedMemoryMb >= 1024) {
+      const gib = caps.unifiedMemoryMb / 1024;
+      const formatted = Number.isInteger(gib) ? String(gib) : gib.toFixed(1);
+      return `${formatted} GiB unified`;
+    }
+    return `${Math.round(caps.unifiedMemoryMb)} MiB unified`;
+  }
+  for (const tag of caps.tags ?? []) {
+    const match = /^vram[-_:]?(\d+(?:\.\d+)?)\s*(gb|gib|mb|mib)$/i.exec(tag.trim());
+    if (match) {
+      return `${match[1]} ${match[2].toUpperCase()} VRAM`;
+    }
+  }
+  return null;
+}
+
 function initialRadarOpen(): boolean {
   if (typeof window === 'undefined') {
     return true;
@@ -215,10 +373,10 @@ export function FleetPanel(props: FleetPanelProps) {
       ) {
         totalCores += worker.capabilities.cores;
       }
-      if (hasAnyGpu(worker.capabilities)) {
+      if (hasFleetAnyGpu(worker.capabilities)) {
         gpuNodes += 1;
       }
-      if (hasNativeGpu(worker.capabilities)) {
+      if (hasFleetNativeGpu(worker.capabilities)) {
         nativeGpuNodes += 1;
       }
       if (worker.capabilities.npu) {
@@ -540,6 +698,8 @@ export function FleetPanel(props: FleetPanelProps) {
                       const telBits = () => formatWorkerTelemetryBits(worker());
                       const goalLabel = () => formatWorkerGoalLabel(worker());
                       const batteryBadge = () => getBatteryBadge(worker());
+                      const acceleratorBadges = () => getHardwareAcceleratorBadges(caps());
+                      const gpuMemoryLabel = () => formatGpuMemoryLabel(caps());
 
                       return (
                         <tr
@@ -570,6 +730,17 @@ export function FleetPanel(props: FleetPanelProps) {
                                   This device
                                 </span>
                               </Show>
+                              <Show when={caps().workerVersion}>
+                                {(ver) => (
+                                  <span
+                                    class="inline-flex items-center rounded-md border border-border/80 bg-subtle/70 px-1.5 py-0.5 font-mono text-[10px] text-dim"
+                                    title={`Worker version: ${ver()}`}
+                                    data-testid="worker-version-badge"
+                                  >
+                                    {ver()}
+                                  </span>
+                                )}
+                              </Show>
                             </div>
                             <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-dim tabular-nums">
                               <span class="font-mono">{workerId.slice(0, 12)}</span>
@@ -594,22 +765,40 @@ export function FleetPanel(props: FleetPanelProps) {
                             <div class="flex flex-col gap-1">
                               <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                                 <Show
-                                  when={hasAnyGpu(caps())}
+                                  when={hasFleetAnyGpu(caps())}
                                   fallback={<span class="text-dim">No GPU</span>}
                                 >
                                   <span class="font-medium text-ink">
-                                    {formatGpuLabel(caps())}
+                                    {formatFleetGpuLabel(caps())}
                                   </span>
                                   <Show when={caps().webgpu && caps().shaderF16}>
                                     <span class="rounded border border-border bg-elevated px-1 py-px text-[10px] font-medium text-muted">
                                       FP16
                                     </span>
                                   </Show>
-                                  <Show when={hasNativeGpu(caps())}>
-                                    <span class="rounded border border-emerald-500/25 bg-emerald-500/[0.08] px-1.5 py-px text-[10px] font-medium text-emerald-300 light:text-emerald-700">
-                                      {getNativeGpuBackend(caps()) ?? 'Native GPU'}
+                                </Show>
+
+                                <For each={acceleratorBadges()}>
+                                  {(badge) => (
+                                    <span
+                                      class="rounded border border-emerald-500/25 bg-emerald-500/[0.08] px-1.5 py-px text-[10px] font-medium text-emerald-300 light:text-emerald-700"
+                                      data-testid="gpu-accelerator-badge"
+                                      data-accelerator={badge.toLowerCase()}
+                                    >
+                                      {badge}
                                     </span>
-                                  </Show>
+                                  )}
+                                </For>
+
+                                <Show when={gpuMemoryLabel()}>
+                                  {(memLabel) => (
+                                    <span
+                                      class="text-[11px] font-medium tabular-nums text-muted"
+                                      data-testid="gpu-memory-label"
+                                    >
+                                      {memLabel()}
+                                    </span>
+                                  )}
                                 </Show>
 
                                 <Show when={caps().npu}>
@@ -621,6 +810,17 @@ export function FleetPanel(props: FleetPanelProps) {
                                 <Show when={caps().gpuGflops}>
                                   <span class="text-[11px] font-medium tabular-nums text-muted">
                                     {formatGflops(caps().gpuGflops)}
+                                  </span>
+                                </Show>
+
+                                <Show when={caps().commandExec === true}>
+                                  <span
+                                    class="inline-flex shrink-0 items-center rounded-full border border-amber-500/35 bg-amber-500/[0.10] px-1.5 py-px text-[10px] font-medium text-amber-300 light:text-amber-700"
+                                    title="Trusted command/training execution enabled"
+                                    aria-label="Shell: Trusted command/training execution enabled"
+                                    data-testid="shell-trust-badge"
+                                  >
+                                    Shell
                                   </span>
                                 </Show>
 
@@ -788,8 +988,8 @@ export function FleetPanel(props: FleetPanelProps) {
                             <span class="font-mono text-[10px] text-dim">
                               {worker.id.slice(0, 12)}
                             </span>
-                            <Show when={hasAnyGpu(caps())}>
-                              <span class="text-[10px] text-dim">{formatGpuLabel(caps())}</span>
+                            <Show when={hasFleetAnyGpu(caps())}>
+                              <span class="text-[10px] text-dim">{formatFleetGpuLabel(caps())}</span>
                             </Show>
                           </div>
                           <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums text-dim">

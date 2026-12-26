@@ -319,6 +319,66 @@ function makeActivity(
   };
 }
 
+const MAX_WORKER_VERSION_LEN = 64;
+
+function normalizeUiVersionTag(raw: string): string {
+  const trimmed = raw.trim();
+  const prefixed = trimmed.startsWith('ui-') ? trimmed : `ui-${trimmed}`;
+  return prefixed.slice(0, MAX_WORKER_VERSION_LEN);
+}
+
+function extractBundleHashFromScriptSrc(src: string | null | undefined): string | null {
+  if (typeof src !== 'string' || src.trim().length === 0) {
+    return null;
+  }
+  const cleanPath = src.trim().split(/[?#]/)[0] ?? '';
+  const fileName = cleanPath.split('/').pop() ?? '';
+  const match = /-([A-Za-z0-9_-]{6,32})\.(?:m?js)$/i.exec(fileName);
+  return match?.[1] ? normalizeUiVersionTag(match[1]) : null;
+}
+
+/**
+ * Detects the active WebUI worker version from the loaded Vite module bundle hash
+ * (e.g. `/_ui/index-BI91gxr6.js` -> `ui-BI91gxr6`), falling back to
+ * `meta[name="tabgrid-build-version"]`, `coordinatorBuildVersion`, or `'ui-dev'`.
+ */
+export function detectUiWorkerVersion(coordinatorBuildVersion?: string): string {
+  try {
+    if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+      const uiScript = document.querySelector('script[type="module"][src*="/_ui/"]');
+      const uiHash = extractBundleHashFromScriptSrc(uiScript?.getAttribute('src'));
+      if (uiHash) {
+        return uiHash;
+      }
+
+      if (typeof document.querySelectorAll === 'function') {
+        const moduleScripts = document.querySelectorAll('script[type="module"][src]');
+        for (const script of moduleScripts) {
+          const hash = extractBundleHashFromScriptSrc(script.getAttribute('src'));
+          if (hash) {
+            return hash;
+          }
+        }
+      }
+
+      const metaContent = document
+        .querySelector('meta[name="tabgrid-build-version"]')
+        ?.getAttribute('content');
+      if (typeof metaContent === 'string' && metaContent.trim().length > 0) {
+        return normalizeUiVersionTag(metaContent);
+      }
+    }
+  } catch {
+    // Ignore DOM access errors in non-browser environments.
+  }
+
+  if (typeof coordinatorBuildVersion === 'string' && coordinatorBuildVersion.trim().length > 0) {
+    return normalizeUiVersionTag(coordinatorBuildVersion);
+  }
+
+  return 'ui-dev';
+}
+
 export interface GridStoreOptions {
   initialCoordinatorUrl?: string;
   initialCapabilities?: DeviceCapabilities | null;
@@ -1617,6 +1677,16 @@ export function createGridStore(options: GridStoreOptions = {}) {
       wakeLock: nodeWakeLock,
       runBenchmarkOnProbe: true,
       externalEvents: true,
+      probeFn: async (probeOpts) => {
+        const probed = await probeCapabilities({
+          tags: parseTagsInput(tagsInput()),
+          runBenchmark: probeOpts?.runBenchmark ?? true
+        });
+        return {
+          ...probed,
+          workerVersion: detectUiWorkerVersion(knownBuildVersion)
+        };
+      },
       onWakeLockChange: (state: { active: boolean; needsGesture: boolean }) => {
         if (!disposed && (instance === node || (node === null && instance === drainingNode))) {
           setWakeLockActive(state.active);
@@ -1706,10 +1776,13 @@ export function createGridStore(options: GridStoreOptions = {}) {
     try {
       const probed = node
         ? await node.refreshCapabilities(runBenchmark)
-        : await probeCapabilities({
-            tags: parseTagsInput(tagsInput()),
-            runBenchmark
-          });
+        : {
+            ...(await probeCapabilities({
+              tags: parseTagsInput(tagsInput()),
+              runBenchmark
+            })),
+            workerVersion: detectUiWorkerVersion(knownBuildVersion)
+          };
       if (disposed) {
         return;
       }

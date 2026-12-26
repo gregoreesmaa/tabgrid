@@ -687,6 +687,67 @@ function heartbeatIntervalFor(leaseDurationMs: number): number {
   return Math.min(candidate, Math.max(1, Math.floor(safeLease / 2)));
 }
 
+const NATIVE_GPU_TASK_TAGS = new Set([
+  'cuda',
+  'mps',
+  'mlx',
+  'metal',
+  'rocm',
+  'directml'
+]);
+
+export function isCoordinatorGpuTask(task: {
+  executor?: ExecutorKind;
+  requirements?: TaskRequirements;
+}): boolean {
+  if (isGpuTask(task)) {
+    return true;
+  }
+  const req = task.requirements;
+  if (!req) {
+    return false;
+  }
+  if (req.requireNativeGpu === true) {
+    return true;
+  }
+  if (req.tags && req.tags.length > 0) {
+    for (const tag of req.tags) {
+      if (NATIVE_GPU_TASK_TAGS.has(tag.trim().toLowerCase())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function scoreCoordinatorWorkerFit(
+  caps: DeviceCapabilities,
+  req: TaskRequirements | undefined,
+  workerTagsSet: ReadonlySet<string>
+): number {
+  if (req?.requireCommand === true && caps.commandExec !== true) {
+    return -1;
+  }
+  if (
+    req?.requireNativeGpu === true &&
+    (caps.nativeGpuBackends?.length ?? 0) === 0
+  ) {
+    return -1;
+  }
+  const baseScore = scoreWorkerFit(caps, req, workerTagsSet);
+  if (baseScore < 0) {
+    return -1;
+  }
+  let bonus = 0;
+  if (req?.requireCommand === true && caps.commandExec === true) {
+    bonus += 25;
+  }
+  if (req?.requireNativeGpu === true && (caps.nativeGpuBackends?.length ?? 0) > 0) {
+    bonus += 25;
+  }
+  return baseScore + bonus;
+}
+
 /**
  * SQLite-backed storage and lease engine for the TabGrid coordinator.
  * All mutations execute inside IMMEDIATE SQLite transactions; events are
@@ -1903,8 +1964,9 @@ export class GridStore {
               ? (JSON.parse(preferred.requirements_json) as TaskRequirements)
               : undefined;
           if (
-            (allowGpu || !isGpuTask({ executor: preferred.executor, requirements })) &&
-            scoreWorkerFit(capabilities, requirements, workerTagsSet) >= 0
+            (allowGpu ||
+              !isCoordinatorGpuTask({ executor: preferred.executor, requirements })) &&
+            scoreCoordinatorWorkerFit(capabilities, requirements, workerTagsSet) >= 0
           ) {
             bestRow = preferred;
           }
@@ -1941,10 +2003,13 @@ export class GridStore {
               row.requirements_json !== null
                 ? (JSON.parse(row.requirements_json) as TaskRequirements)
                 : undefined;
-            if (!allowGpu && isGpuTask({ executor: row.executor, requirements })) {
+            if (
+              !allowGpu &&
+              isCoordinatorGpuTask({ executor: row.executor, requirements })
+            ) {
               score = -1;
             } else {
-              score = scoreWorkerFit(capabilities, requirements, workerTagsSet);
+              score = scoreCoordinatorWorkerFit(capabilities, requirements, workerTagsSet);
             }
             scoreCache.set(cacheKey, score);
           }

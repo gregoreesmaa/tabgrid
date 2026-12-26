@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  TABGRID_RESTART_EXIT_CODE,
   isGpuTask,
   matchesRequirements,
   scoreWorkerFit,
@@ -15,6 +16,7 @@ import {
   VALID_DIAGNOSTIC_CATEGORIES,
   type BootFailuresSummary,
   type ClusterSnapshot,
+  type CommandTaskPayload,
   type DeviceCapabilities,
   type DiagnosticCategory,
   type GridEvent,
@@ -23,7 +25,9 @@ import {
   type JobSpec,
   type MetricsSnapshot,
   type TaskCheckpoint,
+  type TaskKind,
   type TaskRecord,
+  type TaskRequirements,
   type WorkerRecord,
   type WorkerReloadRequest,
   type WorkerReloadResponse,
@@ -1158,5 +1162,198 @@ describe('isGpuTask', () => {
     expect(isGpuTask({ executor: 'js-module' })).toBe(false);
     expect(isGpuTask({ executor: 'wasm-kernel', requirements: { wasmSimd: true, tags: ['cpu-pool', 'python'] } })).toBe(false);
     expect(isGpuTask({ executor: 'builtin-demo', requirements: { minCores: 4 } })).toBe(false);
+  });
+});
+
+describe('native ML/CLI protocol extensions and command tasks', () => {
+  it('exports TABGRID_RESTART_EXIT_CODE === 75 and TaskKind including command', () => {
+    expect(TABGRID_RESTART_EXIT_CODE).toBe(75);
+    const kind: TaskKind = 'command';
+    expect(kind).toBe('command');
+  });
+
+  it('validates DeviceCapabilities native ML and CLI fields while staying backwards compatible', () => {
+    const cliCaps: DeviceCapabilities = {
+      ...gpuWorker,
+      nativeGpuBackends: ['cuda', 'directml', 'cuda'],
+      mlFrameworks: ['pytorch', 'pytorch-cuda', 'onnxruntime', 'pytorch'],
+      unifiedMemoryMb: 16384,
+      commandExec: true
+    };
+    const res = validateCapabilities(cliCaps);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.nativeGpuBackends).toEqual(['cuda', 'directml']);
+      expect(res.value.mlFrameworks).toEqual(['pytorch', 'pytorch-cuda', 'onnxruntime']);
+      expect(res.value.unifiedMemoryMb).toBe(16384);
+      expect(res.value.commandExec).toBe(true);
+    }
+
+    const appleCaps = validateCapabilities({
+      ...cpuWorker,
+      platform: 'macos',
+      nativeGpuBackends: ['metal', 'mps', 'mlx'],
+      mlFrameworks: ['pytorch-mps', 'mlx'],
+      unifiedMemoryMb: 0,
+      commandExec: false
+    });
+    expect(appleCaps.ok).toBe(true);
+    if (appleCaps.ok) {
+      expect(appleCaps.value.nativeGpuBackends).toEqual(['metal', 'mps', 'mlx']);
+      expect(appleCaps.value.mlFrameworks).toEqual(['pytorch-mps', 'mlx']);
+      expect(appleCaps.value.unifiedMemoryMb).toBe(0);
+      expect(appleCaps.value.commandExec).toBe(false);
+    }
+
+    // Backwards compatibility: omitted optional fields stay undefined.
+    const legacyRes = validateCapabilities(cpuWorker);
+    expect(legacyRes.ok).toBe(true);
+    if (legacyRes.ok) {
+      expect(legacyRes.value.nativeGpuBackends).toBeUndefined();
+      expect(legacyRes.value.mlFrameworks).toBeUndefined();
+      expect(legacyRes.value.unifiedMemoryMb).toBeUndefined();
+      expect(legacyRes.value.commandExec).toBeUndefined();
+    }
+
+    // Reject malformed native ML/CLI fields.
+    expect(
+      validateCapabilities({ ...cpuWorker, nativeGpuBackends: 'cuda' }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({ ...cpuWorker, nativeGpuBackends: ['vulkan'] }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({ ...cpuWorker, nativeGpuBackends: [123] }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({ ...cpuWorker, mlFrameworks: 'pytorch' }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({ ...cpuWorker, mlFrameworks: ['tensorflow'] }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({ ...cpuWorker, unifiedMemoryMb: -1 }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({ ...cpuWorker, unifiedMemoryMb: Number.NaN }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({ ...cpuWorker, unifiedMemoryMb: '16384' }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({ ...cpuWorker, commandExec: 'true' }).ok
+    ).toBe(false);
+  });
+
+  it('validates requireCommand and requireNativeGpu on TaskRequirements', () => {
+    const reqs: TaskRequirements = {
+      requireCommand: true,
+      requireNativeGpu: true,
+      minCores: 8
+    };
+    const res = validateJobSpec({
+      name: 'native-train',
+      defaultRequirements: reqs,
+      tasks: [
+        {
+          executor: 'command',
+          payload: { command: 'python3', args: ['train.py'] },
+          requirements: { requireCommand: true, requireNativeGpu: false }
+        }
+      ]
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.defaultRequirements?.requireCommand).toBe(true);
+      expect(res.value.defaultRequirements?.requireNativeGpu).toBe(true);
+      expect(res.value.tasks[0]?.requirements?.requireCommand).toBe(true);
+      expect(res.value.tasks[0]?.requirements?.requireNativeGpu).toBe(false);
+    }
+
+    expect(
+      validateJobSpec({
+        name: 'bad-req-cmd',
+        defaultRequirements: { requireCommand: 'yes' },
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(false);
+    expect(
+      validateJobSpec({
+        name: 'bad-req-gpu',
+        tasks: [
+          {
+            executor: 'command',
+            payload: { command: 'echo' },
+            requirements: { requireNativeGpu: 1 }
+          }
+        ]
+      }).ok
+    ).toBe(false);
+  });
+
+  it('validates command task payloads in validateJobSpec', () => {
+    const fullPayload: CommandTaskPayload = {
+      command: 'python3',
+      args: ['-m', 'torch.distributed.run', '-m', 'train', ''],
+      cwd: '/workspace/train',
+      env: { CUDA_VISIBLE_DEVICES: '0', OMP_NUM_THREADS: '8' },
+      timeoutMs: 3_600_000,
+      metricPattern: 'loss=([0-9.]+)'
+    };
+
+    const fullJob = validateJobSpec({
+      name: 'cmd-full',
+      tasks: [
+        {
+          executor: 'command',
+          payload: fullPayload as unknown as Record<string, unknown>,
+          requirements: { requireCommand: true, requireNativeGpu: true }
+        }
+      ]
+    });
+    expect(fullJob.ok).toBe(true);
+
+    const minimalJob = validateJobSpec({
+      name: 'cmd-minimal',
+      tasks: [{ executor: 'command', payload: { command: 'nvidia-smi' } }]
+    });
+    expect(minimalJob.ok).toBe(true);
+
+    // Invalid command payloads.
+    const invalidPayloads: Array<Record<string, unknown>> = [
+      {},
+      { command: '' },
+      { command: '   ' },
+      { command: 123 },
+      { command: null },
+      { command: 'python3', args: '-m train' },
+      { command: 'python3', args: ['--epochs', 10] },
+      { command: 'python3', cwd: '' },
+      { command: 'python3', cwd: '   ' },
+      { command: 'python3', cwd: 42 },
+      { command: 'python3', env: [] },
+      { command: 'python3', env: { THREADS: 4 } },
+      {
+        command: 'python3',
+        env: JSON.parse('{"__proto__": "bad"}') as Record<string, unknown>
+      },
+      { command: 'python3', timeoutMs: 0 },
+      { command: 'python3', timeoutMs: -500 },
+      { command: 'python3', timeoutMs: Number.NaN },
+      { command: 'python3', timeoutMs: Number.POSITIVE_INFINITY },
+      { command: 'python3', timeoutMs: '5000' },
+      { command: 'python3', metricPattern: '' },
+      { command: 'python3', metricPattern: '   ' },
+      { command: 'python3', metricPattern: 99 }
+    ];
+
+    for (const badPayload of invalidPayloads) {
+      expect(
+        validateJobSpec({
+          name: 'cmd-bad',
+          tasks: [{ executor: 'command', payload: badPayload }]
+        }).ok
+      ).toBe(false);
+    }
   });
 });

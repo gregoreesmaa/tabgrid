@@ -4,12 +4,38 @@
  * browser tabs using WebGPU, WebAssembly, JavaScript, and OPFS caching.
  */
 
+/**
+ * Exit code returned by CLI workers when requesting an automatic wrapper restart
+ * (e.g. after self-update or environment reload). Shared between `node_worker.ts`,
+ * `/join.sh`, and `/join.ps1`.
+ */
+export const TABGRID_RESTART_EXIT_CODE = 75;
+
 export type ExecutorKind =
   | 'js-module'
   | 'wasm-kernel'
   | 'webgpu-compute'
   | 'onnx-runtime'
-  | 'builtin-demo';
+  | 'builtin-demo'
+  | 'command';
+
+/** Alias for `ExecutorKind` representing supported task execution backends. */
+export type TaskKind = ExecutorKind;
+
+export type NativeGpuBackend =
+  | 'cuda'
+  | 'metal'
+  | 'mps'
+  | 'mlx'
+  | 'rocm'
+  | 'directml';
+
+export type MlFramework =
+  | 'pytorch'
+  | 'pytorch-cuda'
+  | 'pytorch-mps'
+  | 'mlx'
+  | 'onnxruntime';
 
 export type TaskStatus =
   | 'pending'
@@ -124,6 +150,16 @@ export interface DeviceCapabilities {
   cpuGflops?: number;
   /** Measured WebGPU compute throughput in GFLOPS (from startup micro-benchmark). */
   gpuGflops?: number;
+  /** Native GPU acceleration backends detected by CLI/native workers. */
+  nativeGpuBackends?: NativeGpuBackend[];
+  /** Native ML frameworks installed and usable on CLI/native workers. */
+  mlFrameworks?: MlFramework[];
+  /** Shared/unified memory capacity in MiB (e.g. Apple Silicon unified memory). */
+  unifiedMemoryMb?: number;
+  /** True when the worker explicitly opts in to trusted `'command'` task execution. */
+  commandExec?: boolean;
+  /** Worker code or bundle version identifier (e.g. "cli-a1b2c3d4" or "ui-BI91gxr6"). */
+  workerVersion?: string;
   /** Arbitrary user- or runtime-assigned capability tags. */
   tags: string[];
 }
@@ -133,6 +169,8 @@ export interface TaskRequirements {
   shaderF16?: boolean;
   wasmSimd?: boolean;
   npu?: boolean;
+  requireCommand?: boolean;
+  requireNativeGpu?: boolean;
   minCores?: number;
   minMemoryGb?: number;
   minBufferBytes?: number;
@@ -140,6 +178,46 @@ export interface TaskRequirements {
   minCpuGflops?: number;
   minGpuGflops?: number;
   tags?: string[];
+}
+
+export interface CommandTaskPayload {
+  command: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  timeoutMs?: number;
+  metricPattern?: string;
+  verifyOutputs?: string[];
+  requestedBackend?: string;
+}
+
+export interface CommandOutputFileHash {
+  path: string;
+  resolvedPath: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface CommandProvenance {
+  command: string;
+  args: string[];
+  cwd: string;
+  hostname: string;
+  platform: string;
+  arch: string;
+  exitCode: number | null;
+  signal: string | null;
+  timedOut: boolean;
+  aborted: boolean;
+  durationMs: number;
+  stdoutSha256: string;
+  stderrSha256: string;
+  gpuBackends: NativeGpuBackend[];
+  gpuRenderer: string;
+  requestedBackend: string | null;
+  gitCommit: string | null;
+  gitDirty: boolean | null;
+  outputFileHashes: CommandOutputFileHash[];
 }
 
 export interface AssetRef {

@@ -1,0 +1,326 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { DeviceCapabilities, WorkerRecord } from '@tabgrid/protocol';
+import { FleetPanel } from '../src/components/FleetPanel';
+import {
+  TerminalJoinCard,
+  buildTerminalJoinCommand
+} from '../src/components/TerminalJoinCard';
+import { detectUiWorkerVersion } from '../src/state/gridStore';
+
+afterEach(() => {
+  cleanup();
+});
+
+function makeCaps(overrides: Partial<DeviceCapabilities> = {}): DeviceCapabilities {
+  return {
+    webgpu: false,
+    shaderF16: false,
+    maxBufferSize: 0,
+    wasmSimd: true,
+    cores: 12,
+    memoryGb: 32,
+    opfs: false,
+    wakeLock: false,
+    platform: 'macos',
+    gpuVendor: '',
+    gpuRenderer: '',
+    npu: false,
+    cpuGflops: 90,
+    gpuGflops: 0,
+    tags: [],
+    ...overrides
+  };
+}
+
+function makeWorker(
+  id: string,
+  name: string,
+  capsOverrides: Partial<DeviceCapabilities> = {}
+): WorkerRecord {
+  const now = Date.now();
+  return {
+    id,
+    name,
+    status: 'online',
+    capabilities: makeCaps(capsOverrides),
+    completedTasks: 10,
+    failedTasks: 0,
+    lastHeartbeatAt: now - 2_000,
+    connectedAt: now - 60_000
+  };
+}
+
+describe('FleetPanel native GPU accelerators & Shell trust boundary', () => {
+  it('renders Apple Silicon CLI node with MPS/MLX/PyTorch badges, unified memory, GPU Nodes KPI, and no Shell badge', () => {
+    const appleNode = makeWorker('wrk-apple-m3', 'MacBook-M3-Pro', {
+      webgpu: false,
+      platform: 'macos',
+      gpuVendor: 'apple',
+      gpuRenderer: 'Apple M3 Pro',
+      nativeGpuBackends: ['metal', 'mps', 'mlx'],
+      mlFrameworks: ['mlx', 'pytorch-mps'],
+      unifiedMemoryMb: 36864,
+      commandExec: false,
+      gpuGflops: 4200
+    });
+
+    const { container } = render(() => (
+      <FleetPanel workers={[appleNode]} localWorkerId={null} connected={true} />
+    ));
+
+    const summary = container.querySelector('.fleet-summary') as HTMLElement;
+    const gpuNodesLabel = within(summary).getByText('GPU Nodes');
+    expect(gpuNodesLabel).toBeInTheDocument();
+    expect(within(gpuNodesLabel.parentElement as HTMLElement).getByText('1')).toBeInTheDocument();
+
+    const row = container.querySelector('tr[data-worker-id="wrk-apple-m3"]') as HTMLElement;
+    expect(row).toBeInTheDocument();
+    expect(within(row).getByText('Apple M3 Pro')).toBeInTheDocument();
+    expect(within(row).getByText('MPS')).toBeInTheDocument();
+    expect(within(row).getByText('MLX')).toBeInTheDocument();
+    expect(within(row).getByText('PyTorch')).toBeInTheDocument();
+    expect(within(row).getByText('36 GiB unified')).toBeInTheDocument();
+    expect(within(row).queryByText('No GPU')).not.toBeInTheDocument();
+    expect(within(row).queryByTestId('shell-trust-badge')).not.toBeInTheDocument();
+    expect(within(row).queryByText('Shell')).not.toBeInTheDocument();
+  });
+
+  it('recognizes Apple/ROCm/DirectML native GPU nodes even when gpuRenderer is empty', () => {
+    const appleNoRenderer = makeWorker('wrk-apple-headless', 'Mac-Studio-CLI', {
+      webgpu: false,
+      platform: 'macos',
+      gpuVendor: 'apple',
+      gpuRenderer: '',
+      nativeGpuBackends: ['metal', 'mps', 'mlx'],
+      unifiedMemoryMb: 24576,
+      commandExec: false
+    });
+    const rocmNode = makeWorker('wrk-rocm', 'AMD-ROCm-Box', {
+      webgpu: false,
+      platform: 'linux',
+      gpuVendor: 'amd',
+      gpuRenderer: '',
+      nativeGpuBackends: ['rocm']
+    });
+    const directMlNode = makeWorker('wrk-dml', 'Win-DirectML-Box', {
+      webgpu: false,
+      platform: 'windows',
+      gpuVendor: 'amd',
+      gpuRenderer: '',
+      nativeGpuBackends: ['directml']
+    });
+
+    const { container } = render(() => (
+      <FleetPanel
+        workers={[appleNoRenderer, rocmNode, directMlNode]}
+        localWorkerId={null}
+        connected={true}
+      />
+    ));
+
+    const summary = container.querySelector('.fleet-summary') as HTMLElement;
+    const gpuNodesLabel = within(summary).getByText('GPU Nodes');
+    expect(gpuNodesLabel).toBeInTheDocument();
+    expect(within(gpuNodesLabel.parentElement as HTMLElement).getByText('3')).toBeInTheDocument();
+
+    const appleRow = container.querySelector(
+      'tr[data-worker-id="wrk-apple-headless"]'
+    ) as HTMLElement;
+    expect(within(appleRow).getByText('Apple Silicon GPU')).toBeInTheDocument();
+    expect(within(appleRow).getByText('MPS')).toBeInTheDocument();
+    expect(within(appleRow).getByText('MLX')).toBeInTheDocument();
+    expect(within(appleRow).getByText('24 GiB unified')).toBeInTheDocument();
+    expect(within(appleRow).queryByText('No GPU')).not.toBeInTheDocument();
+
+    const rocmRow = container.querySelector('tr[data-worker-id="wrk-rocm"]') as HTMLElement;
+    expect(within(rocmRow).getByText('ROCm')).toBeInTheDocument();
+    expect(within(rocmRow).queryByTestId('shell-trust-badge')).not.toBeInTheDocument();
+
+    const dmlRow = container.querySelector('tr[data-worker-id="wrk-dml"]') as HTMLElement;
+    expect(within(dmlRow).getByText('DirectML')).toBeInTheDocument();
+    expect(within(dmlRow).queryByTestId('shell-trust-badge')).not.toBeInTheDocument();
+  });
+
+  it('renders trusted CUDA node with both CUDA badge and distinct Shell badge tooltip', () => {
+    const trustedCudaNode = makeWorker('wrk-cuda-trusted', 'Train-4080S', {
+      webgpu: false,
+      platform: 'windows',
+      gpuVendor: 'nvidia',
+      gpuRenderer: 'NVIDIA GeForce RTX 4080 SUPER',
+      nativeGpuBackends: ['cuda'],
+      mlFrameworks: ['pytorch-cuda'],
+      commandExec: true,
+      gpuGflops: 52000,
+      tags: ['vram-16gb']
+    });
+
+    const { container } = render(() => (
+      <FleetPanel workers={[trustedCudaNode]} localWorkerId={null} connected={true} />
+    ));
+
+    const row = container.querySelector('tr[data-worker-id="wrk-cuda-trusted"]') as HTMLElement;
+    expect(row).toBeInTheDocument();
+    expect(within(row).getByText('NVIDIA GeForce RTX 4080 SUPER')).toBeInTheDocument();
+    expect(within(row).getByText('CUDA')).toBeInTheDocument();
+    expect(within(row).getByText('PyTorch')).toBeInTheDocument();
+    expect(within(row).getByText('16 GB VRAM')).toBeInTheDocument();
+
+    const shellBadge = within(row).getByTestId('shell-trust-badge');
+    expect(shellBadge).toHaveTextContent('Shell');
+    expect(shellBadge).toHaveAttribute('title', 'Trusted command/training execution enabled');
+  });
+
+  it('keeps GPU presence and Shell trust strictly independent on CPU-only trusted workers', () => {
+    const cpuTrusted = makeWorker('wrk-cpu-shell', 'CPU-Runner', {
+      webgpu: false,
+      platform: 'linux',
+      gpuVendor: '',
+      gpuRenderer: '',
+      commandExec: true
+    });
+
+    const { container } = render(() => (
+      <FleetPanel workers={[cpuTrusted]} localWorkerId={null} connected={true} />
+    ));
+
+    const summary = container.querySelector('.fleet-summary') as HTMLElement;
+    const gpuNodesLabel = within(summary).getByText('WebGPU Nodes');
+    expect(gpuNodesLabel).toBeInTheDocument();
+    expect(within(gpuNodesLabel.parentElement as HTMLElement).getByText('0')).toBeInTheDocument();
+
+    const row = container.querySelector('tr[data-worker-id="wrk-cpu-shell"]') as HTMLElement;
+    expect(within(row).getByText('No GPU')).toBeInTheDocument();
+    const shellBadge = within(row).getByTestId('shell-trust-badge');
+    expect(shellBadge).toHaveTextContent('Shell');
+    expect(shellBadge).toHaveAttribute('title', 'Trusted command/training execution enabled');
+  });
+});
+
+describe('TerminalJoinCard trusted command toggle & auto-update note', () => {
+  it('omits --allow-trusted-commands when toggle is OFF and appends it to POSIX & PowerShell when ON', () => {
+    render(() => <TerminalJoinCard coordinatorUrl="http://192.168.1.50:8765" />);
+
+    const toggle = screen.getByRole('checkbox', {
+      name: /Allow trusted training commands/i
+    }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(screen.getByText(/Personal trusted machines only/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/CLI join scripts automatically update and restart on coordinator reload/i)
+    ).toBeInTheDocument();
+
+    const group = screen.getByRole('group', { name: 'Terminal platform' });
+    const posixBtn = within(group).getByRole('button', { name: 'macOS / Linux' });
+    const psBtn = within(group).getByRole('button', { name: 'PowerShell' });
+    const code = screen.getByTestId('terminal-join-command');
+
+    // Ensure POSIX active initially and toggle OFF omits flag
+    fireEvent.click(posixBtn);
+    expect(code.textContent).toBe("curl -fsSL 'http://192.168.1.50:8765/join.sh' | sh");
+    expect(code.textContent).not.toContain('--allow-trusted-commands');
+
+    // Toggle OFF on PowerShell omits flag
+    fireEvent.click(psBtn);
+    expect(code.textContent).toBe("irm 'http://192.168.1.50:8765/join.ps1' | iex");
+    expect(code.textContent).not.toContain('--allow-trusted-commands');
+
+    // Toggle ON appends --allow-trusted-commands to PowerShell
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
+    expect(code.textContent).toContain('--allow-trusted-commands');
+    expect(code.textContent).toBe(
+      "& ([scriptblock]::Create((irm 'http://192.168.1.50:8765/join.ps1'))) --allow-trusted-commands"
+    );
+
+    // Switch to POSIX while ON -> appends --allow-trusted-commands
+    fireEvent.click(posixBtn);
+    expect(code.textContent).toBe(
+      "curl -fsSL 'http://192.168.1.50:8765/join.sh' | sh -s -- --allow-trusted-commands"
+    );
+
+    // Toggle back OFF -> removes --allow-trusted-commands
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(false);
+    expect(code.textContent).toBe("curl -fsSL 'http://192.168.1.50:8765/join.sh' | sh");
+  });
+
+  it('builds local HTTPS and Direct Node commands properly with allowTrustedCommands option', () => {
+    expect(
+      buildTerminalJoinCommand('posix', 'https://192.168.1.40:8443', {
+        allowTrustedCommands: true
+      })
+    ).toBe(
+      "curl -kfsSL 'https://192.168.1.40:8443/join.sh' | sh -s -- --allow-trusted-commands"
+    );
+
+    expect(
+      buildTerminalJoinCommand('powershell', 'https://192.168.1.40:8443', {
+        allowTrustedCommands: true
+      })
+    ).toBe(
+      "if($PSVersionTable.PSVersion.Major -ge 7){&([scriptblock]::Create((irm -SkipCertificateCheck 'https://192.168.1.40:8443/join.ps1'))) --allow-trusted-commands}else{$c=[Net.ServicePointManager]::ServerCertificateValidationCallback;try{[Net.ServicePointManager]::ServerCertificateValidationCallback={$true};&([scriptblock]::Create((irm 'https://192.168.1.40:8443/join.ps1'))) --allow-trusted-commands}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$c}}"
+    );
+
+    expect(
+      buildTerminalJoinCommand('node', 'https://grid.example.com', {
+        allowTrustedCommands: true
+      })
+    ).toBe(
+      "curl -fsSL 'https://grid.example.com/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs --allow-trusted-commands"
+    );
+  });
+});
+
+describe('Worker version badge & detectUiWorkerVersion', () => {
+  it('renders data-testid="worker-version-badge" with cli-deadbeef and ui-BI91gxr6 and omits it when absent', () => {
+    const cliNode = makeWorker('wrk-cli-ver', 'Workstation-CLI', {
+      workerVersion: 'cli-deadbeef'
+    });
+    const uiNode = makeWorker('wrk-ui-ver', 'Browser-Tab', {
+      webgpu: true,
+      platform: 'macos',
+      workerVersion: 'ui-BI91gxr6'
+    });
+    const legacyNode = makeWorker('wrk-legacy-ver', 'Legacy-Node');
+
+    const { container } = render(() => (
+      <FleetPanel
+        workers={[cliNode, uiNode, legacyNode]}
+        localWorkerId={null}
+        connected={true}
+      />
+    ));
+
+    const cliRow = container.querySelector('tr[data-worker-id="wrk-cli-ver"]') as HTMLElement;
+    expect(within(cliRow).getByTestId('worker-version-badge')).toHaveTextContent('cli-deadbeef');
+
+    const uiRow = container.querySelector('tr[data-worker-id="wrk-ui-ver"]') as HTMLElement;
+    expect(within(uiRow).getByTestId('worker-version-badge')).toHaveTextContent('ui-BI91gxr6');
+
+    const legacyRow = container.querySelector('tr[data-worker-id="wrk-legacy-ver"]') as HTMLElement;
+    expect(within(legacyRow).queryByTestId('worker-version-badge')).not.toBeInTheDocument();
+  });
+
+  it('detects bundle hash from /_ui/ module script, meta tag, coordinatorBuildVersion, and falls back to ui-dev', () => {
+    document.head.innerHTML = '';
+    expect(detectUiWorkerVersion()).toBe('ui-dev');
+    expect(detectUiWorkerVersion('0.1.0-abcdef12')).toBe('ui-0.1.0-abcdef12');
+
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'tabgrid-build-version');
+    meta.setAttribute('content', 'meta-build-99');
+    document.head.appendChild(meta);
+    expect(detectUiWorkerVersion('0.1.0-ignored')).toBe('ui-meta-build-99');
+
+    const script = document.createElement('script');
+    script.setAttribute('type', 'module');
+    script.setAttribute('src', '/_ui/index-BI91gxr6.js?_v=12345');
+    document.head.appendChild(script);
+    expect(detectUiWorkerVersion()).toBe('ui-BI91gxr6');
+
+    document.head.innerHTML = '';
+  });
+});

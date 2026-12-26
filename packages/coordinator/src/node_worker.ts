@@ -1,13 +1,20 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type {
-  DeviceCapabilities,
-  RunnerPerformanceTelemetry,
-  TaskCheckpoint,
-  TaskGoalTelemetry
+import { fileURLToPath } from 'node:url';
+import {
+  TABGRID_RESTART_EXIT_CODE,
+  type CommandOutputFileHash,
+  type CommandProvenance,
+  type DeviceCapabilities,
+  type MlFramework,
+  type NativeGpuBackend,
+  type RunnerPerformanceTelemetry,
+  type TaskCheckpoint,
+  type TaskGoalTelemetry
 } from '@tabgrid/protocol';
 import {
   benchmarkCpuGflops,
@@ -99,13 +106,26 @@ export interface NvidiaGpuInfo {
   driverVersion: string;
 }
 
+export interface AppleSiliconGpuInfo {
+  name: string;
+  unifiedMemoryMb: number;
+}
+
+export interface PythonMlStackInfo {
+  frameworks: MlFramework[];
+  hasMlx: boolean;
+}
+
 export interface ProbeNodeCapabilitiesOptions {
   tags?: string[];
   runBenchmark?: boolean;
   benchmarkMs?: number;
+  allowTrustedCommands?: boolean;
   loadWebGpu?: () => Promise<NodeWebGpuModule | null>;
   loadOnnxRuntime?: () => Promise<OnnxRuntimeNodeModule | null>;
   probeNvidiaGpu?: () => Promise<NvidiaGpuInfo | null>;
+  probeAppleSiliconGpu?: () => Promise<AppleSiliconGpuInfo | null>;
+  probePythonMlStack?: () => Promise<PythonMlStackInfo | null>;
 }
 
 /**
@@ -160,6 +180,190 @@ export function probeNvidiaGpu(): Promise<NvidiaGpuInfo | null> {
       resolve(null);
     }
   });
+}
+
+/**
+ * Parses macOS `sysctl -n machdep.cpu.brand_string`, `sysctl -n hw.memsize`, and
+ * optional `system_profiler SPDisplaysDataType` output into Apple Silicon GPU &
+ * unified memory info. Returns null on non-Apple-Silicon hosts.
+ */
+export function parseAppleSiliconInfo(
+  brandString: string,
+  memSizeRaw?: string,
+  systemProfilerOutput?: string
+): AppleSiliconGpuInfo | null {
+  const trimmedBrand = brandString.trim();
+  const profiler = systemProfilerOutput ?? '';
+
+  const profilerChipMatch =
+    /Chipset Model:\s*(Apple\s+M[^\r\n]+)/i.exec(profiler) ??
+    /\b(Apple\s+M\d+(?:\s+(?:Pro|Max|Ultra))?)\b/i.exec(profiler);
+  const brandMatch = /\b(Apple\s+M\d+(?:\s+(?:Pro|Max|Ultra))?)\b/i.exec(trimmedBrand);
+  const isGenericApple = /^apple\b/i.test(trimmedBrand);
+
+  const name = profilerChipMatch?.[1]?.trim() || brandMatch?.[1]?.trim() || (isGenericApple ? trimmedBrand : '');
+  if (!name) {
+    return null;
+  }
+
+  let unifiedMemoryMb = 0;
+  if (typeof memSizeRaw === 'string' && memSizeRaw.trim().length > 0) {
+    const memBytes = Number.parseFloat(memSizeRaw.trim());
+    if (Number.isFinite(memBytes) && memBytes > 0) {
+      unifiedMemoryMb = Math.round(memBytes / (1024 * 1024));
+    }
+  }
+  if (unifiedMemoryMb <= 0 && profiler) {
+    const memGbMatch = /Memory:\s*(\d+(?:\.\d+)?)\s*GB/i.exec(profiler);
+    if (memGbMatch) {
+      const gb = Number.parseFloat(memGbMatch[1]!);
+      if (Number.isFinite(gb) && gb > 0) {
+        unifiedMemoryMb = Math.round(gb * 1024);
+      }
+    }
+  }
+
+  return {
+    name,
+    unifiedMemoryMb
+  };
+}
+
+function execFileStdout(
+  file: string,
+  args: string[],
+  timeoutMs: number,
+  cwd?: string
+): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        file,
+        args,
+        { timeout: timeoutMs, windowsHide: true, ...(cwd !== undefined ? { cwd } : {}) },
+        (err, stdout) => {
+          if (err || typeof stdout !== 'string') {
+            resolve(null);
+            return;
+          }
+          resolve(stdout);
+        }
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Probes macOS Apple Silicon Metal/MPS GPU and Unified Memory via `sysctl`
+ * (with `system_profiler SPDisplaysDataType` fallback). Returns null cleanly on
+ * non-macOS or Intel Mac hosts.
+ */
+export async function probeAppleSiliconGpu(
+  platform: string = os.platform()
+): Promise<AppleSiliconGpuInfo | null> {
+  if (platform !== 'darwin') {
+    return null;
+  }
+  const [brandOut, memOut] = await Promise.all([
+    execFileStdout('sysctl', ['-n', 'machdep.cpu.brand_string'], 1_500),
+    execFileStdout('sysctl', ['-n', 'hw.memsize'], 1_500)
+  ]);
+
+  const brand = brandOut ?? '';
+  let profilerOut: string | undefined;
+  const hasBrandM = /\bApple\s+M\d/i.test(brand);
+  const isIntel = /\bintel\b/i.test(brand);
+  if (!hasBrandM && !isIntel) {
+    profilerOut = (await execFileStdout('system_profiler', ['SPDisplaysDataType'], 2_000)) ?? undefined;
+  }
+
+  const parsed = parseAppleSiliconInfo(brand, memOut ?? undefined, profilerOut);
+  if (!parsed) {
+    return null;
+  }
+  if (parsed.unifiedMemoryMb <= 0) {
+    const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+    if (Number.isFinite(totalMemMb) && totalMemMb > 0) {
+      return { ...parsed, unifiedMemoryMb: totalMemMb };
+    }
+  }
+  return parsed;
+}
+
+const VALID_PYTHON_ML_FRAMEWORKS: ReadonlySet<string> = new Set<MlFramework>([
+  'pytorch',
+  'pytorch-cuda',
+  'pytorch-mps',
+  'mlx'
+]);
+
+/**
+ * Parses stdout JSON from the Python ML stack probe into validated frameworks.
+ */
+export function parsePythonMlProbeOutput(output: string): PythonMlStackInfo {
+  const trimmed = output.trim();
+  if (!trimmed) {
+    return { frameworks: [], hasMlx: false };
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!Array.isArray(parsed)) {
+      return { frameworks: [], hasMlx: false };
+    }
+    const frameworks: MlFramework[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (typeof item === 'string' && VALID_PYTHON_ML_FRAMEWORKS.has(item) && !seen.has(item)) {
+        seen.add(item);
+        frameworks.push(item as MlFramework);
+      }
+    }
+    return {
+      frameworks,
+      hasMlx: seen.has('mlx')
+    };
+  } catch {
+    return { frameworks: [], hasMlx: false };
+  }
+}
+
+const PYTHON_ML_PROBE_SCRIPT = [
+  'import importlib.util, json',
+  'out = []',
+  "if importlib.util.find_spec('torch') is not None:",
+  '  try:',
+  '    import torch',
+  "    out.append('pytorch')",
+  "    if getattr(torch, 'cuda', None) and torch.cuda.is_available():",
+  "      out.append('pytorch-cuda')",
+  "    mps = getattr(getattr(torch, 'backends', None), 'mps', None)",
+  '    if mps and mps.is_available():',
+  "      out.append('pytorch-mps')",
+  '  except Exception:',
+  "    out.append('pytorch')",
+  "if importlib.util.find_spec('mlx') is not None:",
+  "  out.append('mlx')",
+  'print(json.dumps(out))'
+].join('\n');
+
+/**
+ * Fast non-blocking probe for Python ML frameworks (`torch` / `mlx`).
+ * Never throws or blocks longer than ~2s if Python is unavailable.
+ */
+export async function probePythonMlStack(): Promise<PythonMlStackInfo> {
+  const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+  for (const bin of candidates) {
+    const out = await execFileStdout(bin, ['-c', PYTHON_ML_PROBE_SCRIPT], 2_000);
+    if (out !== null) {
+      const parsed = parsePythonMlProbeOutput(out);
+      if (parsed.frameworks.length > 0 || out.trim().startsWith('[')) {
+        return parsed;
+      }
+    }
+  }
+  return { frameworks: [], hasMlx: false };
 }
 
 export interface HostBatteryReading {
@@ -338,6 +542,8 @@ export function resetHostBatteryCache(): void {
 export interface TerminalWorkerOptions {
   url: string;
   authToken?: string;
+  cfAccessClientId?: string;
+  cfAccessClientSecret?: string;
   name?: string;
   concurrency?: number;
   gpuConcurrency?: number;
@@ -345,6 +551,10 @@ export interface TerminalWorkerOptions {
   runBenchmark?: boolean;
   /** Allow js-module entrypoints from origins other than the coordinator (default false). */
   allowRemoteJsModules?: boolean;
+  /** Explicitly opt in to running trusted native `'command'` tasks (default false). */
+  allowTrustedCommands?: boolean;
+  /** Optional basename allowlist for `CommandExecutor` when trusted commands are enabled. */
+  allowedCommandPrefixes?: string[];
   json?: boolean;
   signal?: AbortSignal;
   stdout?: (s: string) => void;
@@ -362,8 +572,33 @@ export interface TerminalWorkerOptions {
   loadWebGpu?: () => Promise<NodeWebGpuModule | null>;
   /** Optional loader override for native ONNX Runtime (`onnxruntime-node`). */
   loadOnnxRuntime?: () => Promise<OnnxRuntimeNodeModule | null>;
+  /** Optional override for NVIDIA GPU probing in tests. */
+  probeNvidiaGpu?: () => Promise<NvidiaGpuInfo | null>;
+  /** Optional override for Apple Silicon GPU probing in tests. */
+  probeAppleSiliconGpu?: () => Promise<AppleSiliconGpuInfo | null>;
+  /** Optional override for Python ML stack probing in tests. */
+  probePythonMlStack?: () => Promise<PythonMlStackInfo | null>;
   /** Optional battery sampler override for tests. */
   readBattery?: () => Promise<HostBatteryReading | undefined>;
+}
+
+export interface CloudflareAccessCredentials {
+  clientId?: string;
+  clientSecret?: string;
+}
+
+function resolveCloudflareAccessCredentials(
+  clientId?: string,
+  clientSecret?: string
+): CloudflareAccessCredentials {
+  const rawId = clientId ?? process.env.CF_ACCESS_CLIENT_ID;
+  const rawSecret = clientSecret ?? process.env.CF_ACCESS_CLIENT_SECRET;
+  const trimmedId = rawId?.trim();
+  const trimmedSecret = rawSecret?.trim();
+  return {
+    ...(trimmedId ? { clientId: trimmedId } : {}),
+    ...(trimmedSecret ? { clientSecret: trimmedSecret } : {})
+  };
 }
 
 export interface CliDiagnosticReport {
@@ -386,7 +621,8 @@ export function reportCliDiagnostic(
   coordinatorUrl: string,
   report: CliDiagnosticReport,
   fetchImpl: typeof fetch = globalThis.fetch,
-  authToken?: string
+  authToken?: string,
+  cfAccess?: CloudflareAccessCredentials
 ): Promise<boolean> {
   const base = coordinatorUrl.trim().replace(/\/+$/, '');
   if (!base || typeof fetchImpl !== 'function') {
@@ -409,6 +645,13 @@ export function reportCliDiagnostic(
   const trimmedToken = authToken?.trim();
   if (trimmedToken) {
     headers.Authorization = `Bearer ${trimmedToken}`;
+  }
+  const cf = resolveCloudflareAccessCredentials(cfAccess?.clientId, cfAccess?.clientSecret);
+  if (cf.clientId) {
+    headers['CF-Access-Client-Id'] = cf.clientId;
+  }
+  if (cf.clientSecret) {
+    headers['CF-Access-Client-Secret'] = cf.clientSecret;
   }
 
   return Promise.resolve()
@@ -628,15 +871,23 @@ export function formatCapabilityBanner(opts: {
       : 'none';
   const npuDesc = caps.npu ? caps.npuBackend || 'yes' : 'false';
   const tagsLabel = caps.tags.length > 0 ? caps.tags.join(', ') : '(none)';
+  const nativeBackends = caps.nativeGpuBackends?.length
+    ? caps.nativeGpuBackends.join(', ')
+    : 'none';
+  const mlStack = caps.mlFrameworks?.length ? caps.mlFrameworks.join(', ') : 'none';
+  const unifiedMemSuffix =
+    caps.unifiedMemoryMb && caps.unifiedMemoryMb > 0
+      ? ` | unified=${caps.unifiedMemoryMb}MB`
+      : '';
   return [
     'TabGrid Terminal Worker Subscribed',
     `  Coordinator : ${url}`,
-    `  Worker      : ${workerName} (${workerId})`,
+    `  Worker      : ${workerName} (${workerId})${caps.workerVersion ? ` [${caps.workerVersion}]` : ''}`,
     `  Platform    : ${caps.platform} (${os.arch()})`,
-    `  CPU / RAM   : ${caps.cores} core(s) | ${caps.memoryGb} GB RAM | ${cpuPerf}`,
-    `  GPU / NPU   : ${gpuDesc} | npu=${npuDesc}`,
+    `  CPU / RAM   : ${caps.cores} core(s) | ${caps.memoryGb} GB RAM${unifiedMemSuffix} | ${cpuPerf}`,
+    `  GPU / NPU   : ${gpuDesc} | npu=${npuDesc} | native=${nativeBackends} | ml=${mlStack}`,
     `  Disk        : ${disk}`,
-    `  Features    : wasmSimd=${caps.wasmSimd} webgpu=${caps.webgpu} shaderF16=${caps.shaderF16} npu=${Boolean(caps.npu)} opfs=false wakeLock=false`,
+    `  Features    : wasmSimd=${caps.wasmSimd} webgpu=${caps.webgpu} shaderF16=${caps.shaderF16} npu=${Boolean(caps.npu)} commandExec=${Boolean(caps.commandExec)} opfs=false wakeLock=false`,
     `  Concurrency : ${concurrency}${gpuConcurrencySuffix}`,
     `  Tags        : ${tagsLabel}`,
     'Listening for tasks. Press Ctrl+C to drain and stop.'
@@ -700,13 +951,11 @@ function mapProviderToBackendLabel(provider: string): string {
 export function detectOnnxExecutionProviders(
   ort: OnnxRuntimeNodeModule,
   platform: string = os.platform(),
-  arch: string = os.arch()
+  _arch: string = os.arch()
 ): { providers: string[]; primaryBackend: string } {
   const candidates: string[] =
     platform === 'darwin'
-      ? arch === 'arm64'
-        ? ['coreml', 'cpu']
-        : ['cpu']
+      ? ['coreml', 'cpu']
       : platform === 'win32'
         ? ['cuda', 'dml', 'cpu']
         : platform === 'linux'
@@ -1098,6 +1347,651 @@ export class OnnxRuntimeNodeExecutor implements TaskExecutor {
   }
 }
 
+const DEFAULT_COMMAND_TAIL_BYTES = 16_384;
+const DEFAULT_SIGKILL_GRACE_MS = 3_000;
+const FORBIDDEN_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const BLOCKED_ENV_OVERRIDES = new Set([
+  'LD_PRELOAD',
+  'DYLD_INSERT_LIBRARIES',
+  'NODE_OPTIONS'
+]);
+
+function sha256File(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.once('error', reject);
+    stream.once('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+async function hashVerifiedOutputs(
+  verifyOutputs: readonly string[],
+  cwd: string
+): Promise<CommandOutputFileHash[]> {
+  const results: CommandOutputFileHash[] = [];
+  for (const rawPath of verifyOutputs) {
+    const resolvedPath = path.resolve(cwd, rawPath);
+    let stats: fs.Stats;
+    try {
+      stats = await fs.promises.stat(resolvedPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      throw new Error(
+        `Declared output file missing or unreadable (${code ?? 'error'}): ${rawPath}`
+      );
+    }
+    if (!stats.isFile()) {
+      throw new Error(`Declared output path is not a regular file: ${rawPath}`);
+    }
+    if (stats.size <= 0) {
+      throw new Error(`Declared output file is empty (0 bytes): ${rawPath}`);
+    }
+    const sha256 = await sha256File(resolvedPath);
+    results.push({
+      path: rawPath,
+      resolvedPath,
+      sha256,
+      sizeBytes: stats.size
+    });
+  }
+  return results;
+}
+
+async function probeGitProvenance(
+  cwd: string
+): Promise<{ gitCommit: string | null; gitDirty: boolean | null }> {
+  const [commitOut, statusOut] = await Promise.all([
+    execFileStdout('git', ['rev-parse', '--short', 'HEAD'], 1_000, cwd),
+    execFileStdout('git', ['status', '--porcelain'], 1_000, cwd)
+  ]);
+  const gitCommit =
+    commitOut !== null && commitOut.trim().length > 0 ? commitOut.trim() : null;
+  if (gitCommit === null) {
+    return { gitCommit: null, gitDirty: null };
+  }
+  const gitDirty = statusOut !== null ? statusOut.trim().length > 0 : null;
+  return { gitCommit, gitDirty };
+}
+
+export interface CommandMetricsParseResult {
+  progress?: number;
+  step?: number;
+  totalSteps?: number;
+  metrics: Record<string, number>;
+}
+
+function clampUnitInterval(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(1, value));
+}
+
+/**
+ * Parses standard training progress and metric tokens from a single stdout/stderr line.
+ * Supports `step=X/Y` / `step X/Y`, `loss=...`, `lr=...`, `progress=...`, and an
+ * optional custom `metricPattern` regex string.
+ */
+export function parseCommandMetricsLine(
+  line: string,
+  customPattern?: string
+): CommandMetricsParseResult {
+  const metrics: Record<string, number> = {};
+  let progress: number | undefined;
+  let step: number | undefined;
+  let totalSteps: number | undefined;
+
+  const stepMatch = /\bstep\s*[=:]?\s*(\d+)\s*\/\s*(\d+)\b/i.exec(line);
+  if (stepMatch) {
+    const parsedStep = Number.parseInt(stepMatch[1]!, 10);
+    const parsedTotal = Number.parseInt(stepMatch[2]!, 10);
+    if (Number.isFinite(parsedStep) && Number.isFinite(parsedTotal) && parsedTotal > 0) {
+      step = parsedStep;
+      totalSteps = parsedTotal;
+      metrics.step = parsedStep;
+      metrics.totalSteps = parsedTotal;
+      progress = clampUnitInterval(parsedStep / parsedTotal);
+    }
+  }
+
+  const progMatch = /\bprogress\s*[=:]\s*([+-]?\d+(?:\.\d+)?)(%?)/i.exec(line);
+  if (progMatch) {
+    const rawVal = Number.parseFloat(progMatch[1]!);
+    if (Number.isFinite(rawVal)) {
+      const normalized = progMatch[2] === '%' ? rawVal / 100 : rawVal;
+      progress = clampUnitInterval(normalized);
+      metrics.progress = progress;
+    }
+  }
+
+  const lossMatch = /\bloss\s*[=:]\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/i.exec(line);
+  if (lossMatch) {
+    const lossVal = Number.parseFloat(lossMatch[1]!);
+    if (Number.isFinite(lossVal)) {
+      metrics.loss = lossVal;
+    }
+  }
+
+  const lrMatch = /\blr\s*[=:]\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/i.exec(line);
+  if (lrMatch) {
+    const lrVal = Number.parseFloat(lrMatch[1]!);
+    if (Number.isFinite(lrVal)) {
+      metrics.lr = lrVal;
+    }
+  }
+
+  if (customPattern && customPattern.trim().length > 0) {
+    const regex = new RegExp(customPattern, 'i');
+    const match = regex.exec(line);
+    if (match) {
+      if (match.groups) {
+        for (const [k, raw] of Object.entries(match.groups)) {
+          if (FORBIDDEN_ENV_KEYS.has(k) || typeof raw !== 'string') {
+            continue;
+          }
+          const num = Number.parseFloat(raw);
+          if (!Number.isFinite(num)) {
+            continue;
+          }
+          metrics[k] = num;
+          if (k === 'progress') {
+            progress = clampUnitInterval(num);
+          } else if (k === 'step') {
+            step = num;
+          } else if (k === 'total' || k === 'totalSteps') {
+            totalSteps = num;
+          }
+        }
+        if (
+          progress === undefined &&
+          step !== undefined &&
+          totalSteps !== undefined &&
+          totalSteps > 0
+        ) {
+          progress = clampUnitInterval(step / totalSteps);
+        }
+      } else if (match[1] !== undefined) {
+        const first = Number.parseFloat(match[1]);
+        const second = match[2] !== undefined ? Number.parseFloat(match[2]) : Number.NaN;
+        if (Number.isFinite(first) && Number.isFinite(second) && second > 0) {
+          step = first;
+          totalSteps = second;
+          metrics.step = first;
+          metrics.totalSteps = second;
+          if (progress === undefined) {
+            progress = clampUnitInterval(first / second);
+          }
+        } else if (Number.isFinite(first)) {
+          metrics.value = first;
+          if (progress === undefined && first >= 0 && first <= 1) {
+            progress = first;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    ...(progress !== undefined ? { progress } : {}),
+    ...(step !== undefined ? { step } : {}),
+    ...(totalSteps !== undefined ? { totalSteps } : {}),
+    metrics
+  };
+}
+
+function appendBoundedTail(current: string, chunk: string, maxChars: number): string {
+  const combined = current + chunk;
+  if (combined.length <= maxChars) {
+    return combined;
+  }
+  return combined.slice(combined.length - maxChars);
+}
+
+function matchesCommandAllowlist(command: string, allowlist: readonly string[]): boolean {
+  const base = path.win32.basename(command.trim());
+  if (!base) {
+    return false;
+  }
+  const lowerBase = base.toLowerCase();
+  const baseNoExe =
+    process.platform === 'win32' ? lowerBase.replace(/\.(exe|cmd|bat)$/i, '') : lowerBase;
+
+  for (const rawEntry of allowlist) {
+    const entry = rawEntry.trim();
+    if (!entry) {
+      continue;
+    }
+    if (entry === base) {
+      return true;
+    }
+    if (process.platform === 'win32') {
+      const lowerEntry = entry.toLowerCase();
+      const entryNoExe = lowerEntry.replace(/\.(exe|cmd|bat)$/i, '');
+      if (lowerEntry === lowerBase || entryNoExe === baseNoExe) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface CommandExecutorOptions {
+  /** Must be explicitly true to allow executing native OS commands (default false). */
+  enabled?: boolean;
+  /** Optional basename allowlist for permitted executables. */
+  allowedCommandPrefixes?: string[];
+  /** Maximum characters retained in stdoutTail/stderrTail (default 16384). */
+  maxOutputTailBytes?: number;
+  /** Delay before escalating SIGTERM to SIGKILL on abort/timeout (default 3000ms). */
+  sigkillGraceMs?: number;
+}
+
+export interface CommandExecutionResult {
+  exitCode: number;
+  stdoutTail: string;
+  stderrTail: string;
+  durationMs: number;
+  lastMetrics: Record<string, number>;
+  provenance: CommandProvenance;
+}
+
+/**
+ * Trusted native OS command executor for `'command'` tasks.
+ * Disabled by default for public safety unless explicitly opted in.
+ */
+export class CommandExecutor implements TaskExecutor {
+  readonly kind = 'command' as const;
+  private readonly enabled: boolean;
+  private readonly allowedCommandPrefixes?: string[];
+  private readonly maxOutputTailBytes: number;
+  private readonly sigkillGraceMs: number;
+
+  constructor(opts: CommandExecutorOptions = {}) {
+    this.enabled = opts.enabled === true;
+    this.allowedCommandPrefixes =
+      opts.allowedCommandPrefixes !== undefined
+        ? opts.allowedCommandPrefixes.map((p) => p.trim()).filter((p) => p.length > 0)
+        : undefined;
+    this.maxOutputTailBytes =
+      opts.maxOutputTailBytes !== undefined &&
+      Number.isFinite(opts.maxOutputTailBytes) &&
+      opts.maxOutputTailBytes > 0
+        ? Math.floor(opts.maxOutputTailBytes)
+        : DEFAULT_COMMAND_TAIL_BYTES;
+    this.sigkillGraceMs =
+      opts.sigkillGraceMs !== undefined &&
+      Number.isFinite(opts.sigkillGraceMs) &&
+      opts.sigkillGraceMs >= 0
+        ? Math.floor(opts.sigkillGraceMs)
+        : DEFAULT_SIGKILL_GRACE_MS;
+  }
+
+  async execute(ctx: ExecutorContext): Promise<CommandExecutionResult> {
+    if (!this.enabled) {
+      throw new Error(
+        'CommandExecutor is disabled by default; start worker with --allow-trusted-commands (or TABGRID_ALLOW_TRUSTED_COMMANDS=1) to enable command execution'
+      );
+    }
+    throwIfAborted(ctx.signal);
+
+    const payload = ctx.task.payload ?? {};
+    if (typeof payload.command !== 'string' || payload.command.trim().length === 0) {
+      throw new Error('command payload requires a non-empty "command" string');
+    }
+    const command = payload.command.trim();
+
+    if (
+      this.allowedCommandPrefixes !== undefined &&
+      !matchesCommandAllowlist(command, this.allowedCommandPrefixes)
+    ) {
+      const cmdBase = path.win32.basename(command);
+      throw new Error(
+        `Command "${cmdBase}" is not permitted by allowedCommandPrefixes allowlist`
+      );
+    }
+
+    let args: string[] = [];
+    if (payload.args !== undefined) {
+      if (!Array.isArray(payload.args) || payload.args.some((a) => typeof a !== 'string')) {
+        throw new Error('command payload "args" must be an array of strings');
+      }
+      args = payload.args as string[];
+    }
+
+    const cwd =
+      typeof payload.cwd === 'string' && payload.cwd.trim().length > 0
+        ? payload.cwd.trim()
+        : undefined;
+    const effectiveCwd = cwd ?? process.cwd();
+
+    let env: NodeJS.ProcessEnv = { ...process.env };
+    if (payload.env !== undefined) {
+      if (typeof payload.env !== 'object' || payload.env === null || Array.isArray(payload.env)) {
+        throw new Error('command payload "env" must be an object of string values');
+      }
+      for (const [k, v] of Object.entries(payload.env as Record<string, unknown>)) {
+        if (FORBIDDEN_ENV_KEYS.has(k)) {
+          continue;
+        }
+        if (BLOCKED_ENV_OVERRIDES.has(k.toUpperCase())) {
+          throw new Error(`command payload env.${k} is blocked for security reasons`);
+        }
+        if (typeof v !== 'string') {
+          throw new Error(`command payload env.${k} must be a string`);
+        }
+        env[k] = v;
+      }
+    }
+
+    let verifyOutputs: string[] = [];
+    if (payload.verifyOutputs !== undefined) {
+      if (
+        !Array.isArray(payload.verifyOutputs) ||
+        payload.verifyOutputs.some((p) => typeof p !== 'string' || p.trim().length === 0)
+      ) {
+        throw new Error('command payload "verifyOutputs" must be an array of non-empty strings');
+      }
+      verifyOutputs = payload.verifyOutputs.map((p) => p.trim());
+    }
+
+    let requestedBackend: string | null = null;
+    if (payload.requestedBackend !== undefined && payload.requestedBackend !== null) {
+      if (typeof payload.requestedBackend !== 'string') {
+        throw new Error('command payload "requestedBackend" must be a string');
+      }
+      const trimmedBackend = payload.requestedBackend.trim();
+      requestedBackend = trimmedBackend.length > 0 ? trimmedBackend : null;
+    }
+
+    let payloadTimeoutMs: number | undefined;
+    if (payload.timeoutMs !== undefined) {
+      if (
+        typeof payload.timeoutMs !== 'number' ||
+        !Number.isFinite(payload.timeoutMs) ||
+        payload.timeoutMs <= 0
+      ) {
+        throw new Error('command payload "timeoutMs" must be a positive finite number');
+      }
+      payloadTimeoutMs = payload.timeoutMs;
+    }
+
+    let metricPattern: string | undefined;
+    if (payload.metricPattern !== undefined) {
+      if (typeof payload.metricPattern !== 'string' || payload.metricPattern.trim().length === 0) {
+        throw new Error('command payload "metricPattern" must be a non-empty string');
+      }
+      metricPattern = payload.metricPattern;
+      // Validate regex eagerly before spawning.
+      new RegExp(metricPattern, 'i');
+    }
+
+    const startedAt = Date.now();
+    const stdoutHash = createHash('sha256');
+    const stderrHash = createHash('sha256');
+    let stdoutTail = '';
+    let stderrTail = '';
+    let stdoutLineBuf = '';
+    let stderrLineBuf = '';
+    const lastMetrics: Record<string, number> = {};
+    let lastProgress = 0;
+
+    const handleLine = (line: string): void => {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        return;
+      }
+      const parsed = parseCommandMetricsLine(trimmed, metricPattern);
+      const metricEntries = Object.entries(parsed.metrics);
+      if (metricEntries.length === 0 && parsed.progress === undefined) {
+        return;
+      }
+      for (const [k, v] of metricEntries) {
+        lastMetrics[k] = v;
+      }
+      if (parsed.progress !== undefined) {
+        lastProgress = parsed.progress;
+      }
+      const summaryParts: string[] = [];
+      if (parsed.step !== undefined && parsed.totalSteps !== undefined) {
+        summaryParts.push(`step=${parsed.step}/${parsed.totalSteps}`);
+      }
+      if (lastMetrics.loss !== undefined) {
+        summaryParts.push(`loss=${lastMetrics.loss}`);
+      }
+      if (lastMetrics.lr !== undefined) {
+        summaryParts.push(`lr=${lastMetrics.lr}`);
+      }
+      const message =
+        summaryParts.length > 0 ? summaryParts.join(' ') : trimmed.slice(0, 200);
+      ctx.reportProgress(lastProgress, message);
+      if (
+        ctx.reportGoal &&
+        parsed.step !== undefined &&
+        parsed.totalSteps !== undefined &&
+        parsed.totalSteps > 0
+      ) {
+        ctx.reportGoal({
+          unitsDone: parsed.step,
+          unitsTotal: parsed.totalSteps,
+          unitLabel: 'steps',
+          progress: lastProgress,
+          message
+        });
+      }
+    };
+
+    const feedChunk = (chunkStr: string, isStderr: boolean): void => {
+      if (isStderr) {
+        stderrTail = appendBoundedTail(stderrTail, chunkStr, this.maxOutputTailBytes);
+        stderrLineBuf += chunkStr;
+        const lines = stderrLineBuf.split(/\r?\n/);
+        stderrLineBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          handleLine(line);
+        }
+      } else {
+        stdoutTail = appendBoundedTail(stdoutTail, chunkStr, this.maxOutputTailBytes);
+        stdoutLineBuf += chunkStr;
+        const lines = stdoutLineBuf.split(/\r?\n/);
+        stdoutLineBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          handleLine(line);
+        }
+      }
+    };
+
+    return await new Promise<CommandExecutionResult>((resolve, reject) => {
+      let settled = false;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      let terminationReason: Error | null = null;
+      let timedOut = false;
+      let aborted = false;
+
+      const child = spawn(command, args, {
+        ...(cwd !== undefined ? { cwd } : {}),
+        env,
+        shell: false,
+        windowsHide: true
+      });
+
+      const terminateChild = (err: Error): void => {
+        if (terminationReason) {
+          return;
+        }
+        terminationReason = err;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Process may have already exited.
+        }
+        if (killTimer === undefined) {
+          killTimer = setTimeout(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Ignore SIGKILL error if already dead.
+            }
+          }, this.sigkillGraceMs);
+          killTimer.unref?.();
+        }
+      };
+
+      const onAbort = (): void => {
+        aborted = true;
+        const err =
+          ctx.signal.reason instanceof Error
+            ? ctx.signal.reason
+            : new Error('Command execution aborted');
+        terminateChild(err);
+      };
+
+      const cleanup = (): void => {
+        ctx.signal.removeEventListener('abort', onAbort);
+        if (killTimer !== undefined) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
+        if (timeoutTimer !== undefined) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = undefined;
+        }
+      };
+
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+      if (ctx.signal.aborted) {
+        onAbort();
+      }
+
+      if (payloadTimeoutMs !== undefined) {
+        timeoutTimer = setTimeout(() => {
+          timedOut = true;
+          terminateChild(
+            new Error(`Command "${command}" timed out after ${payloadTimeoutMs}ms`)
+          );
+        }, Math.min(payloadTimeoutMs, 0x7fffffff));
+        timeoutTimer.unref?.();
+      }
+
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        stdoutHash.update(chunk);
+        feedChunk(typeof chunk === 'string' ? chunk : chunk.toString('utf8'), false);
+      });
+
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        stderrHash.update(chunk);
+        feedChunk(typeof chunk === 'string' ? chunk : chunk.toString('utf8'), true);
+      });
+
+      child.once('error', (err) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(terminationReason ?? err);
+      });
+
+      child.once('close', (code, signal) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+
+        if (stdoutLineBuf.length > 0) {
+          handleLine(stdoutLineBuf);
+          stdoutLineBuf = '';
+        }
+        if (stderrLineBuf.length > 0) {
+          handleLine(stderrLineBuf);
+          stderrLineBuf = '';
+        }
+
+        if (aborted || ctx.signal.aborted) {
+          reject(
+            terminationReason ??
+              (ctx.signal.reason instanceof Error
+                ? ctx.signal.reason
+                : new Error('Command execution aborted'))
+          );
+          return;
+        }
+
+        if (timedOut) {
+          reject(
+            terminationReason ??
+              new Error(`Command "${command}" timed out after ${payloadTimeoutMs}ms`)
+          );
+          return;
+        }
+
+        if (terminationReason) {
+          reject(terminationReason);
+          return;
+        }
+
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        if (code !== 0) {
+          const exitDesc = code !== null ? `code ${code}` : `signal ${signal ?? 'unknown'}`;
+          const tail = stderrTail.trim().slice(-300);
+          reject(
+            new Error(
+              `Command "${command}" exited with ${exitDesc}${tail ? `: ${tail}` : ''}`
+            )
+          );
+          return;
+        }
+
+        const stdoutSha256 = stdoutHash.digest('hex');
+        const stderrSha256 = stderrHash.digest('hex');
+
+        void (async () => {
+          try {
+            const outputFileHashes = await hashVerifiedOutputs(verifyOutputs, effectiveCwd);
+            throwIfAborted(ctx.signal);
+            const gitInfo = await probeGitProvenance(effectiveCwd);
+            throwIfAborted(ctx.signal);
+            const provenance: CommandProvenance = {
+              command,
+              args: [...args],
+              cwd: effectiveCwd,
+              hostname: os.hostname(),
+              platform: os.platform(),
+              arch: os.arch(),
+              exitCode: code,
+              signal: signal ?? null,
+              timedOut,
+              aborted,
+              durationMs,
+              stdoutSha256,
+              stderrSha256,
+              gpuBackends: [...(ctx.capabilities?.nativeGpuBackends ?? [])],
+              gpuRenderer: ctx.capabilities?.gpuRenderer ?? '',
+              requestedBackend,
+              gitCommit: gitInfo.gitCommit,
+              gitDirty: gitInfo.gitDirty,
+              outputFileHashes
+            };
+            resolve({
+              exitCode: 0,
+              stdoutTail,
+              stderrTail,
+              durationMs,
+              lastMetrics,
+              provenance
+            });
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        })();
+      });
+    });
+  }
+}
+
 export interface ProbedNativeBackends {
   gpu: GpuLike | null;
   ort: OnnxRuntimeNodeModule | null;
@@ -1106,8 +2000,8 @@ export interface ProbedNativeBackends {
 }
 
 /**
- * Probes native Node OS resources plus optional native `webgpu` (Dawn) and
- * `onnxruntime-node` backends asynchronously.
+ * Probes native Node OS resources plus optional native `webgpu` (Dawn),
+ * `onnxruntime-node`, NVIDIA CUDA, Apple Silicon Metal/MPS, and Python ML stacks.
  */
 export async function probeNodeCapabilitiesAsync(
   opts: ProbeNodeCapabilitiesOptions = {}
@@ -1220,17 +2114,67 @@ export async function probeNodeCapabilitiesAsync(
     npuBackend = '';
   }
 
-  let tags = base.tags;
-  try {
-    const nvidia = await (opts.probeNvidiaGpu ?? probeNvidiaGpu)();
-    if (nvidia) {
-      gpuVendor = gpuVendor || 'nvidia';
-      gpuRenderer = gpuRenderer || nvidia.name;
-      const vramGb = Math.max(1, Math.round(nvidia.vramMb / 1024));
-      tags = normalizeTags([...tags, 'nvidia', 'cuda', `vram-${vramGb}gb`]);
+  const nativeGpuBackends: NativeGpuBackend[] = [];
+  const addNativeGpuBackend = (backend: NativeGpuBackend): void => {
+    if (!nativeGpuBackends.includes(backend)) {
+      nativeGpuBackends.push(backend);
     }
-  } catch {
-    // Ignore nvidia-smi probe failures on non-NVIDIA hosts.
+  };
+  const mlFrameworks: MlFramework[] = [];
+  const addMlFramework = (fw: MlFramework): void => {
+    if (!mlFrameworks.includes(fw)) {
+      mlFrameworks.push(fw);
+    }
+  };
+  let unifiedMemoryMb: number | undefined;
+  let tags = base.tags;
+
+  const [nvidiaResult, appleResult, pythonMlResult] = await Promise.allSettled([
+    (opts.probeNvidiaGpu ?? probeNvidiaGpu)(),
+    (opts.probeAppleSiliconGpu ?? probeAppleSiliconGpu)(),
+    (opts.probePythonMlStack ?? probePythonMlStack)()
+  ]);
+
+  if (nvidiaResult.status === 'fulfilled' && nvidiaResult.value) {
+    const nvidia = nvidiaResult.value;
+    gpuVendor = gpuVendor || 'nvidia';
+    gpuRenderer = gpuRenderer || nvidia.name;
+    addNativeGpuBackend('cuda');
+    const vramGb = Math.max(1, Math.round(nvidia.vramMb / 1024));
+    tags = normalizeTags([...tags, 'nvidia', 'cuda', `vram-${vramGb}gb`]);
+  }
+
+  if (appleResult.status === 'fulfilled' && appleResult.value) {
+    const apple = appleResult.value;
+    gpuVendor = gpuVendor || 'apple';
+    gpuRenderer = gpuRenderer || apple.name;
+    if (apple.unifiedMemoryMb > 0) {
+      unifiedMemoryMb = apple.unifiedMemoryMb;
+    }
+    addNativeGpuBackend('metal');
+    addNativeGpuBackend('mps');
+    tags = normalizeTags([...tags, 'apple-silicon', 'metal', 'mps']);
+  }
+
+  if (pythonMlResult.status === 'fulfilled' && pythonMlResult.value) {
+    const pyMl = pythonMlResult.value;
+    for (const fw of pyMl.frameworks) {
+      addMlFramework(fw);
+    }
+    if (pyMl.hasMlx || pyMl.frameworks.includes('mlx')) {
+      addMlFramework('mlx');
+      addNativeGpuBackend('mlx');
+      tags = normalizeTags([...tags, 'mlx']);
+    }
+  }
+
+  if (ort !== null) {
+    addMlFramework('onnxruntime');
+  }
+
+  const commandExec = opts.allowTrustedCommands === true;
+  if (commandExec) {
+    tags = normalizeTags([...tags, 'trusted-cmd']);
   }
 
   return {
@@ -1247,9 +2191,49 @@ export async function probeNodeCapabilitiesAsync(
       gpuGflops,
       npu,
       npuBackend,
+      ...(nativeGpuBackends.length > 0 ? { nativeGpuBackends } : {}),
+      ...(mlFrameworks.length > 0 ? { mlFrameworks } : {}),
+      ...(unifiedMemoryMb !== undefined && unifiedMemoryMb > 0 ? { unifiedMemoryMb } : {}),
+      commandExec,
       tags
     }
   };
+}
+
+let cachedCliWorkerVersion: string | null = null;
+
+/**
+ * Computes and caches the CLI worker version hash from the running entry file
+ * (`fileURLToPath(import.meta.url)` or `process.argv[1]`), formatted as `cli-<8hex>`.
+ * Falls back to `cli-0.1.0` if no entry file is readable.
+ */
+export function detectCliWorkerVersion(): string {
+  if (cachedCliWorkerVersion !== null) {
+    return cachedCliWorkerVersion;
+  }
+  const candidates: string[] = [];
+  try {
+    if (typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')) {
+      candidates.push(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    // Ignore invalid import.meta.url.
+  }
+  if (typeof process.argv[1] === 'string' && process.argv[1].trim().length > 0) {
+    candidates.push(process.argv[1]);
+  }
+  for (const candidate of candidates) {
+    try {
+      const content = fs.readFileSync(candidate);
+      const hash = createHash('sha256').update(content).digest('hex').slice(0, 8);
+      cachedCliWorkerVersion = `cli-${hash}`;
+      return cachedCliWorkerVersion;
+    } catch {
+      // Try next candidate path.
+    }
+  }
+  cachedCliWorkerVersion = 'cli-0.1.0';
+  return cachedCliWorkerVersion;
 }
 
 /**
@@ -1290,6 +2274,7 @@ export function probeNodeCapabilities(
     diskAvailableBytes: disk.available,
     cpuGflops,
     gpuGflops: 0,
+    workerVersion: detectCliWorkerVersion(),
     tags
   };
 }
@@ -1299,7 +2284,7 @@ export function probeNodeCapabilities(
  * coordinator, executes tasks using `@tabgrid/engine`, streams human-readable or
  * NDJSON logs, and drains gracefully on SIGINT, SIGTERM, or `opts.signal`.
  */
-export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<void> {
+export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<number> {
   const stdout = opts.stdout ?? ((line: string) => process.stdout.write(line + '\n'));
   const jsonMode = opts.json === true;
   const runBenchmark = opts.runBenchmark !== false;
@@ -1310,7 +2295,16 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     rawAuthToken !== undefined && rawAuthToken.trim().length > 0
       ? rawAuthToken.trim()
       : undefined;
+  const cfAccess = resolveCloudflareAccessCredentials(
+    opts.cfAccessClientId,
+    opts.cfAccessClientSecret
+  );
   const allowRemoteJsModules = opts.allowRemoteJsModules === true;
+  const envAllowTrusted = process.env.TABGRID_ALLOW_TRUSTED_COMMANDS?.trim().toLowerCase();
+  const allowTrustedCommands =
+    opts.allowTrustedCommands !== undefined
+      ? opts.allowTrustedCommands === true
+      : envAllowTrusted === '1' || envAllowTrusted === 'true';
   const workerName = opts.name?.trim() || os.hostname();
   const concurrency = Math.max(1, Math.floor(opts.concurrency ?? 1));
   const explicitGpuConcurrency =
@@ -1319,7 +2313,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
       : undefined;
 
   if (opts.signal?.aborted) {
-    return;
+    return 0;
   }
 
   let coordinatorOrigin: string | null = null;
@@ -1329,8 +2323,11 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     coordinatorOrigin = null;
   }
 
+  const hasCoordinatorAuth = Boolean(
+    authToken || cfAccess.clientId || cfAccess.clientSecret
+  );
   const sameOriginAuthFetch: typeof fetch | undefined =
-    authToken && typeof globalThis.fetch === 'function'
+    hasCoordinatorAuth && typeof globalThis.fetch === 'function'
       ? (input, init) => {
           const targetStr =
             typeof input === 'string'
@@ -1352,8 +2349,14 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
           const headers = new Headers(
             init?.headers ?? (input instanceof Request ? input.headers : undefined)
           );
-          if (!headers.has('authorization')) {
+          if (authToken && !headers.has('authorization')) {
             headers.set('Authorization', `Bearer ${authToken}`);
+          }
+          if (cfAccess.clientId && !headers.has('cf-access-client-id')) {
+            headers.set('CF-Access-Client-Id', cfAccess.clientId);
+          }
+          if (cfAccess.clientSecret && !headers.has('cf-access-client-secret')) {
+            headers.set('CF-Access-Client-Secret', cfAccess.clientSecret);
           }
           return globalThis.fetch(input, { ...init, headers });
         }
@@ -1389,6 +2392,14 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     return origHeartbeat(workerId, body);
   };
   const registry = createDefaultRegistry({ baseUrl: normalizedUrl });
+  registry.register(
+    new CommandExecutor({
+      enabled: allowTrustedCommands,
+      ...(opts.allowedCommandPrefixes !== undefined
+        ? { allowedCommandPrefixes: opts.allowedCommandPrefixes }
+        : {})
+    })
+  );
   if (!allowRemoteJsModules) {
     const baseJsExecutor = registry.get('js-module');
     if (baseJsExecutor) {
@@ -1433,6 +2444,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
   let draining = false;
   let pendingDrainReason: string | null = null;
   let sseAbort: AbortController | null = null;
+  let sseLoopPromise: Promise<void> | null = null;
   const bufferedActivity: ActivityEntry[] = [];
   const bufferedOutput: Array<{ json: Record<string, unknown>; text: string }> = [];
   const pendingDropDiagnostics: CliDiagnosticReport[] = [];
@@ -1475,7 +2487,13 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
   };
 
   const queueDropDiagnostic = (report: CliDiagnosticReport): void => {
-    void reportCliDiagnostic(normalizedUrl, report, globalThis.fetch, authToken).then((ok) => {
+    void reportCliDiagnostic(
+      normalizedUrl,
+      report,
+      globalThis.fetch,
+      authToken,
+      cfAccess
+    ).then((ok) => {
       if (!ok) {
         pendingDropDiagnostics.push(report);
         if (pendingDropDiagnostics.length > MAX_PENDING_DROP_DIAGNOSTICS) {
@@ -1491,7 +2509,13 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     }
     const batch = pendingDropDiagnostics.splice(0);
     for (const report of batch) {
-      void reportCliDiagnostic(normalizedUrl, report, globalThis.fetch, authToken);
+      void reportCliDiagnostic(
+        normalizedUrl,
+        report,
+        globalThis.fetch,
+        authToken,
+        cfAccess
+      );
     }
   };
 
@@ -1518,16 +2542,28 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
       const probed = await probeNodeCapabilitiesAsync({
         tags: opts.tags,
         runBenchmark: probeOpts?.runBenchmark ?? runBenchmark,
+        allowTrustedCommands,
         loadWebGpu: opts.loadWebGpu,
-        loadOnnxRuntime: opts.loadOnnxRuntime
+        loadOnnxRuntime: opts.loadOnnxRuntime,
+        probeNvidiaGpu: opts.probeNvidiaGpu,
+        probeAppleSiliconGpu: opts.probeAppleSiliconGpu,
+        probePythonMlStack: opts.probePythonMlStack
       });
       configureNativeBackends(probed);
       const hasGpu =
         probed.capabilities.webgpu ||
+        (probed.capabilities.nativeGpuBackends?.length ?? 0) > 0 ||
         probed.capabilities.gpuRenderer.trim().length > 0 ||
         probed.capabilities.tags.some((t) => {
           const lower = t.trim().toLowerCase();
-          return lower === 'cuda' || lower === 'nvidia' || lower === 'gpu';
+          return (
+            lower === 'cuda' ||
+            lower === 'nvidia' ||
+            lower === 'gpu' ||
+            lower === 'metal' ||
+            lower === 'mps' ||
+            lower === 'mlx'
+          );
         });
       if (explicitGpuConcurrency === undefined && hasGpu) {
         node.setGpuConcurrency(1);
@@ -1556,7 +2592,8 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
             ...(Object.keys(context).length > 0 ? { context } : {})
           },
           globalThis.fetch,
-          authToken
+          authToken,
+          cfAccess
         );
       }
       if (!subscribed) {
@@ -1644,8 +2681,10 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
           context: { reconnectAttempts: attempts }
         },
         globalThis.fetch,
-        authToken
+        authToken,
+        cfAccess
       );
+      void probeCoordinatorBuildVersion('reconnect');
     } else if (state === 'error' && prevState !== 'error') {
       const errMsg = snapshot.lastError ?? 'Worker entered error state';
       emitStructured(
@@ -1754,7 +2793,66 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
       sseAbort = null;
     }
   };
+  const awaitSseSettled = async (): Promise<void> => {
+    if (!sseLoopPromise) {
+      return;
+    }
+    const pending = sseLoopPromise;
+    await Promise.race([
+      pending.catch(() => {}),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 100);
+        timer.unref?.();
+      })
+    ]);
+  };
   let reloadSeq = 0;
+  let knownBuildVersion: string | undefined;
+  let restartRequested = false;
+
+  const checkBuildVersionCandidate = (
+    rawVersion: unknown,
+    sourceLabel: string
+  ): void => {
+    const trimmed = typeof rawVersion === 'string' ? rawVersion.trim() : '';
+    if (!trimmed) {
+      return;
+    }
+    if (!knownBuildVersion) {
+      knownBuildVersion = trimmed;
+      return;
+    }
+    if (trimmed !== knownBuildVersion && !restartRequested) {
+      restartRequested = true;
+      emitActivity({
+        id: `reload-${++reloadSeq}`,
+        timestamp: Date.now(),
+        level: 'info',
+        message: `Coordinator buildVersion mismatch (${knownBuildVersion} -> ${trimmed} via ${sourceLabel}) – draining for restart`
+      });
+      triggerDrain('buildVersion-mismatch');
+    }
+  };
+
+  const probeCoordinatorBuildVersion = async (sourceLabel: string): Promise<void> => {
+    const fetchFn = sameOriginAuthFetch ?? globalThis.fetch;
+    if (typeof fetchFn !== 'function' || draining) {
+      return;
+    }
+    try {
+      const res = await fetchFn(`${normalizedUrl}/api/version`, {
+        signal: AbortSignal.timeout(2_000)
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return;
+      }
+      const data = (await res.json()) as { buildVersion?: unknown };
+      checkBuildVersionCandidate(data?.buildVersion, sourceLabel);
+    } catch {
+      // Ignore transient version check errors.
+    }
+  };
 
   const startReloadEventListener = (workerId: string): void => {
     if (sseAbort || typeof globalThis.fetch !== 'function') {
@@ -1782,6 +2880,10 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
         data?: { workerId?: unknown; reason?: unknown; buildVersion?: unknown };
       };
       const type = typeof ev.type === 'string' ? ev.type : eventName;
+      if (type === 'snapshot') {
+        checkBuildVersionCandidate(ev.data?.buildVersion, 'sse-snapshot');
+        return;
+      }
       if (type !== 'worker.reload') {
         return;
       }
@@ -1813,6 +2915,10 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
         level: 'info',
         message: `Reload requested for ${targetLabel} – buildVersion=${buildVersion}${reasonSuffix}`
       });
+      if (!restartRequested) {
+        restartRequested = true;
+        triggerDrain('worker.reload');
+      }
     };
 
     const waitRetry = (ms: number): Promise<void> =>
@@ -1833,13 +2939,19 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
         controller.signal.addEventListener('abort', onAbortWait, { once: true });
       });
 
-    void (async () => {
+    sseLoopPromise = (async () => {
       const MAX_SSE_BUFFER_BYTES = 256 * 1024;
       while (!controller.signal.aborted) {
         try {
           const sseHeaders: Record<string, string> = { Accept: 'text/event-stream' };
           if (authToken) {
             sseHeaders.Authorization = `Bearer ${authToken}`;
+          }
+          if (cfAccess.clientId) {
+            sseHeaders['CF-Access-Client-Id'] = cfAccess.clientId;
+          }
+          if (cfAccess.clientSecret) {
+            sseHeaders['CF-Access-Client-Secret'] = cfAccess.clientSecret;
           }
           const res = await fetch(`${normalizedUrl}/api/events`, {
             headers: sseHeaders,
@@ -1851,6 +2963,10 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
             continue;
           }
           const reader = res.body.getReader();
+          const onAbortCancel = (): void => {
+            void reader.cancel().catch(() => {});
+          };
+          controller.signal.addEventListener('abort', onAbortCancel, { once: true });
           const decoder = new TextDecoder();
           let buffer = '';
           let currentEvent = '';
@@ -1890,41 +3006,45 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
             }
           };
 
-          while (!controller.signal.aborted) {
-            const { value, done } = await reader.read();
-            if (done) {
-              if (!discardingLine) {
-                buffer += decoder.decode();
-                if (buffer.length > 0) {
-                  processLines(buffer.split(/\r?\n/));
+          try {
+            while (!controller.signal.aborted) {
+              const { value, done } = await reader.read();
+              if (done) {
+                if (!discardingLine) {
+                  buffer += decoder.decode();
+                  if (buffer.length > 0) {
+                    processLines(buffer.split(/\r?\n/));
+                  }
                 }
+                if (!discardingOversizedFrame && currentDataLines.length > 0) {
+                  handleReloadFrame(currentEvent, currentDataLines.join('\n'));
+                }
+                break;
               }
-              if (!discardingOversizedFrame && currentDataLines.length > 0) {
-                handleReloadFrame(currentEvent, currentDataLines.join('\n'));
+              let chunkText = decoder.decode(value, { stream: true });
+              if (discardingLine) {
+                const nlIdx = chunkText.indexOf('\n');
+                if (nlIdx === -1) {
+                  continue;
+                }
+                chunkText = chunkText.slice(nlIdx + 1);
+                discardingLine = false;
               }
-              break;
-            }
-            let chunkText = decoder.decode(value, { stream: true });
-            if (discardingLine) {
-              const nlIdx = chunkText.indexOf('\n');
-              if (nlIdx === -1) {
-                continue;
+              buffer += chunkText;
+              const lines = buffer.split(/\r?\n/);
+              buffer = lines.pop() ?? '';
+              processLines(lines);
+              if (Buffer.byteLength(buffer, 'utf8') > MAX_SSE_BUFFER_BYTES) {
+                buffer = '';
+                currentEvent = '';
+                currentDataLines = [];
+                currentDataBytes = 0;
+                discardingOversizedFrame = true;
+                discardingLine = true;
               }
-              chunkText = chunkText.slice(nlIdx + 1);
-              discardingLine = false;
             }
-            buffer += chunkText;
-            const lines = buffer.split(/\r?\n/);
-            buffer = lines.pop() ?? '';
-            processLines(lines);
-            if (Buffer.byteLength(buffer, 'utf8') > MAX_SSE_BUFFER_BYTES) {
-              buffer = '';
-              currentEvent = '';
-              currentDataLines = [];
-              currentDataBytes = 0;
-              discardingOversizedFrame = true;
-              discardingLine = true;
-            }
+          } finally {
+            controller.signal.removeEventListener('abort', onAbortCancel);
           }
         } catch {
           // Never crash the worker on SSE disconnect or transient fetch errors.
@@ -2033,20 +3153,26 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
       triggerDrain('abort');
     } else {
       startReloadEventListener(worker.id);
+      void probeCoordinatorBuildVersion('subscribe');
     }
 
     await stopped;
     unsubscribeState();
 
+    const exitCode = restartRequested ? TABGRID_RESTART_EXIT_CODE : 0;
     if (jsonMode) {
       emitJson({
         event: 'stopped',
         timestamp: Date.now(),
-        workerId: worker.id
+        workerId: worker.id,
+        ...(restartRequested ? { restart: true, exitCode } : {})
       });
+    } else if (restartRequested) {
+      stdout(`Worker ${worker.id} drained cleanly for restart (exitCode=${exitCode}).`);
     } else {
       stdout(`Worker ${worker.id} stopped cleanly.`);
     }
+    return exitCode;
   } catch (err) {
     if (opts.reportFatalDiagnostic !== false) {
       const message = err instanceof Error ? err.message : String(err);
@@ -2061,12 +3187,14 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
           ...(subscribedWorkerId ? { workerId: subscribedWorkerId } : {})
         },
         globalThis.fetch,
-        authToken
+        authToken,
+        cfAccess
       );
     }
     throw err;
   } finally {
     abortSse();
+    await awaitSseSettled();
     unsubscribeState();
     if (!subscribed) {
       for (const entry of bufferedActivity.splice(0)) {

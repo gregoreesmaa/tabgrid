@@ -2,6 +2,84 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+const TASKS_BODY_SQL = `(
+  id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  task_key TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  executor TEXT NOT NULL CHECK (executor IN ('js-module', 'wasm-kernel', 'webgpu-compute', 'onnx-runtime', 'builtin-demo', 'command')),
+  entrypoint TEXT,
+  payload_json TEXT NOT NULL,
+  assets_json TEXT NOT NULL,
+  requirements_json TEXT,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'leased', 'completed', 'failed', 'cancelled')),
+  priority REAL NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  timeout_ms INTEGER NOT NULL DEFAULT 300000,
+  worker_id TEXT REFERENCES workers(id) ON DELETE SET NULL,
+  lease_token TEXT,
+  lease_expires_at INTEGER,
+  progress REAL NOT NULL DEFAULT 0,
+  progress_message TEXT,
+  checkpoint_json TEXT,
+  goal_json TEXT,
+  resumed_from_checkpoint INTEGER NOT NULL DEFAULT 0,
+  result_json TEXT,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  started_at INTEGER,
+  finished_at INTEGER,
+  duration_ms REAL
+)`;
+
+const TASK_EXECUTIONS_BODY_SQL = `(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  task_key TEXT NOT NULL,
+  executor TEXT NOT NULL CHECK (executor IN ('js-module', 'wasm-kernel', 'webgpu-compute', 'onnx-runtime', 'builtin-demo', 'command')),
+  worker_id TEXT NOT NULL,
+  worker_name TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  gpu_renderer TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('completed', 'failed', 'expired')),
+  attempt INTEGER NOT NULL,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER NOT NULL,
+  duration_ms REAL NOT NULL,
+  error TEXT
+)`;
+
+const TASKS_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_tasks_status_priority
+  ON tasks (status, priority DESC, created_at ASC, seq ASC);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_job_seq
+  ON tasks (job_id, seq ASC);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_lease_expires
+  ON tasks (status, lease_expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_worker_id
+  ON tasks (worker_id);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_updated_at
+  ON tasks (updated_at DESC);
+`;
+
+const TASK_EXECUTIONS_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_task_executions_finished_at
+  ON task_executions (finished_at);
+
+CREATE INDEX IF NOT EXISTS idx_task_executions_worker_id
+  ON task_executions (worker_id);
+
+CREATE INDEX IF NOT EXISTS idx_task_executions_job_id
+  ON task_executions (job_id);
+`;
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS jobs (
   id TEXT PRIMARY KEY,
@@ -37,55 +115,9 @@ CREATE TABLE IF NOT EXISTS workers (
   goal_json TEXT
 );
 
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY,
-  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-  task_key TEXT NOT NULL,
-  seq INTEGER NOT NULL,
-  executor TEXT NOT NULL CHECK (executor IN ('js-module', 'wasm-kernel', 'webgpu-compute', 'onnx-runtime', 'builtin-demo')),
-  entrypoint TEXT,
-  payload_json TEXT NOT NULL,
-  assets_json TEXT NOT NULL,
-  requirements_json TEXT,
-  status TEXT NOT NULL CHECK (status IN ('pending', 'leased', 'completed', 'failed', 'cancelled')),
-  priority REAL NOT NULL DEFAULT 0,
-  attempts INTEGER NOT NULL DEFAULT 0,
-  max_attempts INTEGER NOT NULL DEFAULT 3,
-  timeout_ms INTEGER NOT NULL DEFAULT 300000,
-  worker_id TEXT REFERENCES workers(id) ON DELETE SET NULL,
-  lease_token TEXT,
-  lease_expires_at INTEGER,
-  progress REAL NOT NULL DEFAULT 0,
-  progress_message TEXT,
-  checkpoint_json TEXT,
-  goal_json TEXT,
-  resumed_from_checkpoint INTEGER NOT NULL DEFAULT 0,
-  result_json TEXT,
-  error TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  started_at INTEGER,
-  finished_at INTEGER,
-  duration_ms REAL
-);
+CREATE TABLE IF NOT EXISTS tasks ${TASKS_BODY_SQL};
 
-CREATE TABLE IF NOT EXISTS task_executions (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  task_id TEXT NOT NULL,
-  job_id TEXT NOT NULL,
-  task_key TEXT NOT NULL,
-  executor TEXT NOT NULL CHECK (executor IN ('js-module', 'wasm-kernel', 'webgpu-compute', 'onnx-runtime', 'builtin-demo')),
-  worker_id TEXT NOT NULL,
-  worker_name TEXT NOT NULL,
-  platform TEXT NOT NULL,
-  gpu_renderer TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('completed', 'failed', 'expired')),
-  attempt INTEGER NOT NULL,
-  started_at INTEGER NOT NULL,
-  finished_at INTEGER NOT NULL,
-  duration_ms REAL NOT NULL,
-  error TEXT
-);
+CREATE TABLE IF NOT EXISTS task_executions ${TASK_EXECUTIONS_BODY_SQL};
 
 CREATE TABLE IF NOT EXISTS worker_telemetry (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -116,29 +148,9 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status_priority
 CREATE INDEX IF NOT EXISTS idx_workers_status_heartbeat
   ON workers (status, last_heartbeat_at);
 
-CREATE INDEX IF NOT EXISTS idx_tasks_status_priority
-  ON tasks (status, priority DESC, created_at ASC, seq ASC);
+${TASKS_INDEXES_SQL}
 
-CREATE INDEX IF NOT EXISTS idx_tasks_job_seq
-  ON tasks (job_id, seq ASC);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_lease_expires
-  ON tasks (status, lease_expires_at);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_worker_id
-  ON tasks (worker_id);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_updated_at
-  ON tasks (updated_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_task_executions_finished_at
-  ON task_executions (finished_at);
-
-CREATE INDEX IF NOT EXISTS idx_task_executions_worker_id
-  ON task_executions (worker_id);
-
-CREATE INDEX IF NOT EXISTS idx_task_executions_job_id
-  ON task_executions (job_id);
+${TASK_EXECUTIONS_INDEXES_SQL}
 
 CREATE INDEX IF NOT EXISTS idx_worker_telemetry_worker_time
   ON worker_telemetry (worker_id, sampled_at DESC);
@@ -181,14 +193,161 @@ function ensureColumns(
   }
 }
 
+const EXECUTOR_CHECK_PATTERN = /CHECK\s*\(\s*executor\s+IN\s*\(/i;
+
+function getTableSql(db: DatabaseSync, tableName: string): string | null {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(tableName) as { sql?: string | null } | undefined;
+  return typeof row?.sql === 'string' ? row.sql : null;
+}
+
+function needsExecutorCommandMigration(sql: string | null): boolean {
+  if (!sql) {
+    return false;
+  }
+  return EXECUTOR_CHECK_PATTERN.test(sql) && !/'command'/i.test(sql);
+}
+
+function getTableColumnNames(db: DatabaseSync, tableName: string): string[] {
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+  return rows.map((row) => row.name);
+}
+
+function getTableIndexSqls(db: DatabaseSync, tableName: string): string[] {
+  const rows = db
+    .prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL"
+    )
+    .all(tableName) as Array<{ sql: string }>;
+  return rows.map((row) => row.sql);
+}
+
+function recreateTableWithBody(
+  db: DatabaseSync,
+  tableName: string,
+  bodySql: string,
+  defaultIndexesSql?: string
+): void {
+  const tmpName = `${tableName}__migrated`;
+  const existingIndexes = getTableIndexSqls(db, tableName);
+
+  db.exec(`DROP TABLE IF EXISTS ${tmpName};`);
+  db.exec(`CREATE TABLE ${tmpName} ${bodySql};`);
+
+  const sourceCols = new Set(getTableColumnNames(db, tableName));
+  const targetCols = getTableColumnNames(db, tmpName).filter((col) => sourceCols.has(col));
+  if (targetCols.length > 0) {
+    const colsCsv = targetCols.map((c) => `"${c}"`).join(', ');
+    db.exec(`INSERT INTO ${tmpName} (${colsCsv}) SELECT ${colsCsv} FROM ${tableName};`);
+  }
+
+  db.exec(`DROP TABLE ${tableName};`);
+  db.exec(`ALTER TABLE ${tmpName} RENAME TO ${tableName};`);
+
+  for (const indexSql of existingIndexes) {
+    db.exec(indexSql);
+  }
+  if (defaultIndexesSql) {
+    db.exec(defaultIndexesSql);
+  }
+}
+
+function recreateGenericExecutorTable(
+  db: DatabaseSync,
+  tableName: string,
+  originalSql: string
+): void {
+  const tmpName = `${tableName}__migrated`;
+  const existingIndexes = getTableIndexSqls(db, tableName);
+  const patchedSql = originalSql
+    .replace(
+      new RegExp(
+        `^(\\s*CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?)(?:"?${tableName}"?)`,
+        'i'
+      ),
+      `$1${tmpName}`
+    )
+    .replace(
+      /CHECK\s*\(\s*executor\s+IN\s*\(([^)]+)\)\s*\)/i,
+      "CHECK (executor IN ($1, 'command'))"
+    );
+
+  db.exec(`DROP TABLE IF EXISTS ${tmpName};`);
+  db.exec(patchedSql);
+
+  const cols = getTableColumnNames(db, tableName);
+  if (cols.length > 0) {
+    const colsCsv = cols.map((c) => `"${c}"`).join(', ');
+    db.exec(`INSERT INTO ${tmpName} (${colsCsv}) SELECT ${colsCsv} FROM ${tableName};`);
+  }
+
+  db.exec(`DROP TABLE ${tableName};`);
+  db.exec(`ALTER TABLE ${tmpName} RENAME TO ${tableName};`);
+
+  for (const indexSql of existingIndexes) {
+    db.exec(indexSql);
+  }
+}
+
+function migrateExecutorCheckConstraints(db: DatabaseSync): void {
+  const tasksSql = getTableSql(db, 'tasks');
+  const taskExecutionsSql = getTableSql(db, 'task_executions');
+  const taskRunsSql = getTableSql(db, 'task_runs');
+
+  const migrateTasks = needsExecutorCommandMigration(tasksSql);
+  const migrateTaskExecutions = needsExecutorCommandMigration(taskExecutionsSql);
+  const migrateTaskRuns = needsExecutorCommandMigration(taskRunsSql);
+
+  if (!migrateTasks && !migrateTaskExecutions && !migrateTaskRuns) {
+    return;
+  }
+
+  const fkRow = db.prepare('PRAGMA foreign_keys').get() as { foreign_keys?: number } | undefined;
+  const hadForeignKeys = fkRow?.foreign_keys === 1;
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN;');
+    try {
+      if (migrateTasks) {
+        recreateTableWithBody(db, 'tasks', TASKS_BODY_SQL, TASKS_INDEXES_SQL);
+      }
+      if (migrateTaskExecutions) {
+        recreateTableWithBody(
+          db,
+          'task_executions',
+          TASK_EXECUTIONS_BODY_SQL,
+          TASK_EXECUTIONS_INDEXES_SQL
+        );
+      }
+      if (migrateTaskRuns && taskRunsSql) {
+        recreateGenericExecutorTable(db, 'task_runs', taskRunsSql);
+      }
+      db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback error when transaction is already inactive.
+      }
+      throw err;
+    }
+  } finally {
+    if (hadForeignKeys) {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+}
+
 /**
  * Creates the normalized coordinator tables and indexes if they do not exist,
- * and applies safe idempotent column migrations for existing databases.
+ * and applies safe idempotent column and CHECK-constraint migrations for existing databases.
  */
 export function initSchema(db: DatabaseSync): void {
   db.exec(SCHEMA_SQL);
   ensureColumns(db, 'tasks', TASK_MIGRATIONS);
   ensureColumns(db, 'workers', WORKER_MIGRATIONS);
+  migrateExecutorCheckConstraints(db);
 }
 
 /**

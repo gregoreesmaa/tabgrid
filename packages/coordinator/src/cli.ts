@@ -4,6 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  TABGRID_RESTART_EXIT_CODE,
   validateJobSpec,
   type ExecutorKind,
   type JobRecord,
@@ -14,7 +15,10 @@ import {
   type WorkerReloadResponse,
   type WorkerTelemetryRecord
 } from '@tabgrid/protocol';
-import { runTerminalWorker } from './node_worker.js';
+import {
+  runTerminalWorker,
+  type TerminalWorkerOptions
+} from './node_worker.js';
 import {
   createCoordinatorServer,
   type CoordinatorServerOptions
@@ -40,6 +44,8 @@ const BOOLEAN_FLAGS = new Set([
   'coop-coep',
   'no-benchmark',
   'allow-remote-js-modules',
+  'allow-trusted-commands',
+  'gpu',
   'trust-proxy',
   'insecure'
 ]);
@@ -74,7 +80,9 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'gpu-concurrency',
     'tag',
     'no-benchmark',
-    'allow-remote-js-modules'
+    'allow-remote-js-modules',
+    'allow-trusted-commands',
+    'allow-cmd'
   ]),
   subscribe: new Set([
     'name',
@@ -82,7 +90,9 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'gpu-concurrency',
     'tag',
     'no-benchmark',
-    'allow-remote-js-modules'
+    'allow-remote-js-modules',
+    'allow-trusted-commands',
+    'allow-cmd'
   ]),
   nodes: new Set([]),
   telemetry: new Set(['since', 'limit']),
@@ -112,6 +122,18 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'tag',
     'wait',
     'timeout',
+    'poll'
+  ]),
+  train: new Set([
+    'cmd',
+    'args',
+    'cwd',
+    'tags',
+    'tag',
+    'gpu',
+    'timeout',
+    'name',
+    'wait',
     'poll'
   ]),
   jobs: new Set([]),
@@ -173,7 +195,7 @@ function readPackageVersion(): string {
   return cachedPackageVersion;
 }
 
-const REPEATABLE_FLAGS = new Set(['tag']);
+const REPEATABLE_FLAGS = new Set(['tag', 'tags', 'allow-cmd']);
 
 /**
  * Parses CLI arguments into command, positional arguments, and flags.
@@ -296,8 +318,8 @@ function getNumberFlag(
   return num;
 }
 
-function getTagsFlag(flags: ParsedCliArgs['flags']): string[] {
-  const val = flags.tag;
+function getCsvFlag(flags: ParsedCliArgs['flags'], key: string): string[] {
+  const val = flags[key];
   if (Array.isArray(val)) {
     return val;
   }
@@ -308,6 +330,27 @@ function getTagsFlag(flags: ParsedCliArgs['flags']): string[] {
       .filter((s) => s.length > 0);
   }
   return [];
+}
+
+function getTagsFlag(flags: ParsedCliArgs['flags']): string[] {
+  return getCsvFlag(flags, 'tag');
+}
+
+function mergeUniqueStrings(values: string[]): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of values) {
+    const trimmed = item.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(trimmed);
+    }
+  }
+  return result;
 }
 
 function formatBytes(bytes: number | undefined): string {
@@ -355,6 +398,7 @@ export function formatNodesTable(workers: WorkerRecord[]): string {
     'ID',
     'NAME',
     'STATUS',
+    'VERSION',
     'GPU',
     'CORES',
     'RAM',
@@ -406,6 +450,7 @@ export function formatNodesTable(workers: WorkerRecord[]): string {
       w.id,
       w.name ?? '-',
       w.status,
+      c.workerVersion ?? '-',
       gpuLabel,
       String(c.cores),
       ramLabel,
@@ -913,6 +958,191 @@ export function buildJobSpecFromFlags(flags: ParsedCliArgs['flags']): JobSpec {
   return validated.value;
 }
 
+/**
+ * Splits a command-line string into argv tokens, honoring single quotes,
+ * double quotes, and backslash escapes while preserving Windows paths.
+ */
+export function splitCommandLine(input: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let hasToken = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else if (
+        ch === '\\' &&
+        i + 1 < input.length &&
+        (input[i + 1] === '"' || input[i + 1] === '\\')
+      ) {
+        current += input[++i]!;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+
+    hasToken = true;
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (
+      ch === '\\' &&
+      i + 1 < input.length &&
+      /[\s'"\\]/.test(input[i + 1]!)
+    ) {
+      current += input[++i]!;
+    } else {
+      current += ch;
+    }
+  }
+
+  if (inSingle || inDouble) {
+    throw new Error('Unterminated quote in command string');
+  }
+  if (hasToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+/**
+ * Builds a single-task `command` JobSpec from `tabgrid train` CLI flags.
+ */
+export function buildTrainJobSpec(flags: ParsedCliArgs['flags']): {
+  spec: JobSpec;
+  timeoutSec?: number;
+} {
+  const cmdRaw = getStringFlag(flags, 'cmd');
+  if (cmdRaw === undefined || cmdRaw.trim().length === 0) {
+    throw new Error('train requires --cmd "<program>"');
+  }
+
+  const argsRaw = getStringFlag(flags, 'args');
+  let command: string;
+  let args: string[];
+  if (argsRaw !== undefined) {
+    command = cmdRaw.trim();
+    args = splitCommandLine(argsRaw);
+  } else {
+    const parts = splitCommandLine(cmdRaw);
+    if (parts.length === 0 || !parts[0] || parts[0].trim().length === 0) {
+      throw new Error('train --cmd must not be empty');
+    }
+    command = parts[0];
+    args = parts.slice(1);
+  }
+
+  const cwd = getStringFlag(flags, 'cwd');
+  if (cwd !== undefined && cwd.trim().length === 0) {
+    throw new Error('--cwd must be a non-empty string');
+  }
+
+  const timeoutSec = getNumberFlag(flags, 'timeout');
+  if (timeoutSec !== undefined && timeoutSec <= 0) {
+    throw new Error('--timeout must be a finite number > 0');
+  }
+  const timeoutMs =
+    timeoutSec !== undefined ? Math.round(timeoutSec * 1000) : undefined;
+  if (timeoutMs !== undefined && timeoutMs <= 0) {
+    throw new Error('--timeout must be a finite number > 0');
+  }
+
+  const requireNativeGpu = getBoolFlag(flags, 'gpu');
+  const tags = mergeUniqueStrings([
+    ...getCsvFlag(flags, 'tags'),
+    ...getCsvFlag(flags, 'tag')
+  ]);
+
+  const explicitName = getStringFlag(flags, 'name');
+  if (explicitName !== undefined && explicitName.trim().length === 0) {
+    throw new Error('--name must be a non-empty string');
+  }
+  const baseCmd = path.basename(command).trim() || command;
+  const name = explicitName?.trim() || `train:${baseCmd}`;
+
+  const payload: Record<string, unknown> = {
+    command,
+    args
+  };
+  if (cwd !== undefined) {
+    payload.cwd = cwd.trim();
+  }
+  if (timeoutMs !== undefined) {
+    payload.timeoutMs = timeoutMs;
+  }
+
+  const requirements: TaskRequirements = {
+    requireCommand: true,
+    requireNativeGpu
+  };
+  if (tags.length > 0) {
+    requirements.tags = tags;
+  }
+
+  const spec: JobSpec = {
+    name,
+    tasks: [
+      {
+        executor: 'command',
+        payload,
+        requirements,
+        ...(timeoutMs !== undefined ? { timeoutMs: Math.min(timeoutMs, 86_400_000) } : {})
+      }
+    ]
+  };
+
+  const validated = validateJobSpec(spec);
+  if (!validated.ok) {
+    throw new Error(validated.error);
+  }
+  return { spec: validated.value, timeoutSec };
+}
+
+const CLI_COMMANDS = [
+  'serve',
+  'join',
+  'subscribe',
+  'nodes',
+  'telemetry',
+  'metrics',
+  'history',
+  'errors',
+  'diagnostics',
+  'reload',
+  'enqueue',
+  'train',
+  'jobs',
+  'status',
+  'wait',
+  'results',
+  'cancel',
+  'delete',
+  'prune'
+] as const;
+
 const HELP_TEXT = `TabGrid AI-First CLI
 
 Usage:
@@ -937,7 +1167,8 @@ Commands:
                      (alias: subscribe)
                      [--url http://127.0.0.1:8765] [--auth-token <token>] [--name <host>]
                      [--concurrency 1] [--gpu-concurrency <n>] [--tag <t>]
-                     [--no-benchmark] [--allow-remote-js-modules] [--insecure] [--json]
+                     [--no-benchmark] [--allow-remote-js-modules]
+                     [--allow-trusted-commands] [--allow-cmd <csv>] [--insecure] [--json]
   nodes              List connected/registered worker nodes and capabilities
   telemetry <id>     Show recent runner performance & goal telemetry for a worker
                      [--since 1h|24h|7d|<ms>] [--limit 50] [--json]
@@ -963,6 +1194,10 @@ Commands:
                      [--min-cores N] [--min-ram N] [--min-buffer-bytes N] [--min-disk-bytes N]
                      [--min-cpu-gflops N] [--min-gpu-gflops N] [--tag <t>]
                      [--wait] [--timeout 300] [--poll 1000]
+  train              Enqueue a trusted native command or training task
+                     --cmd "<program>" [--args "<arg1> ..."] [--cwd <dir>]
+                     [--tags cuda,mlx] [--gpu] [--timeout <sec>]
+                     [--name <name>] [--wait] [--poll 1000] [--json]
   jobs               List all jobs
   status <jobId>     Inspect job status and tasks
   wait <jobId>       Wait until job completes, fails, or is cancelled
@@ -1101,16 +1336,14 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForJobTerminal(
+async function pollJobUntilTerminal(
   fetchFn: typeof fetch,
   baseUrl: string,
   jobId: string,
   timeoutSec: number,
   pollMs: number,
-  jsonMode: boolean,
-  io: CliIo,
   authToken?: string
-): Promise<number> {
+): Promise<{ data: { job: JobRecord; tasks: TaskRecord[] }; timedOut: boolean }> {
   const deadline = Date.now() + timeoutSec * 1000;
 
   while (true) {
@@ -1122,30 +1355,141 @@ async function waitForJobTerminal(
     );
 
     if (isTerminalJobStatus(data.job.status)) {
-      if (jsonMode) {
-        io.stdout(JSON.stringify(data));
-      } else {
-        io.stdout(
-          `Job ${data.job.id} finished with status "${data.job.status}" (done=${data.job.completedTasks}/${data.job.totalTasks}, failed=${data.job.failedTasks}).`
-        );
-      }
-      return data.job.status === 'completed' ? 0 : 1;
+      return { data, timedOut: false };
     }
 
     if (Date.now() >= deadline) {
-      if (jsonMode) {
-        io.stdout(JSON.stringify({ ...data, timedOut: true }));
-      } else {
-        io.stderr(
-          `Timed out after ${timeoutSec}s waiting for job ${jobId} (status: ${data.job.status}).`
-        );
-      }
-      return 1;
+      return { data, timedOut: true };
     }
 
     const remaining = Math.max(0, deadline - Date.now());
     await sleep(Math.min(pollMs, remaining));
   }
+}
+
+async function waitForJobTerminal(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  jobId: string,
+  timeoutSec: number,
+  pollMs: number,
+  jsonMode: boolean,
+  io: CliIo,
+  authToken?: string
+): Promise<number> {
+  const { data, timedOut } = await pollJobUntilTerminal(
+    fetchFn,
+    baseUrl,
+    jobId,
+    timeoutSec,
+    pollMs,
+    authToken
+  );
+
+  if (timedOut) {
+    if (jsonMode) {
+      io.stdout(JSON.stringify({ ...data, timedOut: true }));
+    } else {
+      io.stderr(
+        `Timed out after ${timeoutSec}s waiting for job ${jobId} (status: ${data.job.status}).`
+      );
+    }
+    return 1;
+  }
+
+  if (jsonMode) {
+    io.stdout(JSON.stringify(data));
+  } else {
+    io.stdout(
+      `Job ${data.job.id} finished with status "${data.job.status}" (done=${data.job.completedTasks}/${data.job.totalTasks}, failed=${data.job.failedTasks}).`
+    );
+  }
+  return data.job.status === 'completed' ? 0 : 1;
+}
+
+async function waitForTrainJob(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  jobId: string,
+  timeoutSec: number,
+  pollMs: number,
+  jsonMode: boolean,
+  io: CliIo,
+  authToken?: string
+): Promise<number> {
+  const { data, timedOut } = await pollJobUntilTerminal(
+    fetchFn,
+    baseUrl,
+    jobId,
+    timeoutSec,
+    pollMs,
+    authToken
+  );
+
+  if (timedOut) {
+    if (jsonMode) {
+      io.stdout(JSON.stringify({ ...data, timedOut: true }));
+    } else {
+      io.stderr(
+        `Timed out after ${timeoutSec}s waiting for job ${jobId} (status: ${data.job.status}).`
+      );
+    }
+    return 1;
+  }
+
+  const task = data.tasks[0];
+  const resultObj =
+    task &&
+    typeof task.result === 'object' &&
+    task.result !== null &&
+    !Array.isArray(task.result)
+      ? (task.result as Record<string, unknown>)
+      : undefined;
+  const remoteExitCode =
+    typeof resultObj?.exitCode === 'number' && Number.isFinite(resultObj.exitCode)
+      ? Math.trunc(resultObj.exitCode)
+      : undefined;
+  const lastMetrics = resultObj?.lastMetrics ?? resultObj?.metrics;
+  const stdoutTail =
+    typeof resultObj?.stdoutTail === 'string' ? resultObj.stdoutTail : undefined;
+  const stderrTail =
+    typeof resultObj?.stderrTail === 'string' ? resultObj.stderrTail : undefined;
+
+  let exitCode: number;
+  if (data.job.status === 'completed') {
+    exitCode = remoteExitCode === undefined || remoteExitCode === 0 ? 0 : remoteExitCode;
+  } else {
+    exitCode = remoteExitCode !== undefined && remoteExitCode !== 0 ? remoteExitCode : 1;
+  }
+
+  if (jsonMode) {
+    io.stdout(
+      JSON.stringify({
+        ...data,
+        exitCode,
+        ...(lastMetrics !== undefined ? { lastMetrics } : {}),
+        ...(stdoutTail !== undefined ? { stdoutTail } : {}),
+        ...(stderrTail !== undefined ? { stderrTail } : {})
+      })
+    );
+  } else {
+    const exitLabel = remoteExitCode !== undefined ? `, exitCode=${remoteExitCode}` : '';
+    io.stdout(`Job ${data.job.id} finished with status "${data.job.status}"${exitLabel}.`);
+    if (lastMetrics !== undefined) {
+      io.stdout(`lastMetrics: ${JSON.stringify(lastMetrics)}`);
+    }
+    if (stdoutTail !== undefined && stdoutTail.length > 0) {
+      io.stdout(`stdoutTail:\n${stdoutTail}`);
+    }
+    if (stderrTail !== undefined && stderrTail.length > 0) {
+      io.stdout(`stderrTail:\n${stderrTail}`);
+    }
+    if (task?.error) {
+      io.stderr(`error: ${task.error}`);
+    }
+  }
+
+  return exitCode;
 }
 
 /**
@@ -1215,26 +1559,7 @@ export async function runCli(
     if (jsonMode) {
       io.stdout(
         JSON.stringify({
-          commands: [
-            'serve',
-            'join',
-            'subscribe',
-            'nodes',
-            'telemetry',
-            'metrics',
-            'history',
-            'errors',
-            'diagnostics',
-            'reload',
-            'enqueue',
-            'jobs',
-            'status',
-            'wait',
-            'results',
-            'cancel',
-            'delete',
-            'prune'
-          ],
+          commands: CLI_COMMANDS,
           url: baseUrl
         })
       );
@@ -1259,26 +1584,7 @@ export async function runCli(
     if (jsonMode) {
       io.stdout(
         JSON.stringify({
-          commands: [
-            'serve',
-            'join',
-            'subscribe',
-            'nodes',
-            'telemetry',
-            'metrics',
-            'history',
-            'errors',
-            'diagnostics',
-            'reload',
-            'enqueue',
-            'jobs',
-            'status',
-            'wait',
-            'results',
-            'cancel',
-            'delete',
-            'prune'
-          ],
+          commands: CLI_COMMANDS,
           url: baseUrl
         })
       );
@@ -1457,7 +1763,20 @@ export async function runCli(
         const tags = getTagsFlag(parsed.flags);
         const runBenchmark = !getBoolFlag(parsed.flags, 'no-benchmark');
         const allowRemoteJsModules = getBoolFlag(parsed.flags, 'allow-remote-js-modules');
-        await runTerminalWorker({
+        const rawEnvAllowTrusted = env.TABGRID_ALLOW_TRUSTED_COMMANDS?.trim().toLowerCase();
+        const hasExplicitAllowTrusted =
+          parsed.flags['allow-trusted-commands'] !== undefined ||
+          rawEnvAllowTrusted === '1' ||
+          rawEnvAllowTrusted === 'true';
+        const allowTrustedCommands =
+          parsed.flags['allow-trusted-commands'] !== undefined
+            ? getBoolFlag(parsed.flags, 'allow-trusted-commands')
+            : rawEnvAllowTrusted === '1' || rawEnvAllowTrusted === 'true';
+        const allowedCommandPrefixes = getCsvFlag(parsed.flags, 'allow-cmd');
+        const workerOpts: TerminalWorkerOptions & {
+          allowTrustedCommands?: boolean;
+          allowedCommandPrefixes?: string[];
+        } = {
           url: baseUrl,
           authToken,
           name,
@@ -1466,9 +1785,26 @@ export async function runCli(
           tags: tags.length > 0 ? tags : undefined,
           runBenchmark,
           allowRemoteJsModules,
+          ...(hasExplicitAllowTrusted ? { allowTrustedCommands } : {}),
+          ...(allowedCommandPrefixes.length > 0 ? { allowedCommandPrefixes } : {}),
           json: jsonMode,
           stdout: io.stdout
-        });
+        };
+        const workerResult: unknown = await runTerminalWorker(workerOpts);
+        if (
+          typeof workerResult === 'object' &&
+          workerResult !== null &&
+          'exitCode' in workerResult &&
+          typeof (workerResult as { exitCode?: unknown }).exitCode === 'number'
+        ) {
+          const exitCode = (workerResult as { exitCode: number }).exitCode;
+          if (exitCode === TABGRID_RESTART_EXIT_CODE) {
+            return TABGRID_RESTART_EXIT_CODE;
+          }
+          if (exitCode !== 0 && Number.isInteger(exitCode)) {
+            return exitCode;
+          }
+        }
         return 0;
       }
 
@@ -1718,6 +2054,55 @@ export async function runCli(
         } else {
           io.stdout(
             `Enqueued job ${created.job.id} (${created.job.name}) with ${created.tasks.length} task(s).`
+          );
+        }
+        return 0;
+      }
+
+      case 'train': {
+        const shouldWait = getBoolFlag(parsed.flags, 'wait');
+        const pollMs = getNumberFlag(parsed.flags, 'poll') ?? 1000;
+        if (shouldWait && (!Number.isFinite(pollMs) || pollMs < 10)) {
+          throw new Error('--poll must be a finite number >= 10');
+        }
+
+        const { spec, timeoutSec } = buildTrainJobSpec(parsed.flags);
+        const waitTimeoutSec = timeoutSec ?? 300;
+
+        const created = await fetchJson<{ job: JobRecord; tasks: TaskRecord[] }>(
+          fetchFn,
+          `${baseUrl}/api/jobs`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(spec)
+          },
+          authToken
+        );
+
+        if (shouldWait) {
+          if (!jsonMode) {
+            io.stdout(
+              `Enqueued training job ${created.job.id} (${created.job.name}).`
+            );
+          }
+          return await waitForTrainJob(
+            fetchFn,
+            baseUrl,
+            created.job.id,
+            waitTimeoutSec,
+            pollMs,
+            jsonMode,
+            io,
+            authToken
+          );
+        }
+
+        if (jsonMode) {
+          io.stdout(JSON.stringify(created));
+        } else {
+          io.stdout(
+            `Enqueued training job ${created.job.id} (${created.job.name}).`
           );
         }
         return 0;

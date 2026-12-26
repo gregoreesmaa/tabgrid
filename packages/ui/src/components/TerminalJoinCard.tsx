@@ -112,13 +112,20 @@ export function isLocalHttpsUrl(urlStr: string): boolean {
   return false;
 }
 
+export interface BuildTerminalJoinCommandOptions {
+  allowTrustedCommands?: boolean;
+}
+
 export function buildTerminalJoinCommand(
   platform: TerminalPlatform,
-  coordinatorUrl: string
+  coordinatorUrl: string,
+  options?: BuildTerminalJoinCommandOptions
 ): string {
   const baseUrl = normalizeBaseUrl(coordinatorUrl);
   const isIpv6 = baseUrl.includes('[');
   const isLocalHttps = isLocalHttpsUrl(baseUrl);
+  const allowTrusted = options?.allowTrustedCommands === true;
+  const trustedFlag = '--allow-trusted-commands';
   const curlFlags = isLocalHttps
     ? isIpv6
       ? '-gkfsSL'
@@ -128,14 +135,23 @@ export function buildTerminalJoinCommand(
       : '-fsSL';
   switch (platform) {
     case 'powershell':
+      if (allowTrusted) {
+        return isLocalHttps
+          ? `if($PSVersionTable.PSVersion.Major -ge 7){&([scriptblock]::Create((irm -SkipCertificateCheck '${baseUrl}/join.ps1'))) ${trustedFlag}}else{$c=[Net.ServicePointManager]::ServerCertificateValidationCallback;try{[Net.ServicePointManager]::ServerCertificateValidationCallback={$true};&([scriptblock]::Create((irm '${baseUrl}/join.ps1'))) ${trustedFlag}}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$c}}`
+          : `& ([scriptblock]::Create((irm '${baseUrl}/join.ps1'))) ${trustedFlag}`;
+      }
       return isLocalHttps
         ? `if($PSVersionTable.PSVersion.Major -ge 7){irm -SkipCertificateCheck '${baseUrl}/join.ps1'|iex}else{$c=[Net.ServicePointManager]::ServerCertificateValidationCallback;try{[Net.ServicePointManager]::ServerCertificateValidationCallback={$true};irm '${baseUrl}/join.ps1'|iex}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$c}}`
         : `irm '${baseUrl}/join.ps1' | iex`;
     case 'node':
-      return `curl ${curlFlags} '${baseUrl}/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs`;
+      return allowTrusted
+        ? `curl ${curlFlags} '${baseUrl}/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs ${trustedFlag}`
+        : `curl ${curlFlags} '${baseUrl}/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs`;
     case 'posix':
     default:
-      return `curl ${curlFlags} '${baseUrl}/join.sh' | sh`;
+      return allowTrusted
+        ? `curl ${curlFlags} '${baseUrl}/join.sh' | sh -s -- ${trustedFlag}`
+        : `curl ${curlFlags} '${baseUrl}/join.sh' | sh`;
   }
 }
 
@@ -185,6 +201,7 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
   const [platform, setPlatform] = createSignal<TerminalPlatform>(
     getDefaultTerminalPlatform()
   );
+  const [allowTrustedCommands, setAllowTrustedCommands] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   const [copyHint, setCopyHint] = createSignal<string | null>(null);
   let codeEl: HTMLElement | undefined;
@@ -192,7 +209,9 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
   let hintTimer: ReturnType<typeof setTimeout> | undefined;
 
   const command = createMemo(() =>
-    buildTerminalJoinCommand(platform(), props.coordinatorUrl)
+    buildTerminalJoinCommand(platform(), props.coordinatorUrl, {
+      allowTrustedCommands: allowTrustedCommands()
+    })
   );
 
   onCleanup(() => {
@@ -268,6 +287,18 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
     } else {
       selectCommandText();
       showSelectionHint();
+    }
+  }
+
+  function handleToggleTrustedCommands(checked: boolean) {
+    setAllowTrustedCommands(checked);
+    clearCopyHint();
+    if (copied()) {
+      setCopied(false);
+      if (resetTimer !== undefined) {
+        clearTimeout(resetTimer);
+        resetTimer = undefined;
+      }
     }
   }
 
@@ -413,12 +444,35 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
         </button>
       </div>
 
-      <p class="mt-2.5 text-[11px] leading-relaxed text-dim">
-        Optional native GPU/NPU:{' '}
-        <code class="rounded border border-border/60 bg-subtle/70 px-1 py-0.5 font-mono text-[10.5px] text-muted">
-          npm i -g onnxruntime-node webgpu
-        </code>
-      </p>
+      <div class="mt-2.5 flex flex-col gap-1.5">
+        <label class="inline-flex w-fit cursor-pointer items-center gap-2 text-xs text-muted select-none">
+          <input
+            type="checkbox"
+            class="h-3.5 w-3.5 cursor-pointer rounded border-border bg-subtle accent-amber-500"
+            checked={allowTrustedCommands()}
+            onChange={(e) => handleToggleTrustedCommands(e.currentTarget.checked)}
+          />
+          <span class="font-medium text-ink">
+            Allow trusted training commands (
+            <code class="font-mono text-[11px] text-amber-300 light:text-amber-700">
+              --allow-trusted-commands
+            </code>
+            )
+          </span>
+          <span class="text-[11px] text-dim">Personal trusted machines only</span>
+        </label>
+
+        <p class="text-[11px] leading-relaxed text-dim">
+          Optional native GPU/NPU:{' '}
+          <code class="rounded border border-border/60 bg-subtle/70 px-1 py-0.5 font-mono text-[10.5px] text-muted">
+            npm i -g onnxruntime-node webgpu
+          </code>
+        </p>
+
+        <p class="text-[11px] leading-relaxed text-dim">
+          CLI join scripts automatically update and restart on coordinator reload.
+        </p>
+      </div>
 
       <Show when={copyHint()}>
         {(hint) => (
