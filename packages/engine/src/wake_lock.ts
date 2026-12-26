@@ -19,10 +19,12 @@ interface NavigatorWithWakeLock {
 interface VideoElementLike {
   src: string;
   muted: boolean;
+  defaultMuted?: boolean;
   loop: boolean;
   playsInline: boolean;
   width: number;
   height: number;
+  currentTime?: number;
   paused?: boolean;
   style?: { cssText: string };
   setAttribute?(name: string, value: string): void;
@@ -97,13 +99,13 @@ export interface WakeLockManagerOptions {
   onStateChange?: (state: WakeLockState) => void;
 }
 
-// Valid minimal H.264 Constrained Baseline yuv420p silent 1s MP4 (810 bytes, rendered at 1x1px).
+// Valid minimal H.264 Constrained Baseline yuv420p silent 1s MP4 (810 bytes).
 const SILENT_MP4_DATA_URI =
   'data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAALrbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAjp0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAIAAAACAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAAAAABAAAAAAGybWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAQABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABXW1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAR1zdGJsAAAAuXN0c2QAAAAAAAAAAQAAAKlhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAIAAgBIAAAASAAAAAAAAAABDExhdmMgbGlieDI2NAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAL2F2Y0MBQsAe/+EAF2dCwB7d+IiMBEAAAAMAQAAAAwCDxYvgAQAFaM4BlLIAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAAeAAAAAAAAAAYc3R0cwAAAAAAAAABAAAAAQAAQAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAADwAAAAEAAAAUc3RjbwAAAAAAAAABAAADGwAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAABdtZGF0AAAAC2WIhAS8mKAAIL+A';
 
-const GESTURE_EVENTS = ['pointerdown', 'touchstart', 'keydown'] as const;
+const GESTURE_EVENTS = ['click', 'touchend', 'keydown'] as const;
 const HIDDEN_VIDEO_STYLE =
-  'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0.001;pointer-events:none';
+  'position:fixed;right:0;bottom:0;width:10px;height:10px;opacity:0.02;pointer-events:none;z-index:1;';
 const WEB_LOCK_NAME = 'tabgrid-active-worker';
 const WATCHDOG_INTERVAL_MS = 15_000;
 const LAYER_REQUEST_TIMEOUT_MS = 1_500;
@@ -153,15 +155,16 @@ function getAudioContextConstructor(): AudioContextConstructor | null {
 /**
  * Manages stacked browser keep-awake and anti-tab-freeze layers:
  * 1. Screen Wake Lock sentinel (`navigator.wakeLock.request('screen')`).
- * 2. Hidden 1x1px muted looping playsinline H.264 MP4 `<video>` fallback.
+ * 2. Viewport-visible 10x10px muted looping playsinline H.264 MP4 `<video>` fallback.
  * 3. Silent looping Web Audio API `AudioBufferSourceNode` routed through a 0-gain `GainNode`.
  * 4. Held Web Locks API lock (`'tabgrid-active-worker'`) to prevent tab freeze/discard.
  * 5. Self-healing 15-second watchdog timer that re-acquires or resumes dropped layers.
  *
  * Screen/media layers start synchronously inside `enable()` before any `await`
- * so Safari preserves user gesture activation. If all attempted screen/media
- * layers fail, one-time passive gesture retry listeners are attached on `window`
- * and `needsGesture: true` is reported.
+ * so Safari preserves user gesture activation. If neither screen keep-awake layer
+ * (`native` or `video`) is active after an attempt, passive gesture retry listeners
+ * (`click`, `touchend`, `keydown`) remain armed on `window` and `needsGesture: true`
+ * is reported until a screen layer succeeds.
  */
 export class WakeLockManager {
   private enabled = false;
@@ -218,6 +221,20 @@ export class WakeLockManager {
     this.emitStateIfChanged();
   };
 
+  private readonly onVideoTimeUpdate = (): void => {
+    const video = this.videoEl;
+    if (!video) {
+      return;
+    }
+    try {
+      if (typeof video.currentTime === 'number' && video.currentTime >= 0.7) {
+        video.currentTime = 0;
+      }
+    } catch {
+      // Ignore seek errors on uninitialized or torn-down media elements.
+    }
+  };
+
   private canCreateVideoElement(doc?: DocumentLike): boolean {
     return (
       doc !== undefined &&
@@ -256,7 +273,6 @@ export class WakeLockManager {
   };
 
   private readonly onUserGesture = (): void => {
-    this.detachGestureListeners();
     if (this.enabled) {
       void this.enable();
     }
@@ -429,10 +445,11 @@ export class WakeLockManager {
     }
     video.src = SILENT_MP4_DATA_URI;
     video.muted = true;
+    video.defaultMuted = true;
     video.loop = true;
     video.playsInline = true;
-    video.width = 1;
-    video.height = 1;
+    video.width = 10;
+    video.height = 10;
     video.setAttribute?.('muted', '');
     video.setAttribute?.('loop', '');
     video.setAttribute?.('playsinline', '');
@@ -443,6 +460,7 @@ export class WakeLockManager {
     }
     video.addEventListener?.('pause', this.onVideoPauseOrEnd);
     video.addEventListener?.('ended', this.onVideoPauseOrEnd);
+    video.addEventListener?.('timeupdate', this.onVideoTimeUpdate);
     doc.body!.appendChild!(video);
     return video;
   }
@@ -453,6 +471,7 @@ export class WakeLockManager {
     }
     video.removeEventListener?.('pause', this.onVideoPauseOrEnd);
     video.removeEventListener?.('ended', this.onVideoPauseOrEnd);
+    video.removeEventListener?.('timeupdate', this.onVideoTimeUpdate);
     try {
       video.pause?.();
     } catch {
@@ -681,7 +700,7 @@ export class WakeLockManager {
       }
     }
 
-    // Layer 2: Start 1x1 silent looping MP4 <video> synchronously before any await for iOS Safari.
+    // Layer 2: Start viewport-visible silent looping MP4 <video> synchronously before any await for iOS Safari.
     let videoAttempted = false;
     let createdVideo: VideoElementLike | null = null;
     let videoPromise: Promise<void> | void | null = null;
@@ -832,7 +851,8 @@ export class WakeLockManager {
         }
 
         const active = this.isActive();
-        if (active) {
+        const screenActive = this.hasActiveSentinel() || this.videoActive;
+        if (screenActive) {
           this.needsGestureFlag = false;
           this.detachGestureListeners();
         } else if (nativeAttempted || videoAttempted || audioAttempted) {

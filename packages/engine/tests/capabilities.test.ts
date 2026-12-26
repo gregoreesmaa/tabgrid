@@ -1138,7 +1138,7 @@ describe('WakeLockManager', () => {
     await mgr.disable();
   });
 
-  it('ScreenWakeLock starts native + 1x1 looping MP4 video synchronously, retries on gesture, and cleans up on disable', async () => {
+  it('ScreenWakeLock starts native + viewport-visible looping MP4 video synchronously, loops timeupdate, retries on click/touchend, and cleans up on disable', async () => {
     const docTarget = createMockEventTarget();
     const winTarget = createMockEventTarget();
     const appended: unknown[] = [];
@@ -1146,10 +1146,12 @@ describe('WakeLockManager', () => {
     interface MockVideo {
       src: string;
       muted: boolean;
+      defaultMuted?: boolean;
       loop: boolean;
       playsInline: boolean;
       width: number;
       height: number;
+      currentTime: number;
       paused: boolean;
       style: { cssText: string };
       attrs: Record<string, string>;
@@ -1163,6 +1165,7 @@ describe('WakeLockManager', () => {
       addEventListener: (type: string, fn: () => void) => void;
       removeEventListener: (type: string, fn: () => void) => void;
       dispatch: (type: string) => void;
+      listenerCount: (type: string) => number;
     }
 
     const videos: MockVideo[] = [];
@@ -1182,10 +1185,12 @@ describe('WakeLockManager', () => {
         const video: MockVideo = {
           src: '',
           muted: false,
+          defaultMuted: false,
           loop: false,
           playsInline: false,
           width: 0,
           height: 0,
+          currentTime: 0,
           paused: true,
           style: { cssText: '' },
           attrs: {},
@@ -1212,7 +1217,8 @@ describe('WakeLockManager', () => {
           },
           addEventListener: target.addEventListener,
           removeEventListener: target.removeEventListener,
-          dispatch: target.dispatch
+          dispatch: target.dispatch,
+          listenerCount: target.listenerCount
         };
         videos.push(video);
         return video;
@@ -1256,44 +1262,65 @@ describe('WakeLockManager', () => {
     expect(videos[0]!.play).toHaveBeenCalledTimes(1);
     expect(videos[0]!.src.startsWith('data:video/mp4;base64,')).toBe(true);
     expect(videos[0]!.muted).toBe(true);
+    expect(videos[0]!.defaultMuted).toBe(true);
     expect(videos[0]!.loop).toBe(true);
     expect(videos[0]!.playsInline).toBe(true);
-    expect(videos[0]!.width).toBe(1);
-    expect(videos[0]!.height).toBe(1);
+    expect(videos[0]!.width).toBe(10);
+    expect(videos[0]!.height).toBe(10);
     expect(videos[0]!.attrs).toMatchObject({
+      muted: '',
+      loop: '',
       playsinline: '',
       'webkit-playsinline': '',
       'aria-hidden': 'true'
     });
-    expect(videos[0]!.style.cssText).toContain('left:-9999px');
+    expect(videos[0]!.style.cssText).toBe(
+      'position:fixed;right:0;bottom:0;width:10px;height:10px;opacity:0.02;pointer-events:none;z-index:1;'
+    );
+    expect(videos[0]!.style.cssText).not.toContain('left:-9999px');
+    expect(videos[0]!.listenerCount('timeupdate')).toBe(1);
     expect(appended).toHaveLength(1);
 
-    // Both reject -> needsGesture = true, gesture listeners attached on window, video removed.
+    // Both reject -> needsGesture = true, iOS-valid gesture listeners attached on window, video removed.
     expect(await firstEnable).toBe(false);
     expect(wake.isActive).toBe(false);
     expect(wake.needsGesture).toBe(true);
     expect(videos[0]!.removed).toBe(true);
     expect(videos[0]!.src).toBe('');
-    expect(winTarget.listenerCount('pointerdown')).toBe(1);
-    expect(winTarget.listenerCount('touchstart')).toBe(1);
+    expect(videos[0]!.listenerCount('timeupdate')).toBe(0);
+    expect(winTarget.listenerCount('click')).toBe(1);
+    expect(winTarget.listenerCount('touchend')).toBe(1);
     expect(winTarget.listenerCount('keydown')).toBe(1);
+    expect(winTarget.listenerCount('pointerdown')).toBe(0);
+    expect(winTarget.listenerCount('touchstart')).toBe(0);
     expect(states[states.length - 1]).toEqual({
       active: false,
       needsGesture: true,
       layers: { native: false, video: false, audio: false, webLock: false }
     });
 
-    // Simulate user tap where native Wake Lock still fails (iOS fallback) but <video>.play() succeeds!
+    // Gesture fires while BOTH native and video are still blocked -> stays armed!
+    winTarget.dispatch('click');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(wake.isActive).toBe(false);
+    expect(wake.needsGesture).toBe(true);
+    expect(winTarget.listenerCount('click')).toBe(1);
+    expect(winTarget.listenerCount('touchend')).toBe(1);
+    expect(winTarget.listenerCount('keydown')).toBe(1);
+
+    // Simulate user touchend where native Wake Lock still fails (iOS fallback) but <video>.play() succeeds!
     playShouldReject = false;
-    winTarget.dispatch('pointerdown');
+    winTarget.dispatch('touchend');
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
 
     expect(wake.isActive).toBe(true);
     expect(wake.needsGesture).toBe(false);
-    expect(winTarget.listenerCount('pointerdown')).toBe(0);
-    expect(winTarget.listenerCount('touchstart')).toBe(0);
+    expect(winTarget.listenerCount('click')).toBe(0);
+    expect(winTarget.listenerCount('touchend')).toBe(0);
     expect(winTarget.listenerCount('keydown')).toBe(0);
     expect(states[states.length - 1]).toEqual({
       active: true,
@@ -1304,6 +1331,24 @@ describe('WakeLockManager', () => {
     const activeVideo = videos[videos.length - 1]!;
     expect(activeVideo.paused).toBe(false);
     expect(activeVideo.removed).toBe(false);
+
+    // timeupdate seeks back to 0 once currentTime >= 0.7 so iOS AVPlayer stays active.
+    activeVideo.currentTime = 0.5;
+    activeVideo.dispatch('timeupdate');
+    expect(activeVideo.currentTime).toBe(0.5);
+    activeVideo.currentTime = 0.7;
+    activeVideo.dispatch('timeupdate');
+    expect(activeVideo.currentTime).toBe(0);
+
+    // Seek errors are caught cleanly.
+    Object.defineProperty(activeVideo, 'currentTime', {
+      configurable: true,
+      get: () => 0.9,
+      set: () => {
+        throw new Error('InvalidStateError');
+      }
+    });
+    expect(() => activeVideo.dispatch('timeupdate')).not.toThrow();
 
     // Simulate visibilitychange -> visible while native wakeLock succeeds now.
     wakeLockShouldReject = false;
@@ -1325,8 +1370,11 @@ describe('WakeLockManager', () => {
     expect(activeVideo.src).toBe('');
     expect(activeVideo.loadCalled).toBe(true);
     expect(activeVideo.removed).toBe(true);
+    expect(activeVideo.listenerCount('timeupdate')).toBe(0);
     expect(docTarget.listenerCount('visibilitychange')).toBe(0);
-    expect(winTarget.listenerCount('pointerdown')).toBe(0);
+    expect(winTarget.listenerCount('click')).toBe(0);
+    expect(winTarget.listenerCount('touchend')).toBe(0);
+    expect(winTarget.listenerCount('keydown')).toBe(0);
   });
 
   it('starts silent Web Audio keep-alive synchronously on enable(), handles webkitAudioContext, and closes cleanly on disable()', async () => {
@@ -1380,13 +1428,14 @@ describe('WakeLockManager', () => {
       return ctx;
     });
 
+    const winTarget = createMockEventTarget();
     setMockNavigator({
       wakeLock: { request: vi.fn().mockRejectedValue(new Error('denied')) }
     });
     setMockWindow({
       webkitAudioContext: MockWebkitAudioContext,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn()
+      addEventListener: winTarget.addEventListener,
+      removeEventListener: winTarget.removeEventListener
     });
 
     const mgr = new WakeLockManager();
@@ -1402,13 +1451,17 @@ describe('WakeLockManager', () => {
     expect(ctx.source.start).toHaveBeenCalledTimes(1);
     expect(ctx.resume).toHaveBeenCalledTimes(1);
 
-    // Native failed, but audio succeeded -> isActive() true and needsGesture false.
+    // Native failed and no video layer active; audio alone prevents JS throttling
+    // but NOT screen dimming, so isActive() is true while needsGesture stays true.
     expect(await enablePromise).toBe(true);
     expect(mgr.isActive()).toBe(true);
-    expect(mgr.getNeedsGesture()).toBe(false);
+    expect(mgr.getNeedsGesture()).toBe(true);
+    expect(winTarget.listenerCount('click')).toBe(1);
+    expect(winTarget.listenerCount('touchend')).toBe(1);
+    expect(winTarget.listenerCount('keydown')).toBe(1);
     expect(mgr.getState()).toEqual({
       active: true,
-      needsGesture: false,
+      needsGesture: true,
       layers: { native: false, video: false, audio: true, webLock: false }
     });
 
@@ -1715,9 +1768,132 @@ describe('WakeLockManager', () => {
       audio: false,
       webLock: false
     });
-    expect(winTarget.listenerCount('pointerdown')).toBe(1);
-    expect(winTarget.listenerCount('touchstart')).toBe(1);
+    expect(winTarget.listenerCount('click')).toBe(1);
+    expect(winTarget.listenerCount('touchend')).toBe(1);
     expect(winTarget.listenerCount('keydown')).toBe(1);
+
+    await mgr.disable();
+  });
+
+  it('keeps needsGesture=true when both native and video fail even if audio succeeds, then clears on click', async () => {
+    const winTarget = createMockEventTarget();
+    let allowVideoPlay = false;
+
+    const createVideo = () => {
+      const target = createMockEventTarget();
+      const video = {
+        src: '',
+        muted: false,
+        defaultMuted: false,
+        loop: false,
+        playsInline: false,
+        width: 0,
+        height: 0,
+        currentTime: 0,
+        paused: true,
+        style: { cssText: '' },
+        setAttribute: vi.fn(),
+        play: vi.fn(async () => {
+          if (!allowVideoPlay) {
+            throw new DOMException('NotAllowedError', 'NotAllowedError');
+          }
+          video.paused = false;
+        }),
+        pause: vi.fn(() => {
+          video.paused = true;
+        }),
+        load: vi.fn(),
+        remove: vi.fn(),
+        addEventListener: target.addEventListener,
+        removeEventListener: target.removeEventListener
+      };
+      return video;
+    };
+
+    const audioCtx = {
+      state: 'suspended',
+      sampleRate: 44_100,
+      destination: {},
+      createBuffer: vi.fn(() => ({})),
+      createBufferSource: vi.fn(() => ({
+        buffer: null,
+        loop: false,
+        connect: vi.fn(),
+        start: vi.fn(),
+        stop: vi.fn(),
+        disconnect: vi.fn()
+      })),
+      createGain: vi.fn(() => ({
+        gain: { value: 1 },
+        connect: vi.fn(),
+        disconnect: vi.fn()
+      })),
+      resume: vi.fn(async () => {
+        audioCtx.state = 'running';
+      }),
+      close: vi.fn(async () => {
+        audioCtx.state = 'closed';
+      }),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    };
+
+    setMockDocument({
+      visibilityState: 'visible',
+      body: { appendChild: vi.fn() },
+      createElement: vi.fn(createVideo),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    });
+    setMockWindow({
+      AudioContext: vi.fn(function () {
+        return audioCtx;
+      }),
+      addEventListener: winTarget.addEventListener,
+      removeEventListener: winTarget.removeEventListener
+    });
+    setMockNavigator({
+      wakeLock: { request: vi.fn().mockRejectedValue(new DOMException('NotAllowedError', 'NotAllowedError')) }
+    });
+
+    const mgr = new WakeLockManager();
+    expect(await mgr.enable()).toBe(true);
+    expect(mgr.isActive()).toBe(true);
+    expect(mgr.getNeedsGesture()).toBe(true);
+    expect(mgr.getState()).toEqual({
+      active: true,
+      needsGesture: true,
+      layers: { native: false, video: false, audio: true, webLock: false }
+    });
+    expect(winTarget.listenerCount('click')).toBe(1);
+    expect(winTarget.listenerCount('touchend')).toBe(1);
+    expect(winTarget.listenerCount('keydown')).toBe(1);
+
+    // Click while video still fails keeps listeners armed and needsGesture true.
+    winTarget.dispatch('click');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mgr.getNeedsGesture()).toBe(true);
+    expect(winTarget.listenerCount('click')).toBe(1);
+
+    // Once video succeeds on click, needsGesture clears and gesture listeners detach.
+    allowVideoPlay = true;
+    winTarget.dispatch('click');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mgr.isActive()).toBe(true);
+    expect(mgr.getNeedsGesture()).toBe(false);
+    expect(mgr.getState().layers).toEqual({
+      native: false,
+      video: true,
+      audio: true,
+      webLock: false
+    });
+    expect(winTarget.listenerCount('click')).toBe(0);
+    expect(winTarget.listenerCount('touchend')).toBe(0);
+    expect(winTarget.listenerCount('keydown')).toBe(0);
 
     await mgr.disable();
   });
