@@ -17,14 +17,28 @@ export interface FleetPanelProps {
 function workerBadgeClass(status: WorkerRecord['status']): string {
   switch (status) {
     case 'online':
-      return 'border-ok/30 bg-ok/12 text-ok';
+      return 'border-emerald-500/25 bg-emerald-500/[0.08] text-emerald-300 light:text-emerald-700';
     case 'busy':
-      return 'border-accent/35 bg-accent/15 text-accent';
+      return 'border-indigo-500/25 bg-indigo-500/[0.08] text-indigo-300 light:text-indigo-700';
     case 'reconnecting':
-      return 'border-warn/35 bg-warn/15 text-warn';
+      return 'border-amber-500/25 bg-amber-500/[0.08] text-amber-300 light:text-amber-700';
     case 'offline':
     default:
-      return 'border-border bg-elevated text-muted';
+      return 'border-border bg-subtle text-muted';
+  }
+}
+
+function workerDotColor(status: WorkerRecord['status']): string {
+  switch (status) {
+    case 'online':
+      return '#10b981';
+    case 'busy':
+      return '#6366f1';
+    case 'reconnecting':
+      return '#fbbf24';
+    case 'offline':
+    default:
+      return '#64748b';
   }
 }
 
@@ -151,100 +165,107 @@ export function FleetPanel(props: FleetPanelProps) {
 
   return (
     <section
-      class="flex flex-col gap-4 rounded-2xl border border-border bg-surface/90 p-4 shadow-[var(--tg-shadow-panel)] animate-[var(--animate-panel-in)] sm:p-5"
+      class="flex flex-col gap-5 rounded-2xl border border-border bg-surface/95 p-5 shadow-[var(--tg-shadow-panel)] animate-[var(--animate-panel-in)] sm:p-6"
       aria-label="Connected Fleet"
     >
       <header class="flex flex-wrap items-start justify-between gap-3">
         <div class="min-w-0">
-          <h2 class="text-base font-semibold tracking-tight text-ink sm:text-lg">
+          <h2 class="text-base font-semibold tracking-[-0.015em] text-ink sm:text-[17px]">
             Connected Fleet
           </h2>
           <p class="mt-0.5 text-xs text-muted">
-            Live hardware inventory of every device connected to the coordinator.
+            Hardware inventory and live status across connected coordinator devices.
           </p>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            class={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+            class={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors duration-200 ${
               radarOpen()
-                ? 'border-accent/40 bg-accent/12 text-accent'
-                : 'border-border bg-elevated/80 text-muted hover:border-border-strong hover:text-ink'
+                ? 'border-border-strong bg-elevated text-ink'
+                : 'border-border bg-transparent text-muted hover:border-border-strong hover:text-ink'
             }`}
             aria-expanded={radarOpen()}
             onClick={() => setRadarOpen((open) => !open)}
           >
             <svg
-              class="h-3.5 w-3.5 shrink-0"
+              class="h-3.5 w-3.5 shrink-0 text-muted"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              stroke-width="2"
+              stroke-width="1.75"
               stroke-linecap="round"
               stroke-linejoin="round"
               aria-hidden="true"
             >
-              <circle cx="12" cy="12" r="9" />
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 12l6-6" />
+              <circle cx="12" cy="12" r="2.5" />
+              <circle cx="5" cy="18" r="1.75" />
+              <circle cx="19" cy="18" r="1.75" />
+              <circle cx="12" cy="4.5" r="1.75" />
+              <path d="M12 7v2.5M10.2 13.7 6.5 16.7M13.8 13.7l3.7 3" />
             </svg>
             Topology Radar
-            <span class="font-mono text-[10px] opacity-80">
+            <span class="font-mono text-[10px] tabular-nums text-dim">
               {summary().active}/{visibleWorkers().length}
             </span>
           </button>
 
           <span
-            class={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+            class={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
               props.connected
-                ? 'border-ok/30 bg-ok/12 text-ok'
-                : 'border-warn/35 bg-warn/15 text-warn'
+                ? 'border-border bg-subtle/60 text-muted'
+                : 'border-amber-500/25 bg-amber-500/[0.08] text-amber-300 light:text-amber-700'
             }`}
           >
-            <span class="h-1.5 w-1.5 rounded-full bg-current" />
+            <span
+              class="h-1.5 w-1.5 rounded-full"
+              style={{ background: props.connected ? '#10b981' : '#fbbf24' }}
+            />
             {props.connected ? 'SSE Live' : 'Reconnecting'}
           </span>
         </div>
       </header>
 
-      <div class="fleet-summary flex flex-wrap items-center gap-2 rounded-xl border border-border bg-subtle/70 p-2 lg:flex-nowrap lg:justify-between">
-        <div class="flex min-w-[78px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+      <div class="fleet-summary flex flex-wrap divide-y divide-border rounded-xl border border-border bg-subtle/40 lg:flex-nowrap lg:divide-x lg:divide-y-0">
+        <div class="flex min-w-[96px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
           <span class="text-[11px] font-medium text-muted">Online</span>
-          <span class="font-mono text-sm font-semibold tabular-nums text-ok">
+          <span
+            class={`text-sm font-semibold tabular-nums ${
+              summary().online > 0 ? 'text-emerald-400 light:text-emerald-700' : 'text-ink'
+            }`}
+          >
             {summary().online}
           </span>
         </div>
-        <div class="flex min-w-[74px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+        <div class="flex min-w-[88px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
           <span class="text-[11px] font-medium text-muted">Busy</span>
-          <span class="font-mono text-sm font-semibold tabular-nums text-accent">
+          <span
+            class={`text-sm font-semibold tabular-nums ${
+              summary().busy > 0 ? 'text-indigo-400 light:text-indigo-700' : 'text-ink'
+            }`}
+          >
             {summary().busy}
           </span>
         </div>
-        <div class="flex min-w-[96px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+        <div class="flex min-w-[116px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
           <span class="text-[11px] font-medium text-muted">Total Cores</span>
-          <span class="font-mono text-sm font-semibold tabular-nums text-ink">
-            {summary().totalCores}
-          </span>
+          <span class="text-sm font-semibold tabular-nums text-ink">{summary().totalCores}</span>
         </div>
-        <div class="flex min-w-[116px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+        <div class="flex min-w-[128px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
           <span class="text-[11px] font-medium text-muted">WebGPU Nodes</span>
-          <span class="font-mono text-sm font-semibold tabular-nums text-ink">
-            {summary().gpuNodes}
-          </span>
+          <span class="text-sm font-semibold tabular-nums text-ink">{summary().gpuNodes}</span>
         </div>
-        <div class="flex min-w-[104px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+        <div class="flex min-w-[120px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
           <span class="text-[11px] font-medium text-muted">Total Disk</span>
-          <span class="font-mono text-sm font-semibold tabular-nums text-ink">
+          <span class="text-sm font-semibold tabular-nums text-ink">
             {summary().totalDiskBytes > 0 ? formatBytes(summary().totalDiskBytes) : '0 B'}
           </span>
         </div>
         <Show when={summary().npuNodes > 0}>
-          <div class="flex min-w-[104px] flex-1 items-baseline justify-between gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5">
+          <div class="flex min-w-[116px] flex-1 items-baseline justify-between gap-3 px-3.5 py-2.5">
             <span class="text-[11px] font-medium text-muted">NPU Nodes</span>
-            <span class="font-mono text-sm font-semibold tabular-nums text-npu">
-              {summary().npuNodes}
-            </span>
+            <span class="text-sm font-semibold tabular-nums text-ink">{summary().npuNodes}</span>
           </div>
         </Show>
       </div>
@@ -261,22 +282,25 @@ export function FleetPanel(props: FleetPanelProps) {
       <Show
         when={visibleWorkers().length > 0}
         fallback={
-          <div class="rounded-xl border border-dashed border-border-strong bg-subtle/40 px-4 py-8 text-center text-xs text-muted">
+          <div class="rounded-xl border border-dashed border-border-strong bg-subtle/30 px-5 py-10 text-center text-xs text-muted">
             No devices are currently registered with the coordinator. Click{' '}
-            <strong class="font-semibold text-ink">Subscribe to Tasks</strong> on the first tab to
+            <strong class="font-medium text-ink">Subscribe to Tasks</strong> on the first tab to
             join the fleet.
           </div>
         }
       >
         <Show when={selectedWorker()}>
           {(worker) => (
-            <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent/10 px-3 py-2 text-xs text-ink">
-              <span>
-                Focused row: <strong class="font-semibold">{worker().name || worker().id}</strong>
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-strong bg-elevated/70 px-3.5 py-2 text-xs text-ink">
+              <span class="inline-flex items-center gap-2">
+                <span class="h-1.5 w-1.5 rounded-full bg-indigo-500" />
+                <span>
+                  Focused row: <strong class="font-semibold">{worker().name || worker().id}</strong>
+                </span>
               </span>
               <button
                 type="button"
-                class="cursor-pointer rounded-full border border-accent/40 bg-accent/15 px-2.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent/25"
+                class="cursor-pointer rounded-md border border-border bg-surface px-2.5 py-0.5 text-[11px] font-medium text-muted transition-colors duration-200 hover:border-border-strong hover:text-ink"
                 onClick={() => setSelectedId(null)}
               >
                 Clear selection
@@ -285,18 +309,18 @@ export function FleetPanel(props: FleetPanelProps) {
           )}
         </Show>
 
-        <div class="w-full overflow-x-auto rounded-xl border border-border bg-subtle/30">
+        <div class="w-full overflow-x-auto rounded-xl border border-border bg-surface">
           <table class="block w-full border-collapse md:table">
-            <thead class="hidden border-b border-border bg-subtle/80 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-dim md:table-header-group">
+            <thead class="hidden border-b border-border bg-subtle/50 text-left text-[11px] font-medium uppercase tracking-[0.06em] text-dim md:table-header-group">
               <tr>
-                <th class="px-3 py-2.5">Device</th>
-                <th class="px-3 py-2.5">Status</th>
-                <th class="px-3 py-2.5">Hardware</th>
-                <th class="px-3 py-2.5">Tasks</th>
-                <th class="px-3 py-2.5">Live</th>
+                <th class="px-4 py-3">Device</th>
+                <th class="px-4 py-3">Status</th>
+                <th class="px-4 py-3">Hardware</th>
+                <th class="px-4 py-3">Tasks</th>
+                <th class="px-4 py-3 text-right md:text-left">Live</th>
               </tr>
             </thead>
-            <tbody class="grid gap-2.5 p-2.5 md:table-row-group md:divide-y md:divide-border md:p-0">
+            <tbody class="grid gap-2.5 p-3 md:table-row-group md:divide-y md:divide-border/70 md:p-0">
               <For each={visibleWorkers()}>
                 {(worker) => {
                   const caps = () => worker.capabilities;
@@ -308,12 +332,10 @@ export function FleetPanel(props: FleetPanelProps) {
 
                   return (
                     <tr
-                      class={`grid cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-start gap-y-2 rounded-xl border p-3 transition-colors md:table-row md:rounded-none md:border-0 md:p-0 ${
+                      class={`grid cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-start gap-y-2.5 rounded-xl border p-3.5 transition-colors duration-200 md:table-row md:rounded-none md:border-0 md:p-0 ${
                         isSelected()
-                          ? 'selected-row border-accent/45 bg-accent/12 md:bg-accent/10'
-                          : isLocal()
-                            ? 'border-accent/20 bg-surface/90 hover:bg-elevated/60 md:bg-accent/[0.03]'
-                            : 'border-border bg-surface/80 hover:bg-elevated/60 md:bg-transparent'
+                          ? 'selected-row border-indigo-500/35 bg-indigo-500/[0.06] md:shadow-[inset_2px_0_0_#6366f1]'
+                          : 'border-border bg-surface hover:bg-elevated/55 md:bg-transparent'
                       }`}
                       tabIndex={0}
                       data-worker-id={worker.id}
@@ -326,110 +348,112 @@ export function FleetPanel(props: FleetPanelProps) {
                         }
                       }}
                     >
-                      <td class="col-start-1 row-start-1 min-w-0 pr-2 md:table-cell md:px-3 md:py-2.5 md:align-top">
-                        <div class="truncate text-sm font-semibold text-ink">
-                          {worker.name || worker.id}
-                        </div>
-                        <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-dim">
-                          <span class="font-mono">{worker.id.slice(0, 12)}</span>
+                      <td class="col-start-1 row-start-1 min-w-0 pr-3 md:table-cell md:px-4 md:py-3.5 md:align-top">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <span class="truncate text-sm font-medium text-ink">
+                            {worker.name || worker.id}
+                          </span>
                           <Show when={isLocal()}>
-                            <span class="inline-flex items-center rounded-full border border-accent/35 bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                            <span class="inline-flex items-center rounded-md border border-border bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-muted">
                               This device
                             </span>
                           </Show>
-                          <span class="font-mono text-dim">
-                            {formatRelativeTime(worker.lastHeartbeatAt)}
-                          </span>
+                        </div>
+                        <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-dim tabular-nums">
+                          <span class="font-mono">{worker.id.slice(0, 12)}</span>
+                          <span aria-hidden="true">{'\u00b7'}</span>
+                          <span>{formatRelativeTime(worker.lastHeartbeatAt)}</span>
                         </div>
                       </td>
 
-                      <td class="col-start-2 row-start-1 justify-self-end md:table-cell md:px-3 md:py-2.5 md:align-top">
+                      <td class="col-start-2 row-start-1 justify-self-end md:table-cell md:px-4 md:py-3.5 md:align-top">
                         <span
-                          class={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${workerBadgeClass(worker.status)}`}
+                          class={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize whitespace-nowrap transition-colors duration-200 ${workerBadgeClass(worker.status)}`}
                         >
-                          <span class="h-1.5 w-1.5 rounded-full bg-current" />
+                          <span
+                            class="h-1.5 w-1.5 rounded-full"
+                            style={{ background: workerDotColor(worker.status) }}
+                          />
                           {worker.status}
                         </span>
                       </td>
 
-                      <td class="col-span-2 row-start-2 md:table-cell md:px-3 md:py-2.5 md:align-top">
-                        <div class="flex flex-wrap items-center gap-1.5">
-                          <Show
-                            when={caps().webgpu}
-                            fallback={
-                              <span class="inline-flex items-center rounded-md border border-border bg-elevated px-1.5 py-0.5 text-[11px] text-dim">
-                                No GPU
+                      <td class="col-span-2 row-start-2 md:table-cell md:px-4 md:py-3.5 md:align-top">
+                        <div class="flex flex-col gap-1">
+                          <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                            <Show
+                              when={caps().webgpu}
+                              fallback={<span class="text-dim">No GPU</span>}
+                            >
+                              <span class="font-medium text-ink">
+                                {caps().gpuRenderer || caps().gpuVendor || 'WebGPU'}
                               </span>
-                            }
-                          >
-                            <span class="inline-flex items-center gap-1 rounded-md border border-accent/30 bg-accent/12 px-1.5 py-0.5 text-[11px] font-medium text-accent">
-                              <span>{caps().gpuRenderer || caps().gpuVendor || 'WebGPU'}</span>
                               <Show when={caps().shaderF16}>
-                                <span class="rounded bg-ok/20 px-1 text-[10px] font-semibold text-ok">
+                                <span class="rounded border border-border bg-elevated px-1 py-px text-[10px] font-medium text-muted">
                                   FP16
                                 </span>
                               </Show>
-                            </span>
-                          </Show>
+                            </Show>
 
-                          <span class="inline-flex items-center gap-1 rounded-md border border-border bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-ink">
+                            <Show when={caps().npu}>
+                              <span class="rounded border border-border bg-elevated px-1.5 py-px text-[10px] font-medium text-ink">
+                                {caps().npuBackend || 'WebNN'}
+                              </span>
+                            </Show>
+
+                            <Show when={caps().gpuGflops}>
+                              <span class="text-[11px] font-medium tabular-nums text-muted">
+                                {formatGflops(caps().gpuGflops)}
+                              </span>
+                            </Show>
+                          </div>
+
+                          <div class="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] tabular-nums text-muted">
                             <span>{caps().cores} cores</span>
                             <span class="text-dim">{caps().platform}</span>
                             <Show when={caps().wasmSimd}>
-                              <span class="text-[10px] font-semibold text-accent">SIMD</span>
+                              <span class="text-dim">SIMD</span>
                             </Show>
-                          </span>
-
-                          <Show when={caps().memoryGb > 0}>
-                            <span class="inline-flex items-center rounded-md border border-border bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-muted">
-                              {caps().memoryGb} GiB
-                            </span>
-                          </Show>
-
-                          <Show when={caps().opfs}>
-                            <span class="inline-flex items-center rounded-md border border-border bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-muted">
-                              {caps().diskAvailableBytes
-                                ? `${formatBytes(caps().diskAvailableBytes)} free`
-                                : 'OPFS'}
-                            </span>
-                          </Show>
-
-                          <Show when={caps().npu}>
-                            <span class="inline-flex items-center rounded-md border border-npu/35 bg-npu/12 px-1.5 py-0.5 text-[11px] font-medium text-npu">
-                              {caps().npuBackend || 'WebNN'}
-                            </span>
-                          </Show>
-
-                          <span class="inline-flex items-center rounded-md border border-border bg-elevated/70 px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                            CPU: {formatGflops(caps().cpuGflops)}
-                          </span>
-
-                          <Show when={caps().gpuGflops}>
-                            <span class="inline-flex items-center rounded-md border border-flops/30 bg-flops/10 px-1.5 py-0.5 font-mono text-[10px] text-flops">
-                              GPU: {formatGflops(caps().gpuGflops)}
-                            </span>
-                          </Show>
-
-                          <For each={caps().tags}>
-                            {(tag) => (
-                              <span class="inline-flex items-center rounded-full border border-border bg-subtle px-1.5 py-0.5 text-[10px] text-dim">
-                                {tag}
+                            <Show when={caps().memoryGb > 0}>
+                              <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
+                              <span>{caps().memoryGb} GiB</span>
+                            </Show>
+                            <Show when={caps().opfs}>
+                              <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
+                              <span>
+                                {caps().diskAvailableBytes
+                                  ? `${formatBytes(caps().diskAvailableBytes)} free`
+                                  : 'OPFS'}
                               </span>
-                            )}
-                          </For>
-                        </div>
-                      </td>
+                            </Show>
+                            <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
+                            <span>CPU {formatGflops(caps().cpuGflops)}</span>
+                          </div>
 
-                      <td class="col-start-1 row-start-3 border-t border-border/60 pr-2 pt-2 font-mono text-[11px] tabular-nums md:table-cell md:border-0 md:px-3 md:py-2.5 md:align-top md:whitespace-nowrap">
-                        <div class="flex items-center gap-2 md:flex-col md:items-start md:gap-0.5">
-                          <span class="text-ink">{worker.completedTasks} ok</span>
-                          <Show when={worker.failedTasks > 0}>
-                            <span class="text-err">{worker.failedTasks} fail</span>
+                          <Show when={caps().tags.length > 0}>
+                            <div class="mt-0.5 flex flex-wrap items-center gap-1">
+                              <For each={caps().tags}>
+                                {(tag) => (
+                                  <span class="inline-flex items-center rounded border border-border/80 bg-subtle/60 px-1.5 py-px text-[10px] text-dim">
+                                    {tag}
+                                  </span>
+                                )}
+                              </For>
+                            </div>
                           </Show>
                         </div>
                       </td>
 
-                      <td class="col-start-2 row-start-3 justify-self-stretch border-t border-border/60 pt-2 text-right font-mono text-[11px] tabular-nums md:table-cell md:border-0 md:px-3 md:py-2.5 md:text-left md:align-top md:whitespace-nowrap">
+                      <td class="col-start-1 row-start-3 border-t border-border/60 pr-2 pt-2.5 text-xs tabular-nums md:table-cell md:border-0 md:px-4 md:py-3.5 md:align-top md:whitespace-nowrap">
+                        <div class="flex items-center gap-2 md:flex-col md:items-start md:gap-0.5">
+                          <span class="font-medium text-ink">{worker.completedTasks} ok</span>
+                          <Show when={worker.failedTasks > 0}>
+                            <span class="text-[11px] text-err">{worker.failedTasks} fail</span>
+                          </Show>
+                        </div>
+                      </td>
+
+                      <td class="col-start-2 row-start-3 justify-self-stretch border-t border-border/60 pt-2.5 text-right text-[11px] tabular-nums md:table-cell md:border-0 md:px-4 md:py-3.5 md:text-left md:align-top md:whitespace-nowrap">
                         <Show
                           when={telBits().length > 0 || goalLabel() !== null}
                           fallback={<span class="text-dim">-</span>}
@@ -440,7 +464,7 @@ export function FleetPanel(props: FleetPanelProps) {
                             </For>
                             <Show when={goalLabel()}>
                               {(label) => (
-                                <span class="inline-flex items-center rounded-full border border-accent/35 bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                                <span class="inline-flex items-center rounded-md border border-indigo-500/25 bg-indigo-500/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 light:text-indigo-700">
                                   {label()}
                                 </span>
                               )}

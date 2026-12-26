@@ -71,13 +71,13 @@ const WEBGPU_TEMPLATE: JobSpec = {
 const MAX_JSON_FILE_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 const CHIP_BTN =
-  'cursor-pointer rounded-full border border-border bg-elevated/70 px-2.5 py-1 text-[11px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink';
+  'cursor-pointer rounded-md border border-border bg-elevated/50 px-2.5 py-1 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink';
 
 const GHOST_BTN =
   'inline-flex cursor-pointer items-center justify-center rounded-lg border border-border bg-transparent px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50';
 
 const PRIMARY_BTN =
-  'inline-flex cursor-pointer items-center justify-center rounded-lg bg-accent-strong px-4 py-1.5 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-accent light:text-white disabled:cursor-not-allowed disabled:opacity-50';
+  'inline-flex cursor-pointer items-center justify-center rounded-lg bg-ink px-4 py-1.5 text-xs font-medium text-canvas transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50';
 
 export function EnqueueModal(props: EnqueueModalProps) {
   const [rawJson, setRawJson] = createSignal(
@@ -259,7 +259,7 @@ export function EnqueueModal(props: EnqueueModalProps) {
   return (
     <Show when={props.open}>
       <div
-        class="fixed inset-0 z-50 flex items-center justify-center bg-canvas/75 p-4 backdrop-blur-md"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm light:bg-slate-900/20"
         onClick={(e) => {
           if (e.target === e.currentTarget && !submitting()) {
             props.onClose();
@@ -268,7 +268,7 @@ export function EnqueueModal(props: EnqueueModalProps) {
       >
         <div
           ref={dialogRef}
-          class="flex max-h-[90dvh] w-full max-w-2xl flex-col gap-4 overflow-y-auto rounded-2xl border border-border-strong bg-surface p-5 shadow-2xl animate-panel-in"
+          class="flex max-h-[90dvh] w-full max-w-2xl flex-col gap-4 overflow-y-auto rounded-xl border border-border-strong bg-surface/95 p-5 backdrop-blur-xl shadow-[0_24px_64px_rgba(0,0,0,0.45)] light:shadow-[0_20px_50px_rgba(15,23,42,0.16)] animate-panel-in"
           role="dialog"
           aria-modal="true"
           aria-labelledby="enqueue-modal-title"
@@ -349,10 +349,10 @@ export function EnqueueModal(props: EnqueueModalProps) {
           </div>
 
           <div
-            class={`drop-zone flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 transition-colors ${
+            class={`drop-zone flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-3 transition-colors ${
               dragOver()
-                ? 'drag-over border-2 border-dashed border-accent bg-accent/10'
-                : 'border border-dashed border-border-strong bg-subtle/70'
+                ? 'drag-over border border-dashed border-accent/60 bg-accent/8'
+                : 'border border-dashed border-border-strong bg-subtle/40'
             }`}
             data-testid="json-drop-zone"
             onDragEnter={handleDragEnter}
@@ -401,7 +401,7 @@ export function EnqueueModal(props: EnqueueModalProps) {
               <span class="text-xs font-medium text-muted">JobSpec JSON</span>
               <textarea
                 ref={textareaRef}
-                class="min-h-64 w-full resize-y rounded-xl border border-border bg-subtle p-3 font-mono text-base sm:text-xs leading-relaxed text-ink transition-colors focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+                class="min-h-64 w-full resize-y rounded-lg border border-border bg-subtle/70 p-3 font-mono text-base sm:text-xs leading-relaxed text-ink transition-colors focus:border-border-strong focus:outline-none focus:ring-2 focus:ring-accent/25"
                 spellcheck={false}
                 value={rawJson()}
                 onInput={(e) => {
@@ -414,17 +414,17 @@ export function EnqueueModal(props: EnqueueModalProps) {
 
             <Show when={parsed().ok}>
               <div
-                class="flex items-center gap-2 rounded-lg border border-ok/30 bg-ok/10 px-3 py-2 text-xs text-ok"
+                class="flex items-center gap-2 rounded-lg border border-ok/25 bg-ok/8 px-3 py-2 text-xs text-ok"
                 role="status"
               >
-                <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
+                <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ok/85" />
                 <span>
                   Valid JobSpec:{' '}
-                  <strong class="font-semibold">
+                  <strong class="font-medium">
                     {(parsed() as { ok: true; value: JobSpec }).value.name}
                   </strong>{' '}
                   (
-                  <span class="font-mono">
+                  <span class="font-mono tabular-nums">
                     {(parsed() as { ok: true; value: JobSpec }).value.tasks.length}
                   </span>{' '}
                   tasks)
@@ -434,7 +434,7 @@ export function EnqueueModal(props: EnqueueModalProps) {
 
             <Show when={!parsed().ok}>
               <div
-                class="rounded-lg border border-err/30 bg-err/10 px-3 py-2 text-xs text-err"
+                class="rounded-lg border border-err/25 bg-err/8 px-3 py-2 text-xs text-err"
                 role="alert"
               >
                 {parsed().ok ? '' : (parsed() as { ok: false; error: string }).error}
@@ -443,7 +443,7 @@ export function EnqueueModal(props: EnqueueModalProps) {
 
             <Show when={submitError()}>
               <div
-                class="rounded-lg border border-err/30 bg-err/10 px-3 py-2 text-xs text-err"
+                class="rounded-lg border border-err/25 bg-err/8 px-3 py-2 text-xs text-err"
                 role="alert"
               >
                 {submitError()}

@@ -285,7 +285,7 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
 
   return (
     <section
-      class={`tg-terminal-join min-w-0 max-w-full rounded-2xl border border-border bg-surface shadow-[var(--tg-shadow-panel)] ${
+      class={`tg-terminal-join min-w-0 max-w-full rounded-xl border border-border bg-surface ${
         props.compact ? 'p-3.5 sm:p-4' : 'p-4 sm:p-5'
       }`}
       aria-label="Join via Terminal"
@@ -293,24 +293,21 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
       <div class="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div class="min-w-0">
           <div class="flex items-center gap-2">
-            <span
-              class="inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-accent/30 bg-accent/10 text-accent"
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
               aria-hidden="true"
+              class="shrink-0 text-dim"
             >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <polyline points="4 17 10 11 4 5" />
-                <line x1="12" y1="19" x2="20" y2="19" />
-              </svg>
-            </span>
+              <polyline points="4 17 10 11 4 5" />
+              <line x1="12" y1="19" x2="20" y2="19" />
+            </svg>
             <h3 class="text-sm font-semibold tracking-tight text-ink">
               Join via Terminal (No Clone Required)
             </h3>
@@ -321,7 +318,7 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
         </div>
 
         <div
-          class="inline-flex w-full shrink-0 items-center gap-1 rounded-xl border border-border bg-subtle p-1 sm:w-auto"
+          class="inline-flex w-full shrink-0 items-center gap-0.5 rounded-lg border border-border bg-subtle/70 p-0.5 sm:w-auto"
           role="group"
           aria-label="Terminal platform"
         >
@@ -331,10 +328,10 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
               return (
                 <button
                   type="button"
-                  class={`flex-1 cursor-pointer whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-semibold transition-colors sm:flex-none sm:px-2.5 sm:text-xs ${
+                  class={`flex-1 cursor-pointer whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium transition-colors sm:flex-none sm:px-2.5 sm:text-xs ${
                     active()
-                      ? 'bg-surface text-accent shadow-xs ring-1 ring-border-strong'
-                      : 'text-muted hover:bg-elevated/60 hover:text-ink'
+                      ? 'bg-elevated text-ink ring-1 ring-border-strong'
+                      : 'text-muted hover:text-ink'
                   }`}
                   aria-pressed={active()}
                   onClick={() => handleSelectPlatform(option.id)}
@@ -349,18 +346,18 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
 
       <div class="mt-3 flex min-w-0 flex-col gap-2 sm:flex-row sm:items-stretch">
         <div
-          class="flex min-w-0 flex-1 cursor-text items-center gap-2 overflow-x-auto rounded-xl border border-white/10 bg-[#0b0f17] px-3 py-2.5 font-mono text-xs leading-relaxed text-slate-100"
+          class="flex min-w-0 flex-1 cursor-text items-center gap-2 overflow-x-auto rounded-lg border border-border bg-subtle px-3 py-2 font-mono text-xs leading-relaxed text-ink"
           onClick={selectCommandText}
         >
           <span
-            class="shrink-0 select-none font-semibold text-sky-400"
+            class="shrink-0 select-none font-medium text-dim"
             aria-hidden="true"
           >
             {platform() === 'powershell' ? 'PS>' : '$'}
           </span>
           <code
             ref={codeEl}
-            class="whitespace-nowrap font-mono text-slate-100 selection:bg-sky-500/30"
+            class="whitespace-nowrap font-mono text-ink"
             data-testid="terminal-join-command"
           >
             {command()}
@@ -369,10 +366,10 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
 
         <button
           type="button"
-          class={`inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition-colors sm:py-0 ${
+          class={`inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors sm:py-0 ${
             copied()
-              ? 'border-ok/40 bg-ok/15 text-ok'
-              : 'border-border-strong bg-elevated text-ink hover:border-accent/50 hover:text-accent'
+              ? 'border-ok/30 bg-ok/10 text-ok'
+              : 'border-border bg-elevated text-ink hover:border-border-strong hover:bg-subtle'
           }`}
           aria-label={copied() ? 'Copied!' : 'Copy terminal join command'}
           onClick={() => void handleCopy()}
@@ -416,9 +413,9 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
         </button>
       </div>
 
-      <p class="mt-2 text-[11px] leading-relaxed text-dim">
+      <p class="mt-2.5 text-[11px] leading-relaxed text-dim">
         Optional native GPU/NPU:{' '}
-        <code class="rounded bg-subtle px-1 py-0.5 font-mono text-[10px] text-muted">
+        <code class="rounded border border-border/60 bg-subtle/70 px-1 py-0.5 font-mono text-[10.5px] text-muted">
           npm i -g onnxruntime-node webgpu
         </code>
       </p>

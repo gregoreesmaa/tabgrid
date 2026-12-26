@@ -16,39 +16,6 @@ export interface HardwareGridProps {
   onRebenchmark?: () => void;
 }
 
-const RESOURCE_THEME = {
-  gpu: {
-    topCapable: 'border-t-accent',
-    labelText: 'text-accent',
-    iconClass: 'text-accent'
-  },
-  cpu: {
-    topCapable: 'border-t-secondary',
-    labelText: 'text-secondary',
-    iconClass: 'text-secondary'
-  },
-  ram: {
-    topCapable: 'border-t-ok',
-    labelText: 'text-ok',
-    iconClass: 'text-ok'
-  },
-  disk: {
-    topCapable: 'border-t-warn',
-    labelText: 'text-warn',
-    iconClass: 'text-warn'
-  },
-  npu: {
-    topCapable: 'border-t-npu',
-    labelText: 'text-npu',
-    iconClass: 'text-npu'
-  },
-  flops: {
-    topCapable: 'border-t-flops',
-    labelText: 'text-flops',
-    iconClass: 'text-flops'
-  }
-} as const;
-
 const RESOURCE_HINTS: Record<ResourceId, string> = {
   gpu: 'Routes WebGPU & shader-f16 tasks',
   cpu: 'Parallel WASM SIMD & JS worker lanes',
@@ -59,10 +26,10 @@ const RESOURCE_HINTS: Record<ResourceId, string> = {
 };
 
 const PILL_BASE =
-  'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide leading-none whitespace-nowrap';
-const PILL_OK = `${PILL_BASE} border-ok/25 bg-ok/12 text-ok`;
-const PILL_ACCENT = `${PILL_BASE} border-accent/25 bg-accent/12 text-accent`;
-const PILL_MUTED = `${PILL_BASE} border-border bg-subtle/80 text-dim`;
+  'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[11px] font-medium leading-none whitespace-nowrap';
+const PILL_OK = `${PILL_BASE} border-ok/20 bg-ok/8 text-ok`;
+const PILL_ACCENT = `${PILL_BASE} border-border bg-elevated text-muted`;
+const PILL_MUTED = `${PILL_BASE} border-border bg-subtle/60 text-dim`;
 
 function RoutingHint(props: { id: string; kind: ResourceId }) {
   const text = () => RESOURCE_HINTS[props.kind];
@@ -92,19 +59,19 @@ function RoutingHint(props: { id: string; kind: ResourceId }) {
   );
 }
 
-function CardIcon(props: { kind: ResourceId }) {
+function CardIcon(props: { kind: ResourceId; capable: boolean }) {
   return (
     <svg
-      width="14"
-      height="14"
+      width="13"
+      height="13"
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
-      stroke-width="1.6"
+      stroke-width="1.5"
       stroke-linecap="round"
       stroke-linejoin="round"
       aria-hidden="true"
-      class={`shrink-0 ${RESOURCE_THEME[props.kind].iconClass}`}
+      class={`shrink-0 ${props.capable ? 'text-muted' : 'text-dim/70'}`}
     >
       {props.kind === 'gpu' && (
         <>
@@ -182,8 +149,8 @@ function EnableGuide(props: { guide: EnableGuidance | null }) {
   return (
     <Show when={props.guide}>
       {(g) => (
-        <details class="tg-enable-guide mt-1 rounded-lg border border-border bg-subtle/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted">
-          <summary class="cursor-pointer select-none font-semibold text-accent hover:text-accent-strong transition-colors">
+        <details class="tg-enable-guide mt-1 rounded-md border border-border bg-subtle/40 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted">
+          <summary class="cursor-pointer select-none font-medium text-ink/85 hover:text-ink transition-colors">
             How to enable
           </summary>
           <p class="mt-1.5 mb-1 text-ink">{g().summary}</p>
@@ -194,7 +161,7 @@ function EnableGuide(props: { guide: EnableGuidance | null }) {
             {(url) => (
               <a
                 href={url()}
-                class="inline-flex items-center gap-1.5 mt-2 max-w-full break-all rounded-lg bg-accent/15 px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent/25 transition-colors"
+                class="inline-flex items-center gap-1.5 mt-2 max-w-full break-all rounded-md border border-border bg-elevated px-2.5 py-1 text-xs font-medium text-ink hover:border-border-strong transition-colors"
               >
                 {g().actionLabel ?? `Open ${url()}`} →
               </a>
@@ -214,8 +181,9 @@ function computeBarPercent(value: number, maxValue: number): number {
 }
 
 function cardClass(kind: ResourceId, capable: boolean): string {
-  const accentTop = capable ? RESOURCE_THEME[kind].topCapable : 'border-t-border';
-  return `tg-hw-card tg-hw-card--${kind} flex min-w-0 flex-col gap-2 rounded-xl border border-border border-t-2 ${accentTop} bg-elevated/60 p-3.5 transition-colors hover:border-border-strong${capable ? ' hw-capable' : ''}`;
+  return `tg-hw-card tg-hw-card--${kind} flex min-w-0 flex-col gap-2 rounded-lg border border-border ${
+    capable ? 'bg-elevated/45' : 'bg-subtle/35'
+  } p-3.5 transition-colors hover:border-border-strong${capable ? ' hw-capable' : ''}`;
 }
 
 export function HardwareGrid(props: HardwareGridProps) {
@@ -285,7 +253,7 @@ export function HardwareGrid(props: HardwareGridProps) {
 
   return (
     <section
-      class="tg-hw-panel rounded-2xl border border-border bg-surface/90 p-4 sm:p-5 shadow-[var(--tg-shadow-panel)]"
+      class="tg-hw-panel rounded-xl border border-border bg-surface p-4 sm:p-5"
       aria-label="Device Hardware Resources"
     >
       <div class="mb-3.5 flex flex-wrap items-center justify-between gap-3">
@@ -302,7 +270,7 @@ export function HardwareGrid(props: HardwareGridProps) {
           <Show when={props.onRebenchmark}>
             <button
               type="button"
-              class="tg-rebenchmark-btn inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border-strong bg-elevated px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-50"
+              class="tg-rebenchmark-btn inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-elevated px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:border-border-strong hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-50"
               aria-busy={props.benchmarking ? 'true' : 'false'}
               disabled={isWorking()}
               onClick={() => props.onRebenchmark?.()}
@@ -317,7 +285,7 @@ export function HardwareGrid(props: HardwareGridProps) {
       <Show
         when={caps()}
         fallback={
-          <div class="rounded-xl border border-dashed border-border bg-subtle/40 px-4 py-6 text-center text-xs text-muted">
+          <div class="rounded-lg border border-dashed border-border bg-subtle/30 px-4 py-6 text-center text-xs text-muted">
             {props.probing
               ? 'Detecting GPU, CPU cores, RAM, disk quota, NPU, and FLOPS...'
               : 'Hardware capabilities have not been probed yet.'}
@@ -325,7 +293,7 @@ export function HardwareGrid(props: HardwareGridProps) {
         }
       >
         {(c) => (
-          <div class="tg-hw-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div class="tg-hw-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {/* GPU */}
             <article
               class={cardClass('gpu', c().webgpu)}
@@ -334,10 +302,8 @@ export function HardwareGrid(props: HardwareGridProps) {
               aria-describedby={hintId('gpu')}
             >
               <div class="flex items-center justify-between gap-2">
-                <span
-                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.gpu.labelText}`}
-                >
-                  <CardIcon kind="gpu" />
+                <span class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
+                  <CardIcon kind="gpu" capable={c().webgpu} />
                   <span>GPU</span>
                 </span>
                 <div class="flex flex-wrap items-center justify-end gap-1">
@@ -350,12 +316,12 @@ export function HardwareGrid(props: HardwareGridProps) {
                 </div>
               </div>
               <div
-                class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug"
+                class="truncate text-[15px] font-semibold tracking-tight text-ink tabular-nums leading-snug"
                 title={c().webgpu ? c().gpuRenderer || c().gpuVendor || 'WebGPU Adapter' : 'No WebGPU'}
               >
                 {c().webgpu ? c().gpuRenderer || c().gpuVendor || 'WebGPU Adapter' : 'No WebGPU'}
               </div>
-              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-snug text-muted tabular-nums">
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-relaxed text-dim tabular-nums">
                 <span>Vendor: {c().gpuVendor || 'Unknown'}</span>
                 <span>shader-f16: {c().shaderF16 ? 'Supported' : 'Not available'}</span>
                 <span>
@@ -374,20 +340,18 @@ export function HardwareGrid(props: HardwareGridProps) {
               aria-describedby={hintId('cpu')}
             >
               <div class="flex items-center justify-between gap-2">
-                <span
-                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.cpu.labelText}`}
-                >
-                  <CardIcon kind="cpu" />
+                <span class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
+                  <CardIcon kind="cpu" capable={true} />
                   <span>CPU &amp; CORES</span>
                 </span>
                 <span class={c().wasmSimd ? PILL_OK : PILL_MUTED}>
                   {c().wasmSimd ? 'WASM SIMD' : 'Scalar WASM'}
                 </span>
               </div>
-              <div class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug">
+              <div class="truncate text-[15px] font-semibold tracking-tight text-ink tabular-nums leading-snug">
                 {c().cores} Cores
               </div>
-              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-snug text-muted tabular-nums">
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-relaxed text-dim tabular-nums">
                 <span>Platform: {c().platform || 'Unknown'}</span>
                 <span>Wake Lock: {c().wakeLock ? 'Available' : 'Unsupported'}</span>
               </div>
@@ -403,20 +367,18 @@ export function HardwareGrid(props: HardwareGridProps) {
               aria-describedby={hintId('ram')}
             >
               <div class="flex items-center justify-between gap-2">
-                <span
-                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.ram.labelText}`}
-                >
-                  <CardIcon kind="ram" />
+                <span class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
+                  <CardIcon kind="ram" capable={c().memoryGb > 0} />
                   <span>RAM</span>
                 </span>
                 <span class={c().memoryGb > 0 ? PILL_ACCENT : PILL_MUTED}>
                   {c().memoryGb > 0 ? 'Reported' : 'Browser Hidden'}
                 </span>
               </div>
-              <div class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug">
+              <div class="truncate text-[15px] font-semibold tracking-tight text-ink tabular-nums leading-snug">
                 {c().memoryGb > 0 ? `${c().memoryGb} GiB` : 'Hidden'}
               </div>
-              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-snug text-muted tabular-nums">
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-relaxed text-dim tabular-nums">
                 <span>
                   {c().memoryGb > 0
                     ? 'Approximate navigator.deviceMemory hint'
@@ -435,17 +397,15 @@ export function HardwareGrid(props: HardwareGridProps) {
               aria-describedby={hintId('disk')}
             >
               <div class="flex items-center justify-between gap-2">
-                <span
-                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.disk.labelText}`}
-                >
-                  <CardIcon kind="disk" />
+                <span class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
+                  <CardIcon kind="disk" capable={c().opfs} />
                   <span>DISK</span>
                 </span>
                 <span class={c().opfs ? PILL_OK : PILL_MUTED}>
                   {c().opfs ? 'OPFS' : 'Unavailable'}
                 </span>
               </div>
-              <div class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug">
+              <div class="truncate text-[15px] font-semibold tracking-tight text-ink tabular-nums leading-snug">
                 {diskMetrics().free > 0
                   ? `${formatBytes(diskMetrics().free)} free`
                   : c().opfs
@@ -455,7 +415,7 @@ export function HardwareGrid(props: HardwareGridProps) {
               <Show when={diskMetrics().hasQuota}>
                 <div class="flex flex-col gap-1">
                   <div
-                    class="tg-opfs-meter h-1.5 w-full overflow-hidden rounded-full border border-border/60 bg-subtle"
+                    class="tg-opfs-meter h-1 w-full overflow-hidden rounded-full bg-subtle"
                     role="progressbar"
                     aria-label="OPFS free storage"
                     aria-valuemin={0}
@@ -464,9 +424,7 @@ export function HardwareGrid(props: HardwareGridProps) {
                   >
                     <div
                       class={`h-full rounded-full transition-all ${
-                        diskMetrics().freePct < 15
-                          ? 'bg-err'
-                          : 'bg-gradient-to-r from-warn to-ok'
+                        diskMetrics().freePct < 15 ? 'bg-err/85' : 'bg-ok/80'
                       }`}
                       style={{ width: `${diskMetrics().freePct}%` }}
                     />
@@ -477,7 +435,7 @@ export function HardwareGrid(props: HardwareGridProps) {
                   </div>
                 </div>
               </Show>
-              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-snug text-muted tabular-nums">
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-relaxed text-dim tabular-nums">
                 <span>
                   Quota: {diskMetrics().hasQuota ? formatBytes(diskMetrics().quota) : 'Unknown'}
                 </span>
@@ -495,10 +453,8 @@ export function HardwareGrid(props: HardwareGridProps) {
               aria-describedby={hintId('npu')}
             >
               <div class="flex items-center justify-between gap-2">
-                <span
-                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.npu.labelText}`}
-                >
-                  <CardIcon kind="npu" />
+                <span class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
+                  <CardIcon kind="npu" capable={Boolean(c().npu)} />
                   <span>NPU</span>
                 </span>
                 <span class={c().npu ? PILL_OK : PILL_MUTED}>
@@ -506,12 +462,12 @@ export function HardwareGrid(props: HardwareGridProps) {
                 </span>
               </div>
               <div
-                class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug"
+                class="truncate text-[15px] font-semibold tracking-tight text-ink tabular-nums leading-snug"
                 title={c().npu ? c().npuBackend || 'WebNN NPU' : 'No NPU'}
               >
                 {c().npu ? c().npuBackend || 'WebNN NPU' : 'No NPU'}
               </div>
-              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-snug text-muted tabular-nums">
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-relaxed text-dim tabular-nums">
                 <span>
                   {c().npu
                     ? 'Neural accelerator context detected'
@@ -530,27 +486,25 @@ export function HardwareGrid(props: HardwareGridProps) {
               aria-describedby={hintId('flops')}
             >
               <div class="flex items-center justify-between gap-2">
-                <span
-                  class={`inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${RESOURCE_THEME.flops.labelText}`}
-                >
-                  <CardIcon kind="flops" />
+                <span class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
+                  <CardIcon kind="flops" capable={flopsMetrics().hasAny} />
                   <span>FLOPS</span>
                 </span>
                 <span class={flopsMetrics().hasAny ? PILL_ACCENT : PILL_MUTED}>
                   {flopsMetrics().hasAny ? 'Measured' : 'Pending'}
                 </span>
               </div>
-              <div class="truncate text-base font-semibold tracking-tight text-ink tabular-nums leading-snug">
+              <div class="truncate text-[15px] font-semibold tracking-tight text-ink tabular-nums leading-snug">
                 CPU {formatGflops(c().cpuGflops)}
               </div>
               <div class="tg-flops-bars flex flex-col gap-1.5">
-                <div class="flex flex-col gap-0.5">
-                  <div class="flex justify-between text-[11px] text-muted tabular-nums">
+                <div class="flex flex-col gap-1">
+                  <div class="flex justify-between text-[11px] text-dim tabular-nums">
                     <span>CPU</span>
                     <span class="font-mono text-ink/90">{formatGflops(c().cpuGflops)}</span>
                   </div>
                   <div
-                    class="h-1.5 w-full overflow-hidden rounded-full border border-border/60 bg-subtle"
+                    class="h-1 w-full overflow-hidden rounded-full bg-subtle"
                     role="progressbar"
                     aria-label="CPU benchmark throughput"
                     aria-valuemin={0}
@@ -558,18 +512,18 @@ export function HardwareGrid(props: HardwareGridProps) {
                     aria-valuenow={Math.round(flopsMetrics().cpuPct)}
                   >
                     <div
-                      class="h-full rounded-full bg-secondary transition-all"
+                      class="h-full rounded-full bg-muted/75 transition-all"
                       style={{ width: `${flopsMetrics().cpuPct}%` }}
                     />
                   </div>
                 </div>
-                <div class="flex flex-col gap-0.5">
-                  <div class="flex justify-between text-[11px] text-muted tabular-nums">
+                <div class="flex flex-col gap-1">
+                  <div class="flex justify-between text-[11px] text-dim tabular-nums">
                     <span>GPU</span>
                     <span class="font-mono text-ink/90">{formatGflops(c().gpuGflops)}</span>
                   </div>
                   <div
-                    class="h-1.5 w-full overflow-hidden rounded-full border border-border/60 bg-subtle"
+                    class="h-1 w-full overflow-hidden rounded-full bg-subtle"
                     role="progressbar"
                     aria-label="GPU benchmark throughput"
                     aria-valuemin={0}
@@ -577,7 +531,7 @@ export function HardwareGrid(props: HardwareGridProps) {
                     aria-valuenow={Math.round(flopsMetrics().gpuPct)}
                   >
                     <div
-                      class="h-full rounded-full bg-gradient-to-r from-accent to-flops transition-all"
+                      class="h-full rounded-full bg-accent/80 transition-all"
                       style={{ width: `${flopsMetrics().gpuPct}%` }}
                     />
                   </div>

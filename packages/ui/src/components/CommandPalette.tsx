@@ -345,7 +345,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   return (
     <Show when={props.open}>
       <div
-        class="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[clamp(3rem,12vh,7.5rem)] backdrop-blur-sm"
+        class="fixed inset-0 z-50 flex items-start justify-center bg-black/45 px-4 pt-[clamp(3rem,12vh,7.5rem)] backdrop-blur-sm light:bg-slate-900/20"
         onClick={(e) => {
           if (e.target === e.currentTarget) {
             props.onClose();
@@ -354,19 +354,19 @@ export function CommandPalette(props: CommandPaletteProps) {
       >
         <div
           ref={dialogRef}
-          class="flex max-h-[min(72dvh,560px)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border-strong bg-surface shadow-2xl animate-panel-in"
+          class="flex max-h-[min(72dvh,560px)] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border-strong bg-surface/95 backdrop-blur-xl shadow-[0_24px_64px_rgba(0,0,0,0.45)] light:shadow-[0_20px_50px_rgba(15,23,42,0.16)] animate-panel-in"
           role="dialog"
           aria-modal="true"
           aria-label="Command palette"
           onKeyDown={handleKeyDown}
         >
-          <div class="flex items-center gap-2.5 border-b border-border bg-elevated/80 px-4 py-3">
+          <div class="flex items-center gap-2.5 border-b border-border bg-surface/80 px-4 py-3">
             <svg
               class="h-4 w-4 shrink-0 text-dim"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              stroke-width="2"
+              stroke-width="1.8"
               stroke-linecap="round"
               stroke-linejoin="round"
               aria-hidden="true"
@@ -395,7 +395,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             />
             <button
               type="button"
-              class="inline-flex items-center rounded-md border border-border-strong bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted transition-colors hover:text-ink cursor-pointer"
+              class="inline-flex items-center rounded border border-border bg-subtle/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted transition-colors hover:border-border-strong hover:text-ink cursor-pointer"
               aria-label="Close command palette"
               onClick={() => props.onClose()}
             >
@@ -405,7 +405,7 @@ export function CommandPalette(props: CommandPaletteProps) {
 
           <div
             id="tg-palette-listbox"
-            class="flex flex-1 flex-col gap-2 overflow-y-auto p-2"
+            class="flex flex-1 flex-col gap-1.5 overflow-y-auto p-1.5"
             role="listbox"
             aria-label="Commands"
           >
@@ -429,7 +429,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                     <div role="group" aria-labelledby={headerId}>
                       <div
                         id={headerId}
-                        class="px-2.5 pt-1.5 pb-1 text-[10px] font-semibold tracking-wider text-dim uppercase"
+                        class="px-2.5 pt-2 pb-1 text-[11px] font-medium text-dim"
                       >
                         {section.group}
                       </div>
@@ -444,18 +444,18 @@ export function CommandPalette(props: CommandPaletteProps) {
                               id={`tg-palette-opt-${entry.command.id}`}
                               role="option"
                               aria-selected={isSelected()}
-                              class={`flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2 transition-colors ${
+                              class={`flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-2.5 py-2 transition-colors ${
                                 isSelected()
-                                  ? 'border-accent/35 bg-accent/12 text-ink'
-                                  : 'border-transparent text-muted hover:bg-elevated/60'
+                                  ? 'border-border bg-elevated text-ink'
+                                  : 'border-transparent text-muted hover:bg-elevated/50'
                               }`}
                               onMouseEnter={() => setActiveIndex(entry.flatIndex)}
                               onClick={() => executeCommand(entry.command)}
                             >
                               <div class="flex min-w-0 flex-col gap-0.5">
                                 <span
-                                  class={`truncate text-sm text-ink ${
-                                    isSelected() ? 'font-semibold' : 'font-medium'
+                                  class={`truncate text-sm ${
+                                    isSelected() ? 'font-medium text-ink' : 'font-normal text-ink/90'
                                   }`}
                                 >
                                   {entry.command.label}
@@ -469,8 +469,8 @@ export function CommandPalette(props: CommandPaletteProps) {
 
                               <Show when={entry.command.shortcut}>
                                 <kbd
-                                  class={`inline-flex min-w-[22px] shrink-0 items-center justify-center rounded-md border border-border-strong bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-tight shadow-xs ${
-                                    isSelected() ? 'text-accent' : 'text-dim'
+                                  class={`inline-flex min-w-[22px] shrink-0 items-center justify-center rounded border border-border bg-subtle/80 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-tight ${
+                                    isSelected() ? 'text-ink' : 'text-dim'
                                   }`}
                                 >
                                   {entry.command.shortcut}
@@ -487,28 +487,28 @@ export function CommandPalette(props: CommandPaletteProps) {
             </Show>
           </div>
 
-          <div class="flex flex-wrap items-center justify-between gap-2.5 border-t border-border bg-subtle/80 px-4 py-2 text-[11px] text-dim">
+          <div class="flex flex-wrap items-center justify-between gap-2.5 border-t border-border bg-surface/80 px-4 py-2 text-[11px] text-dim">
             <div class="flex items-center gap-3">
               <span class="inline-flex items-center gap-1.5">
-                <kbd class="inline-flex items-center rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted">
+                <kbd class="inline-flex items-center rounded border border-border bg-subtle px-1 py-0.5 font-mono text-[10px] leading-none text-muted">
                   ↑↓
                 </kbd>
                 <span>Navigate</span>
               </span>
               <span class="inline-flex items-center gap-1.5">
-                <kbd class="inline-flex items-center rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted">
+                <kbd class="inline-flex items-center rounded border border-border bg-subtle px-1 py-0.5 font-mono text-[10px] leading-none text-muted">
                   ↵
                 </kbd>
                 <span>Run</span>
               </span>
               <span class="inline-flex items-center gap-1.5">
-                <kbd class="inline-flex items-center rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted">
+                <kbd class="inline-flex items-center rounded border border-border bg-subtle px-1 py-0.5 font-mono text-[10px] leading-none text-muted">
                   Esc
                 </kbd>
                 <span>Close</span>
               </span>
             </div>
-            <span class="font-mono text-dim">
+            <span class="font-mono tabular-nums text-dim">
               {filtered().length} {filtered().length === 1 ? 'command' : 'commands'}
             </span>
           </div>

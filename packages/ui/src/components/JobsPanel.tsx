@@ -22,27 +22,27 @@ function jobBadgeClasses(status: JobRecord['status']): { pill: string; dot: stri
   switch (status) {
     case 'completed':
       return {
-        pill: 'border-ok/30 bg-ok/10 text-ok',
+        pill: 'border-ok/20 bg-ok/[0.08] text-ok',
         dot: 'bg-ok'
       };
     case 'running':
       return {
-        pill: 'border-accent/35 bg-accent/10 text-accent',
-        dot: 'bg-accent animate-pulse'
+        pill: 'border-secondary/25 bg-secondary/[0.08] text-secondary',
+        dot: 'bg-secondary'
       };
     case 'failed':
       return {
-        pill: 'border-err/30 bg-err/10 text-err',
+        pill: 'border-err/20 bg-err/[0.08] text-err',
         dot: 'bg-err'
       };
     case 'cancelled':
       return {
-        pill: 'border-warn/30 bg-warn/10 text-warn',
+        pill: 'border-warn/20 bg-warn/[0.08] text-warn',
         dot: 'bg-warn'
       };
     default:
       return {
-        pill: 'border-border bg-elevated text-muted',
+        pill: 'border-border bg-elevated/60 text-muted',
         dot: 'bg-dim'
       };
   }
@@ -51,15 +51,15 @@ function jobBadgeClasses(status: JobRecord['status']): { pill: string; dot: stri
 function progressFillClass(status: JobRecord['status']): string {
   switch (status) {
     case 'completed':
-      return 'bg-ok';
+      return 'bg-ok/85';
     case 'running':
-      return 'bg-gradient-to-r from-accent-strong via-accent to-secondary';
+      return 'bg-secondary';
     case 'failed':
-      return 'bg-err';
+      return 'bg-err/85';
     case 'cancelled':
-      return 'bg-warn';
+      return 'bg-warn/85';
     default:
-      return 'bg-dim';
+      return 'bg-dim/60';
   }
 }
 
@@ -247,13 +247,13 @@ function compactResult(result: unknown): unknown {
 }
 
 const GHOST_BTN =
-  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50';
+  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border/80 bg-surface/60 px-2.5 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50';
 
 const GHOST_DANGER_BTN =
-  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-err/25 bg-transparent px-3 py-1.5 text-xs font-medium text-err transition-colors hover:border-err/50 hover:bg-err/10 disabled:cursor-not-allowed disabled:opacity-50';
+  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-transparent bg-transparent px-2.5 py-1.5 text-xs font-medium text-err/90 transition-colors hover:border-err/25 hover:bg-err/[0.08] hover:text-err disabled:cursor-not-allowed disabled:opacity-50';
 
 const PRIMARY_BTN =
-  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-accent-strong px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-accent light:text-white disabled:cursor-not-allowed disabled:opacity-50';
+  'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-secondary px-3 py-1.5 text-xs font-medium text-slate-950 shadow-xs transition-colors hover:bg-secondary/90 light:text-white disabled:cursor-not-allowed disabled:opacity-50';
 
 export function JobsPanel(props: JobsPanelProps) {
   const [expandedJobId, setExpandedJobId] = createSignal<string | null>(null);
@@ -406,17 +406,17 @@ export function JobsPanel(props: JobsPanelProps) {
 
   return (
     <section
-      class="flex flex-col gap-5 rounded-2xl border border-border bg-surface/85 p-5 shadow-lg backdrop-blur-sm animate-panel-in"
+      class="flex flex-col gap-5 rounded-2xl border border-border bg-surface p-5 shadow-[var(--tg-shadow-panel)] animate-panel-in sm:p-6"
       aria-label="Jobs and Queue"
     >
-      <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+      <div class="flex flex-col gap-3.5 sm:flex-row sm:items-center sm:justify-between">
         <div class="min-w-0">
-          <h2 class="text-lg font-semibold tracking-tight text-ink">Jobs &amp; Queue</h2>
-          <p class="mt-0.5 text-sm text-muted">
+          <h2 class="text-base font-semibold tracking-tight text-ink">Jobs &amp; Queue</h2>
+          <p class="mt-0.5 text-xs leading-relaxed text-muted">
             Track distributed jobs, run quick demos, or enqueue a custom JSON spec.
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             class={GHOST_BTN}
@@ -447,7 +447,7 @@ export function JobsPanel(props: JobsPanelProps) {
       <Show
         when={props.jobs.length > 0}
         fallback={
-          <div class="rounded-xl border border-dashed border-border-strong bg-subtle/50 px-6 py-10 text-center text-sm text-muted">
+          <div class="rounded-xl border border-dashed border-border-strong/70 bg-subtle/40 px-6 py-12 text-center text-xs leading-relaxed text-muted">
             No jobs queued yet. Click{' '}
             <strong class="font-medium text-ink">Enqueue JSON Job</strong> or{' '}
             <strong class="font-medium text-ink">Launch Mandelbrot Demo</strong> to dispatch
@@ -455,7 +455,7 @@ export function JobsPanel(props: JobsPanelProps) {
           </div>
         }
       >
-        <div class="flex flex-col gap-3">
+        <div class="flex flex-col gap-2.5">
           <For each={props.jobs}>
             {(job) => {
               const progress = () => getJobProgress(job);
@@ -470,14 +470,14 @@ export function JobsPanel(props: JobsPanelProps) {
 
               return (
                 <article
-                  class="flex flex-col gap-3 rounded-xl border border-border bg-surface p-4 transition-colors hover:border-border-strong"
+                  class="flex flex-col gap-3 rounded-xl border border-border/80 bg-elevated/35 p-4 transition-colors hover:border-border-strong/80 hover:bg-elevated/55"
                   data-job-id={job.id}
                   data-status={job.status}
                 >
-                  <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div class="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
                     <div class="min-w-0 flex-1">
                       <div class="flex flex-wrap items-center gap-2">
-                        <h3 class="truncate text-sm font-semibold text-ink">{job.name}</h3>
+                        <h3 class="truncate text-sm font-medium text-ink">{job.name}</h3>
                         <span
                           class={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${badge().pill}`}
                         >
@@ -490,15 +490,7 @@ export function JobsPanel(props: JobsPanelProps) {
                       </Show>
                     </div>
 
-                    <div class="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        class={GHOST_BTN}
-                        aria-expanded={isExpanded()}
-                        onClick={() => void toggleResults(job.id)}
-                      >
-                        {isExpanded() ? 'Hide Results' : 'View Results'}
-                      </button>
+                    <div class="flex shrink-0 items-center gap-1">
                       <Show when={canCancel()}>
                         <button
                           type="button"
@@ -509,12 +501,34 @@ export function JobsPanel(props: JobsPanelProps) {
                           Cancel
                         </button>
                       </Show>
+                      <button
+                        type="button"
+                        class={GHOST_BTN}
+                        aria-expanded={isExpanded()}
+                        onClick={() => void toggleResults(job.id)}
+                      >
+                        <svg
+                          width="12"
+                          height="12"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          class={`shrink-0 text-dim transition-transform duration-200 ${isExpanded() ? 'rotate-90' : ''}`}
+                        >
+                          <polyline points="9 18 15 12 9 6" />
+                        </svg>
+                        {isExpanded() ? 'Hide Results' : 'View Results'}
+                      </button>
                     </div>
                   </div>
 
-                  <div class="flex flex-col gap-1.5">
+                  <div class="flex flex-col gap-2">
                     <div
-                      class="h-1.5 w-full overflow-hidden rounded-full bg-elevated"
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-subtle"
                       role="progressbar"
                       aria-label={`${job.name} progress`}
                       aria-valuemin={0}
@@ -522,20 +536,26 @@ export function JobsPanel(props: JobsPanelProps) {
                       aria-valuenow={pct()}
                     >
                       <div
-                        class={`h-full rounded-full transition-[width] duration-300 ease-out ${progressFillClass(job.status)}`}
+                        class={`h-full rounded-full transition-all duration-300 ease-out ${progressFillClass(job.status)}`}
                         style={{ width: `${pct()}%` }}
                       />
                     </div>
 
-                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div class="flex flex-wrap items-center gap-2.5 font-mono text-muted">
-                        <span>
+                    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs">
+                      <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-muted tabular-nums">
+                        <span class="font-mono text-[11px]">
                           {job.completedTasks} / {job.totalTasks} tasks complete
                         </span>
+                        <Show when={duration() !== undefined}>
+                          <span class="text-dim">·</span>
+                          <span class="font-mono text-[11px] text-dim">
+                            {formatDuration(duration())}
+                          </span>
+                        </Show>
                         <Show when={eta()}>
                           {(info) => (
                             <span
-                              class="tg-job-eta inline-flex items-center rounded-md border border-accent/25 bg-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-accent"
+                              class="tg-job-eta inline-flex items-center rounded-md border border-secondary/20 bg-secondary/[0.08] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-secondary"
                               title={info().title}
                             >
                               {info().label}
@@ -547,10 +567,10 @@ export function JobsPanel(props: JobsPanelProps) {
                       <div class="flex items-center gap-2.5">
                         <button
                           type="button"
-                          class={`tg-job-id-pill inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                          class={`tg-job-id-pill inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition-colors ${
                             isCopied()
-                              ? 'is-copied border-ok/35 bg-ok/10 text-ok'
-                              : 'border-border bg-subtle text-dim hover:border-border-strong hover:text-muted'
+                              ? 'is-copied border-ok/25 bg-ok/[0.08] text-ok'
+                              : 'border-border/70 bg-subtle/60 text-dim hover:border-border-strong hover:text-muted'
                           }`}
                           title={isCopied() ? 'Copied to clipboard' : `Copy job ID: ${job.id}`}
                           aria-label={isCopied() ? `Copied job ID ${job.id}` : `Copy job ID ${job.id}`}
@@ -560,8 +580,8 @@ export function JobsPanel(props: JobsPanelProps) {
                             when={isCopied()}
                             fallback={
                               <svg
-                                width="11"
-                                height="11"
+                                width="10"
+                                height="10"
                                 viewBox="0 0 24 24"
                                 fill="none"
                                 stroke="currentColor"
@@ -576,8 +596,8 @@ export function JobsPanel(props: JobsPanelProps) {
                             }
                           >
                             <svg
-                              width="11"
-                              height="11"
+                              width="10"
+                              height="10"
                               viewBox="0 0 24 24"
                               fill="none"
                               stroke="currentColor"
@@ -591,7 +611,7 @@ export function JobsPanel(props: JobsPanelProps) {
                           </Show>
                           <span>{isCopied() ? 'Copied' : `ID: ${job.id.slice(0, 12)}`}</span>
                         </button>
-                        <strong class="font-mono text-xs font-semibold text-ink">
+                        <strong class="min-w-[3rem] text-right font-mono text-xs font-semibold tabular-nums text-ink">
                           {formatPercent(progress())}
                         </strong>
                       </div>
@@ -599,16 +619,16 @@ export function JobsPanel(props: JobsPanelProps) {
                   </div>
 
                   <Show when={isExpanded()}>
-                    <div class="mt-1 flex flex-col gap-3 border-t border-border pt-3.5 animate-panel-in">
-                      <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted">
-                        <span class="rounded-md border border-border bg-subtle px-2 py-0.5">
+                    <div class="mt-0.5 flex flex-col gap-3 border-t border-border/70 pt-3.5 animate-panel-in">
+                      <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums text-muted">
+                        <span class="rounded-md border border-border/70 bg-subtle/60 px-2 py-0.5">
                           Pending: {job.pendingTasks}
                         </span>
                         <span
                           class={`rounded-md border px-2 py-0.5 ${
                             job.leasedTasks > 0
-                              ? 'border-accent/30 bg-accent/10 text-accent'
-                              : 'border-border bg-subtle'
+                              ? 'border-secondary/25 bg-secondary/[0.08] text-secondary'
+                              : 'border-border/70 bg-subtle/60'
                           }`}
                         >
                           Leased: {job.leasedTasks}
@@ -616,8 +636,8 @@ export function JobsPanel(props: JobsPanelProps) {
                         <span
                           class={`rounded-md border px-2 py-0.5 ${
                             job.completedTasks > 0
-                              ? 'border-ok/30 bg-ok/10 text-ok'
-                              : 'border-border bg-subtle'
+                              ? 'border-ok/20 bg-ok/[0.08] text-ok'
+                              : 'border-border/70 bg-subtle/60'
                           }`}
                         >
                           Done: {job.completedTasks}
@@ -625,37 +645,37 @@ export function JobsPanel(props: JobsPanelProps) {
                         <span
                           class={`rounded-md border px-2 py-0.5 ${
                             job.failedTasks > 0
-                              ? 'border-err/30 bg-err/10 text-err'
-                              : 'border-border bg-subtle'
+                              ? 'border-err/20 bg-err/[0.08] text-err'
+                              : 'border-border/70 bg-subtle/60'
                           }`}
                         >
                           Failed: {job.failedTasks}
                         </span>
                         <Show when={job.cancelledTasks > 0}>
-                          <span class="rounded-md border border-warn/30 bg-warn/10 px-2 py-0.5 text-warn">
+                          <span class="rounded-md border border-warn/20 bg-warn/[0.08] px-2 py-0.5 text-warn">
                             Cancelled: {job.cancelledTasks}
                           </span>
                         </Show>
                         <Show when={duration() !== undefined}>
-                          <span class="rounded-md border border-border bg-subtle px-2 py-0.5 text-dim">
+                          <span class="rounded-md border border-border/70 bg-subtle/60 px-2 py-0.5 text-dim">
                             Duration: {formatDuration(duration())}
                           </span>
                         </Show>
-                        <span class="rounded-md border border-border bg-subtle px-2 py-0.5 font-sans text-dim">
+                        <span class="rounded-md border border-border/70 bg-subtle/60 px-2 py-0.5 font-sans text-dim">
                           Created {formatRelativeTime(job.createdAt)}
                         </span>
                       </div>
 
                       <Show when={loadingResultsId() === job.id}>
                         <div class="flex items-center gap-2 text-xs text-muted">
-                          <span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-border-strong border-t-accent" />
+                          <span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-border-strong border-t-secondary" />
                           Loading task results...
                         </div>
                       </Show>
 
                       <Show when={resultsErrorMap()[job.id]}>
                         <div
-                          class="rounded-lg border border-err/30 bg-err/10 px-3 py-2 text-xs text-err"
+                          class="rounded-lg border border-err/25 bg-err/[0.08] px-3 py-2 text-xs text-err"
                           role="alert"
                         >
                           {resultsErrorMap()[job.id]}
@@ -671,7 +691,7 @@ export function JobsPanel(props: JobsPanelProps) {
                           return (
                             <>
                               <div class="tg-results-toolbar flex flex-wrap items-center justify-between gap-2">
-                                <span class="font-mono text-xs text-dim">
+                                <span class="font-mono text-[11px] tabular-nums text-dim">
                                   {tasks().length} {tasks().length === 1 ? 'task result' : 'task results'}
                                 </span>
                                 <div class="flex flex-wrap items-center gap-1.5">
@@ -699,19 +719,19 @@ export function JobsPanel(props: JobsPanelProps) {
                                   <For each={checkpointedTasks()}>
                                     {(task) => (
                                       <div
-                                        class="tg-task-checkpoint-row flex flex-wrap items-center gap-2 rounded-lg border border-border bg-subtle px-3 py-1.5 text-xs"
+                                        class="tg-task-checkpoint-row flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-subtle/60 px-3 py-1.5 text-xs"
                                         data-task-id={task.id}
                                       >
-                                        <span class="font-mono font-semibold text-ink">
+                                        <span class="font-mono font-medium text-ink">
                                           {task.key}
                                         </span>
-                                        <span class="rounded-md border border-border bg-elevated px-1.5 py-0.5 text-[11px] text-muted">
+                                        <span class="rounded-md border border-border/70 bg-elevated/70 px-1.5 py-0.5 text-[10.5px] text-muted">
                                           {task.status}
                                         </span>
                                         <Show when={task.checkpoint}>
                                           {(ckpt) => (
                                             <span
-                                              class="tg-checkpoint-badge rounded-md border border-accent/30 bg-accent/10 px-2 py-0.5 font-mono text-[11px] font-medium text-accent"
+                                              class="tg-checkpoint-badge rounded-md border border-secondary/25 bg-secondary/[0.08] px-2 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-secondary"
                                               title={ckpt().stage || ckpt().message || undefined}
                                             >
                                               ckpt #{ckpt().seq} · {formatPercent(ckpt().progress)}
@@ -719,7 +739,7 @@ export function JobsPanel(props: JobsPanelProps) {
                                           )}
                                         </Show>
                                         <Show when={task.resumedFromCheckpoint}>
-                                          <span class="tg-resumed-pill rounded-md border border-ok/30 bg-ok/10 px-2 py-0.5 text-[11px] font-medium text-ok">
+                                          <span class="tg-resumed-pill rounded-md border border-ok/20 bg-ok/[0.08] px-2 py-0.5 text-[10.5px] font-medium text-ok">
                                             resumed
                                           </span>
                                         </Show>
@@ -730,7 +750,7 @@ export function JobsPanel(props: JobsPanelProps) {
                               </Show>
 
                               <Show when={mosaic().tiles.length > 0}>
-                                <div class="rounded-xl border border-border bg-subtle/70 p-3">
+                                <div class="rounded-xl border border-border/70 bg-subtle/50 p-3">
                                   <MandelbrotMosaic
                                     tiles={mosaic().tiles}
                                     tilesX={mosaic().tilesX}
@@ -739,7 +759,7 @@ export function JobsPanel(props: JobsPanelProps) {
                                 </div>
                               </Show>
 
-                              <pre class="max-h-96 overflow-auto rounded-xl border border-border bg-subtle p-3.5 font-mono text-[11px] leading-relaxed text-muted">
+                              <pre class="max-h-96 overflow-auto rounded-xl border border-border/70 bg-subtle/70 p-3.5 font-mono text-[11px] leading-relaxed text-muted">
                                 {JSON.stringify(
                                   tasks().map((t) => ({
                                     key: t.key,

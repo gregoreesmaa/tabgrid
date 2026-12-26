@@ -456,9 +456,9 @@ export function App() {
   const paletteShortcutLabel = isApplePlatform() ? '⌘K' : 'Ctrl K';
 
   const tabClass = (tab: ActiveTab) =>
-    `inline-flex items-center justify-center gap-1 rounded-full px-2 py-1.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer sm:gap-1.5 sm:px-3.5 ${
+    `inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer sm:px-3 ${
       activeTab() === tab
-        ? 'bg-elevated text-ink shadow-sm ring-1 ring-border-strong'
+        ? 'bg-elevated text-ink ring-1 ring-border-strong'
         : 'text-muted hover:text-ink'
     }`;
 
@@ -486,7 +486,7 @@ export function App() {
         onClick={() => selectTab('fleet')}
       >
         <span>Fleet</span>
-        <span class="font-mono text-[10px] text-dim">{onlineWorkerCount()}</span>
+        <span class="font-mono text-[11px] tabular-nums text-dim">{onlineWorkerCount()}</span>
       </button>
       <button
         id="tab-jobs"
@@ -498,7 +498,7 @@ export function App() {
         onClick={() => selectTab('jobs')}
       >
         <span>Jobs</span>
-        <span class="font-mono text-[10px] text-dim">{activeJobCount()}</span>
+        <span class="font-mono text-[11px] tabular-nums text-dim">{activeJobCount()}</span>
       </button>
       <button
         id="tab-metrics"
@@ -520,24 +520,18 @@ export function App() {
       <header class="sticky top-0 z-30 pt-[env(safe-area-inset-top)]">
         <div
           aria-hidden="true"
-          class="pointer-events-none absolute inset-0 -z-10 border-b border-border bg-canvas/80 backdrop-blur-md"
+          class="pointer-events-none absolute inset-0 -z-10 border-b border-border bg-canvas/85 backdrop-blur-md"
         />
         <div class="mx-auto flex h-14 max-w-5xl items-center justify-between gap-3 px-4 sm:px-6">
-          <div class="flex items-center gap-2.5">
+          <div class="flex items-center gap-2">
             <h1 class="text-sm font-semibold tracking-tight text-ink">TabGrid</h1>
             <span
-              class="relative inline-flex h-2 w-2 shrink-0"
+              class={`inline-flex h-1.5 w-1.5 shrink-0 rounded-full ${
+                store.sseConnected() ? 'bg-ok/85' : 'bg-warn/85'
+              }`}
               role="status"
               title={store.sseConnected() ? 'Coordinator live' : 'Connecting SSE'}
             >
-              <Show when={store.sseConnected()}>
-                <span class="absolute inline-flex h-full w-full rounded-full bg-ok opacity-60 animate-pulse-ring" />
-              </Show>
-              <span
-                class={`relative inline-flex h-2 w-2 rounded-full ${
-                  store.sseConnected() ? 'bg-ok' : 'bg-warn'
-                }`}
-              />
               <span class="sr-only">
                 {store.sseConnected() ? 'Coordinator live' : 'Connecting SSE'}
               </span>
@@ -547,7 +541,7 @@ export function App() {
           <nav
             role="tablist"
             aria-label="TabGrid Views"
-            class="hidden sm:flex sm:items-center sm:gap-1 sm:rounded-full sm:border sm:border-border sm:bg-surface/70 sm:p-1"
+            class="hidden sm:flex sm:items-center sm:gap-0.5 sm:rounded-lg sm:border sm:border-border sm:bg-surface/60 sm:p-0.5"
             onKeyDown={handleTabListKeyDown}
           >
             {renderTabButtons()}
@@ -556,7 +550,7 @@ export function App() {
           <div class="flex items-center gap-1.5">
             <button
               type="button"
-              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-transparent px-2 text-xs font-medium text-muted transition-colors hover:border-border hover:bg-surface hover:text-ink cursor-pointer"
+              class="inline-flex h-8 items-center gap-1.5 rounded-md border border-transparent px-1.5 text-xs font-medium text-muted transition-colors hover:border-border hover:bg-surface/80 hover:text-ink cursor-pointer"
               aria-label="Open command palette"
               aria-haspopup="dialog"
               aria-expanded={paletteOpen()}
@@ -565,13 +559,13 @@ export function App() {
                 setPaletteOpen(true);
               }}
             >
-              <kbd class="inline-flex items-center rounded border border-border-strong bg-surface px-1.5 py-0.5 font-mono text-[11px] leading-none text-dim">
+              <kbd class="inline-flex items-center rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[11px] leading-none text-dim">
                 {paletteShortcutLabel}
               </kbd>
             </button>
             <button
               type="button"
-              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-muted transition-colors hover:border-border hover:bg-surface hover:text-ink cursor-pointer"
+              class="inline-flex h-8 w-8 items-center justify-center rounded-md border border-transparent text-muted transition-colors hover:border-border hover:bg-surface/80 hover:text-ink cursor-pointer"
               aria-label={`Switch to ${store.theme() === 'dark' ? 'light' : 'dark'} theme`}
               aria-pressed={store.theme() === 'light'}
               onClick={() => store.toggleTheme()}
@@ -656,18 +650,18 @@ export function App() {
             onStop={() => void store.stop()}
           />
 
-          <div class="flex flex-col gap-2.5">
-            <details class="group overflow-hidden rounded-xl border border-border bg-surface/60 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/80">
+          <div class="flex flex-col gap-2">
+            <details class="group overflow-hidden rounded-xl border border-border bg-surface/50 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/75">
               <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
                 <span class="flex items-center gap-2.5">
                   <DrawerChevron />
                   <span>Device Hardware</span>
                 </span>
-                <span class="rounded-full border border-border bg-elevated px-2.5 py-0.5 font-mono text-[11px] font-normal text-muted">
+                <span class="text-xs font-normal tabular-nums text-dim">
                   {hardwareSummary()}
                 </span>
               </summary>
-              <div class="border-t border-border p-4">
+              <div class="border-t border-border p-3.5">
                 <HardwareGrid
                   capabilities={store.capabilities()}
                   probing={store.probing()}
@@ -678,17 +672,17 @@ export function App() {
               </div>
             </details>
 
-            <details class="group overflow-hidden rounded-xl border border-border bg-surface/60 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/80">
+            <details class="group overflow-hidden rounded-xl border border-border bg-surface/50 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/75">
               <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
                 <span class="flex items-center gap-2.5">
                   <DrawerChevron />
                   <span>Join via Terminal</span>
                 </span>
-                <span class="rounded-full border border-border bg-elevated px-2.5 py-0.5 font-mono text-[11px] font-normal text-muted">
+                <span class="text-xs font-normal text-dim">
                   No clone
                 </span>
               </summary>
-              <div class="border-t border-border p-4">
+              <div class="border-t border-border p-3.5">
                 <TerminalJoinCard
                   coordinatorUrl={store.coordinatorUrl()}
                   onCopied={() =>
@@ -698,17 +692,17 @@ export function App() {
               </div>
             </details>
 
-            <details class="group overflow-hidden rounded-xl border border-border bg-surface/60 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/80">
+            <details class="group overflow-hidden rounded-xl border border-border bg-surface/50 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/75">
               <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
                 <span class="flex items-center gap-2.5">
                   <DrawerChevron />
                   <span>Activity Log</span>
                 </span>
-                <span class="rounded-full border border-border bg-elevated px-2.5 py-0.5 font-mono text-[11px] font-normal text-muted">
+                <span class="text-xs font-normal tabular-nums text-dim">
                   {activitySummary()}
                 </span>
               </summary>
-              <div class="border-t border-border p-4">
+              <div class="border-t border-border p-3.5">
                 <ActivityFeed entries={store.activity()} onClear={store.clearActivity} />
               </div>
             </details>
@@ -728,17 +722,17 @@ export function App() {
             connected={store.sseConnected()}
           />
 
-          <details class="group overflow-hidden rounded-xl border border-border bg-surface/60 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/80">
+          <details class="group overflow-hidden rounded-xl border border-border bg-surface/50 transition-colors hover:border-border-strong open:border-border-strong open:bg-surface/75">
             <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium text-ink select-none [&::-webkit-details-marker]:hidden">
               <span class="flex items-center gap-2.5">
                 <DrawerChevron />
                 <span>Join via Terminal</span>
               </span>
-              <span class="rounded-full border border-border bg-elevated px-2.5 py-0.5 font-mono text-[11px] font-normal text-muted">
+              <span class="text-xs font-normal text-dim">
                 No clone
               </span>
             </summary>
-            <div class="border-t border-border p-4">
+            <div class="border-t border-border p-3.5">
               <TerminalJoinCard
                 coordinatorUrl={store.coordinatorUrl()}
                 onCopied={() =>
@@ -793,7 +787,7 @@ export function App() {
       <nav
         role="tablist"
         aria-label="TabGrid Mobile Views"
-        class="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 gap-1 border-t border-border bg-surface/95 px-2 pt-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] backdrop-blur-md sm:hidden"
+        class="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 gap-1 border-t border-border bg-canvas/95 px-2 pt-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] backdrop-blur-md sm:hidden"
         onKeyDown={handleTabListKeyDown}
       >
         <button
@@ -817,7 +811,7 @@ export function App() {
           onClick={() => selectTab('fleet')}
         >
           <span>Fleet</span>
-          <span class="font-mono text-[10px] text-dim">{onlineWorkerCount()}</span>
+          <span class="font-mono text-[11px] tabular-nums text-dim">{onlineWorkerCount()}</span>
         </button>
         <button
           id="tab-jobs-mobile"
@@ -829,7 +823,7 @@ export function App() {
           onClick={() => selectTab('jobs')}
         >
           <span>Jobs</span>
-          <span class="font-mono text-[10px] text-dim">{activeJobCount()}</span>
+          <span class="font-mono text-[11px] tabular-nums text-dim">{activeJobCount()}</span>
         </button>
         <button
           id="tab-metrics-mobile"

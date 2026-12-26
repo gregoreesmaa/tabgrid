@@ -74,22 +74,39 @@ export interface VolunteerHeroProps {
 
 const CONCURRENCY_OPTIONS = [1, 2, 4, 6, 8] as const;
 const MAX_LOCAL_SAMPLES = 24;
+const BUSY_DWELL_MS = 650;
+const LONG_TASK_THRESHOLD_MS = 350;
 
-function statusPillClasses(status: NodeLifecycleState): string {
+function isTaskDetailVisible(entry: ActiveTaskView, nowMs: number): boolean {
+  if (entry.task.goal) {
+    return true;
+  }
+  if (Number.isFinite(entry.progress) && entry.progress > 0) {
+    return true;
+  }
+  if (Number.isFinite(entry.startedAt) && nowMs - entry.startedAt >= LONG_TASK_THRESHOLD_MS) {
+    return true;
+  }
+  return false;
+}
+
+function statusPillClasses(status: NodeLifecycleState, displayBusy = false): string {
   switch (status) {
     case 'online':
     case 'busy':
-      return 'border-ok/25 bg-ok/10 text-ok';
+      return displayBusy
+        ? 'border-accent/25 bg-accent/8 text-accent'
+        : 'border-ok/25 bg-ok/8 text-ok';
     case 'subscribing':
-      return 'border-accent/25 bg-accent/10 text-accent';
+      return 'border-accent/25 bg-accent/8 text-accent';
     case 'paused':
     case 'draining':
     case 'reconnecting':
-      return 'border-warn/25 bg-warn/10 text-warn';
+      return 'border-warn/25 bg-warn/8 text-warn';
     case 'error':
-      return 'border-err/25 bg-err/10 text-err';
+      return 'border-err/25 bg-err/8 text-err';
     default:
-      return 'border-border bg-elevated text-muted';
+      return 'border-border bg-elevated/80 text-muted';
   }
 }
 
@@ -253,14 +270,14 @@ function clampProgressPct(progress: number): number {
   return Math.max(0, Math.min(100, Math.round(progress * 100)));
 }
 
-function StatusRing(props: { status: NodeLifecycleState }) {
+function StatusRing(props: { status: NodeLifecycleState; busy?: boolean }) {
   const isRunning = () => props.status === 'online' || props.status === 'busy';
   const isSpinning = () =>
     props.status === 'subscribing' || props.status === 'reconnecting';
 
   return (
     <span
-      class="relative inline-flex h-3 w-3 shrink-0 items-center justify-center"
+      class="relative inline-flex h-2.5 w-2.5 shrink-0 items-center justify-center"
       aria-hidden="true"
     >
       <Show
@@ -270,7 +287,7 @@ function StatusRing(props: { status: NodeLifecycleState }) {
             when={isSpinning()}
             fallback={
               <span
-                class={`inline-flex h-2 w-2 rounded-full ${
+                class={`inline-flex h-2 w-2 rounded-full transition-colors duration-300 ${
                   props.status === 'idle' ? 'bg-dim' : 'bg-current'
                 }`}
               />
@@ -280,8 +297,10 @@ function StatusRing(props: { status: NodeLifecycleState }) {
           </Show>
         }
       >
-        <span class="absolute inline-flex h-2.5 w-2.5 animate-pulse-ring rounded-full bg-current opacity-60" />
-        <span class="relative inline-flex h-2 w-2 rounded-full bg-current" />
+        <Show when={props.busy}>
+          <span class="absolute inline-flex h-2.5 w-2.5 animate-pulse-ring rounded-full bg-current opacity-45" />
+        </Show>
+        <span class="relative inline-flex h-2 w-2 rounded-full bg-current transition-colors duration-300" />
       </Show>
     </span>
   );
@@ -292,6 +311,74 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   const [tagDraft, setTagDraft] = createSignal('');
   const [localSamples, setLocalSamples] = createSignal<ThroughputSample[]>([]);
   const [nowMs, setNowMs] = createSignal(Date.now());
+  const [taskClockMs, setTaskClockMs] = createSignal(Date.now());
+  const [displayBusy, setDisplayBusy] = createSignal(
+    (props.status === 'busy' || props.activeTasks.length > 0) &&
+      (props.status === 'online' || props.status === 'busy')
+  );
+
+  let busyDwellTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearBusyDwellTimer = () => {
+    if (busyDwellTimer !== undefined) {
+      clearTimeout(busyDwellTimer);
+      busyDwellTimer = undefined;
+    }
+  };
+
+  onCleanup(() => {
+    clearBusyDwellTimer();
+  });
+
+  // Calm 650ms busy-dwell so rapid bursts of short tasks keep a serene working state
+  createEffect(() => {
+    const status = props.status;
+    const isOnlineOrBusy = status === 'online' || status === 'busy';
+    const hasWork = status === 'busy' || props.activeTasks.length > 0;
+
+    if (!isOnlineOrBusy) {
+      clearBusyDwellTimer();
+      setDisplayBusy(false);
+      return;
+    }
+
+    if (hasWork) {
+      clearBusyDwellTimer();
+      setDisplayBusy(true);
+      return;
+    }
+
+    if (displayBusy() && busyDwellTimer === undefined) {
+      busyDwellTimer = setTimeout(() => {
+        busyDwellTimer = undefined;
+        setDisplayBusy(false);
+      }, BUSY_DWELL_MS);
+    }
+  });
+
+  // Single precision timer for tasks crossing the 350ms detail display threshold
+  createEffect(() => {
+    const tasks = props.activeTasks;
+    const now = Date.now();
+    let earliestRemaining = Number.POSITIVE_INFINITY;
+    for (const entry of tasks) {
+      if (isTaskDetailVisible(entry, now)) {
+        continue;
+      }
+      if (Number.isFinite(entry.startedAt)) {
+        const remaining = LONG_TASK_THRESHOLD_MS - (now - entry.startedAt);
+        if (remaining > 0 && remaining < earliestRemaining) {
+          earliestRemaining = remaining;
+        }
+      }
+    }
+    if (!Number.isFinite(earliestRemaining)) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setTaskClockMs(Date.now());
+    }, Math.ceil(earliestRemaining));
+    onCleanup(() => clearTimeout(timer));
+  });
 
   createEffect(() => {
     if ((props.recentRuns?.length ?? 0) === 0) {
@@ -396,11 +483,27 @@ export function VolunteerHero(props: VolunteerHeroProps) {
   const showErrorBanner = () =>
     props.status === 'error' || Boolean(props.errorMessage);
 
+  const detailedActiveTasks = createMemo(() => {
+    const now = Math.max(taskClockMs(), Date.now());
+    return props.activeTasks.filter((entry) => isTaskDetailVisible(entry, now));
+  });
+
+  const hasShortBurstTasks = createMemo(
+    () => props.activeTasks.length > detailedActiveTasks().length
+  );
+
+  const showWorkingStrip = createMemo(
+    () =>
+      isActive() &&
+      detailedActiveTasks().length === 0 &&
+      (displayBusy() || hasShortBurstTasks())
+  );
+
   const hasOverlays = () =>
     props.status === 'draining' ||
     props.status === 'reconnecting' ||
     showErrorBanner() ||
-    props.activeTasks.length > 0;
+    detailedActiveTasks().length > 0;
 
   const showPerfGoalStrip = () =>
     Boolean(props.lastTelemetry || props.lastGoal);
@@ -442,27 +545,32 @@ export function VolunteerHero(props: VolunteerHeroProps) {
 
   return (
     <section
-      class={`tg-hero-panel rounded-2xl border bg-surface p-6 sm:p-8 transition-colors duration-300 ${
+      class={`tg-hero-panel rounded-2xl border bg-surface p-6 sm:p-8 shadow-xs transition-colors duration-300 ${
         isActive()
-          ? 'tg-hero-panel--active border-ok/35 ring-1 ring-ok/15'
+          ? displayBusy()
+            ? 'tg-hero-panel--active border-accent/30'
+            : 'tg-hero-panel--active border-ok/30'
           : 'border-border'
       }`}
       data-node-state={props.status}
       data-status={props.status}
+      data-busy={displayBusy() ? 'true' : 'false'}
       aria-label="Volunteer Node Controls"
     >
       <h2 class="sr-only">This Device (Volunteer Node)</h2>
 
       {/* Centered above-the-fold centerpiece */}
       <div class="mx-auto flex max-w-xl flex-col items-center text-center">
-        {/* Status ring + concise pill */}
+        {/* Status ring + calm pill */}
         <span
-          class={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium tracking-tight transition-colors ${statusPillClasses(
-            props.status
+          class={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1 text-xs font-medium tracking-tight transition-colors duration-300 ${statusPillClasses(
+            props.status,
+            displayBusy()
           )}`}
           data-testid="node-status"
+          data-busy={displayBusy() ? 'true' : 'false'}
         >
-          <StatusRing status={props.status} />
+          <StatusRing status={props.status} busy={displayBusy()} />
           <span>{statusLabel(props.status)}</span>
         </span>
 
@@ -550,6 +658,32 @@ export function VolunteerHero(props: VolunteerHeroProps) {
           {summaryLine()}
         </p>
 
+        {/* Fixed-height calm burst activity strip (zero layout jump during fast bursts) */}
+        <Show when={isActive() && detailedActiveTasks().length === 0}>
+          <div
+            class="mt-3 flex h-8 w-full max-w-md flex-col items-center justify-center gap-1.5"
+            data-testid="calm-activity-bar"
+            aria-live="polite"
+          >
+            <div
+              class={`flex w-full flex-col items-center gap-1.5 transition-opacity duration-300 ${
+                showWorkingStrip() ? 'opacity-100' : 'opacity-0'
+              }`}
+              aria-hidden={!showWorkingStrip()}
+            >
+              <span class="text-xs font-medium text-muted tabular-nums">
+                Working · Processing tasks
+                <Show when={props.completedCount > 0}>
+                  <span class="text-dim"> · {props.completedCount} completed</span>
+                </Show>
+              </span>
+              <div class="h-[2px] w-44 overflow-hidden rounded-full bg-border/60">
+                <div class="h-full w-2/5 mx-auto animate-pulse rounded-full bg-accent/60" />
+              </div>
+            </div>
+          </div>
+        </Show>
+
         {/* iOS keep-awake gesture hint after remote reload + auto-resubscribe */}
         <Show when={Boolean(props.wakeLockNeedsGesture) && isSubscribed()}>
           <button
@@ -563,32 +697,34 @@ export function VolunteerHero(props: VolunteerHeroProps) {
           </button>
         </Show>
 
-        {/* Persistent mini-receipt for last 3 completed/failed local runs */}
+        {/* Calm, non-jumping 3-row receipt for recent local runs */}
         <Show when={(props.recentRuns?.length ?? 0) > 0}>
           <ul
-            class="mt-2.5 flex w-full max-w-md flex-col gap-1 text-xs tabular-nums"
+            class="mt-4 w-full max-w-md divide-y divide-border/60 overflow-hidden rounded-xl border border-border/75 bg-subtle/40 text-xs tabular-nums"
             aria-label="Recent task runs"
             data-testid="recent-local-runs"
           >
             <For each={(props.recentRuns ?? []).slice(0, 3)}>
               {(run) => (
-                <li class="flex items-center justify-center gap-1.5 truncate font-mono text-[11px] text-muted">
-                  <span
-                    class={run.status === 'completed' ? 'text-ok' : 'text-err'}
-                    aria-hidden="true"
-                  >
-                    {run.status === 'completed' ? '\u2713' : '\u2715'}
-                  </span>
-                  <span class="sr-only">{run.status}</span>
-                  <span class="truncate text-ink">{run.key}</span>
-                  <Show when={run.durationMs !== undefined && Number.isFinite(run.durationMs)}>
-                    <span class="shrink-0 text-dim">
-                      · {formatDuration(run.durationMs)}
+                <li class="flex h-8 items-center justify-between gap-3 px-3">
+                  <div class="flex min-w-0 items-center gap-2">
+                    <span
+                      class={`shrink-0 text-[11px] font-semibold ${
+                        run.status === 'completed' ? 'text-ok' : 'text-err'
+                      }`}
+                      aria-hidden="true"
+                    >
+                      {run.status === 'completed' ? '\u2713' : '\u2715'}
                     </span>
-                  </Show>
-                  <span class="shrink-0 text-dim">
-                    · {formatRelativeTime(run.finishedAt, nowMs())}
-                  </span>
+                    <span class="sr-only">{run.status}</span>
+                    <span class="truncate text-xs font-medium text-ink">{run.key}</span>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-2 text-[11px] text-dim">
+                    <Show when={run.durationMs !== undefined && Number.isFinite(run.durationMs)}>
+                      <span>{formatDuration(run.durationMs)}</span>
+                    </Show>
+                    <span>{formatRelativeTime(run.finishedAt, nowMs())}</span>
+                  </div>
                 </li>
               )}
             </For>
@@ -655,23 +791,23 @@ export function VolunteerHero(props: VolunteerHeroProps) {
             </div>
           </Show>
 
-          <Show when={props.activeTasks.length > 0}>
-            <div class="flex flex-col gap-2.5">
-              <For each={props.activeTasks}>
+          <Show when={detailedActiveTasks().length > 0}>
+            <div class="flex min-h-[84px] flex-col gap-2.5 transition-opacity duration-200">
+              <For each={detailedActiveTasks()}>
                 {(entry) => {
                   const pct = () => clampProgressPct(entry.progress);
                   return (
-                    <div class="rounded-xl border border-border bg-elevated/80 px-4 py-3 text-left">
+                    <div class="rounded-xl border border-border/80 bg-elevated/70 px-4 py-3.5 text-left transition-opacity duration-200">
                       <div class="flex items-center justify-between gap-3">
                         <div class="flex min-w-0 items-center gap-2">
-                          <span class="truncate font-mono text-xs font-medium text-ink">
+                          <span class="truncate text-xs font-medium text-ink">
                             {entry.task.key}
                           </span>
-                          <span class="shrink-0 rounded-md bg-accent/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-accent">
+                          <span class="shrink-0 rounded-md bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-muted">
                             {entry.task.executor}
                           </span>
                         </div>
-                        <span class="shrink-0 font-mono text-xs font-semibold text-ink tabular-nums">
+                        <span class="shrink-0 text-xs font-semibold text-ink tabular-nums">
                           {formatPercent(entry.progress)}
                         </span>
                       </div>
@@ -685,7 +821,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                         aria-valuenow={pct()}
                       >
                         <div
-                          class="h-full rounded-full bg-accent transition-[width] duration-200"
+                          class="h-full rounded-full bg-accent transition-[width] duration-300 ease-out"
                           style={{ width: `${Math.max(2, pct())}%` }}
                         />
                       </div>
@@ -696,7 +832,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                         </span>
                         <Show when={entry.task.goal}>
                           {(goal) => (
-                            <span class="shrink-0 font-mono text-[11px] text-dim">
+                            <span class="shrink-0 text-[11px] text-dim">
                               {formatGoalLine(goal())}
                             </span>
                           )}
@@ -732,7 +868,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
             </svg>
             <span>Settings &amp; Live Telemetry</span>
           </span>
-          <span class="truncate font-mono text-[11px] text-dim tabular-nums">
+          <span class="truncate text-[11px] text-dim tabular-nums">
             {props.concurrency} {props.concurrency === 1 ? 'lane' : 'lanes'} ·{' '}
             {props.deviceName || 'Auto name'}
           </span>
@@ -920,8 +1056,8 @@ export function VolunteerHero(props: VolunteerHeroProps) {
             </form>
 
             <Show when={props.workerId}>
-              <div class="sm:col-span-2 font-mono text-[11px] text-dim">
-                Worker ID: <span class="text-muted">{props.workerId}</span>
+              <div class="sm:col-span-2 text-[11px] text-dim">
+                Worker ID: <span class="font-mono text-muted">{props.workerId}</span>
               </div>
             </Show>
           </div>
@@ -997,7 +1133,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                           Number.isFinite(tel().networkRttMs)
                         }
                       >
-                        <span class="inline-flex items-center gap-1.5 font-mono">
+                        <span class="inline-flex items-center gap-1.5">
                           <span class="text-dim">RTT</span>
                           <strong class="font-semibold text-ink">
                             {Math.round(tel().networkRttMs!)} ms
@@ -1006,7 +1142,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                       </Show>
                       <Show when={heap()}>
                         {(heapText) => (
-                          <span class="inline-flex items-center gap-1.5 font-mono">
+                          <span class="inline-flex items-center gap-1.5">
                             <span class="text-dim">Heap</span>
                             <strong class="font-semibold text-ink">
                               {heapText()}
@@ -1020,7 +1156,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                           Number.isFinite(tel().cpuLoadPct)
                         }
                       >
-                        <span class="inline-flex items-center gap-1.5 font-mono">
+                        <span class="inline-flex items-center gap-1.5">
                           <span class="text-dim">CPU</span>
                           <strong class="font-semibold text-ink">
                             {Math.round(tel().cpuLoadPct!)}%
@@ -1041,7 +1177,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                     Number.isFinite(goal().unitsTotal);
                   const etaText = () => formatGoalEta(goal().etaMs);
                   return (
-                    <span class="ml-auto inline-flex flex-wrap items-center gap-1.5 font-mono text-ink">
+                    <span class="ml-auto inline-flex flex-wrap items-center gap-1.5 text-ink">
                       <span class="text-dim">Goal</span>
                       <Show when={goal().stage}>
                         <span class="rounded-md border border-accent/25 bg-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-accent">

@@ -3,86 +3,86 @@
 @custom-variant light (&:where([data-theme="light"], [data-theme="light"] *));
 
 @theme {
-  --color-canvas: #090b10;
-  --color-surface: #0f131b;
-  --color-elevated: #161c28;
-  --color-subtle: #0b0e14;
-  --color-border: rgba(255, 255, 255, 0.09);
-  --color-border-strong: rgba(255, 255, 255, 0.16);
-  --color-ink: #eef2f7;
-  --color-muted: #98a4b7;
-  --color-dim: #8494aa;
-  --color-accent: #38bdf8;
-  --color-accent-strong: #0ea5e9;
-  --color-secondary: #818cf8;
-  --color-ok: #34d399;
-  --color-warn: #fbbf24;
-  --color-err: #f87171;
-  --color-npu: #e879f9;
-  --color-flops: #fb923c;
+  --color-canvas: #0b0d11;
+  --color-surface: #11141b;
+  --color-elevated: #171b24;
+  --color-subtle: #0e1117;
+  --color-border: rgba(255, 255, 255, 0.08);
+  --color-border-strong: rgba(255, 255, 255, 0.14);
+  --color-ink: #edeff3;
+  --color-muted: #9aa3b2;
+  --color-dim: #8792a5;
+  --color-accent: #8f9bf8;
+  --color-accent-strong: #7480e8;
+  --color-secondary: #94a3b8;
+  --color-ok: #3cb882;
+  --color-warn: #e0b050;
+  --color-err: #e07a7a;
+  --color-npu: #b894e8;
+  --color-flops: #df9b66;
 
   --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text",
     "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono",
     "Fira Code", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 
-  --animate-pulse-ring: tg-pulse-ring 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
-  --animate-panel-in: tg-panel-in 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-pulse-ring: tg-pulse-ring 3.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  --animate-panel-in: tg-panel-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
   --animate-spin: tg-spin 0.9s linear infinite;
 }
 
-/* Obsidian dark defaults (:root) */
+/* Slate dark defaults (:root) */
 :root {
   color-scheme: dark;
-  --color-canvas: #090b10;
-  --color-surface: #0f131b;
-  --color-elevated: #161c28;
-  --color-subtle: #0b0e14;
-  --color-border: rgba(255, 255, 255, 0.09);
-  --color-border-strong: rgba(255, 255, 255, 0.16);
-  --color-ink: #eef2f7;
-  --color-muted: #98a4b7;
-  --color-dim: #8494aa;
-  --color-accent: #38bdf8;
-  --color-accent-strong: #0ea5e9;
-  --color-secondary: #818cf8;
-  --color-ok: #34d399;
-  --color-warn: #fbbf24;
-  --color-err: #f87171;
-  --color-npu: #e879f9;
-  --color-flops: #fb923c;
-  --tg-glow-a: rgba(56, 189, 248, 0.085);
-  --tg-glow-b: rgba(99, 102, 241, 0.095);
-  --tg-glow-c: rgba(52, 211, 153, 0.05);
-  --tg-grid-dot: rgba(255, 255, 255, 0.048);
-  --tg-shadow-panel: 0 14px 36px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.075);
+  --color-canvas: #0b0d11;
+  --color-surface: #11141b;
+  --color-elevated: #171b24;
+  --color-subtle: #0e1117;
+  --color-border: rgba(255, 255, 255, 0.08);
+  --color-border-strong: rgba(255, 255, 255, 0.14);
+  --color-ink: #edeff3;
+  --color-muted: #9aa3b2;
+  --color-dim: #8792a5;
+  --color-accent: #8f9bf8;
+  --color-accent-strong: #7480e8;
+  --color-secondary: #94a3b8;
+  --color-ok: #3cb882;
+  --color-warn: #e0b050;
+  --color-err: #e07a7a;
+  --color-npu: #b894e8;
+  --color-flops: #df9b66;
+  --tg-glow-a: rgba(129, 140, 248, 0.045);
+  --tg-glow-b: rgba(148, 163, 184, 0.025);
+  --tg-glow-c: transparent;
+  --tg-grid-dot: transparent;
+  --tg-shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.045);
 }
 
-/* Crisp alabaster light theme */
+/* Crisp neutral light theme */
 [data-theme="light"] {
   color-scheme: light;
-  --color-canvas: #f4f3ef;
+  --color-canvas: #f6f7f9;
   --color-surface: #ffffff;
-  --color-elevated: #fafaf7;
-  --color-subtle: #ecebe5;
-  --color-border: rgba(15, 23, 42, 0.09);
-  --color-border-strong: rgba(15, 23, 42, 0.17);
+  --color-elevated: #fbfcfd;
+  --color-subtle: #eef0f3;
+  --color-border: rgba(15, 23, 42, 0.08);
+  --color-border-strong: rgba(15, 23, 42, 0.14);
   --color-ink: #0f172a;
   --color-muted: #475569;
-  --color-dim: #475569;
-  --color-accent: #0369a1;
-  --color-accent-strong: #0369a1;
-  --color-secondary: #4f46e5;
+  --color-dim: #525d6f;
+  --color-accent: #4f46e5;
+  --color-accent-strong: #4338ca;
+  --color-secondary: #526078;
   --color-ok: #047857;
-  --color-warn: #b45309;
-  --color-err: #dc2626;
-  --color-npu: #a21caf;
-  --color-flops: #c2410c;
-  --tg-glow-a: rgba(2, 132, 199, 0.065);
-  --tg-glow-b: rgba(79, 70, 229, 0.045);
-  --tg-glow-c: rgba(180, 145, 92, 0.09);
-  --tg-grid-dot: rgba(24, 24, 27, 0.055);
-  --tg-shadow-panel: 0 10px 28px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --color-warn: #a16207;
+  --color-err: #b91c1c;
+  --color-npu: #7e22ce;
+  --color-flops: #b45309;
+  --tg-glow-a: rgba(79, 70, 229, 0.035);
+  --tg-glow-b: rgba(15, 23, 42, 0.018);
+  --tg-glow-c: transparent;
+  --tg-grid-dot: transparent;
+  --tg-shadow-panel: 0 1px 2px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
 @layer base {
@@ -96,11 +96,9 @@
     min-height: 100dvh;
     background-color: var(--color-canvas);
     background-image:
-      radial-gradient(ellipse 84% 52% at 50% -14%, var(--tg-glow-a), transparent 64%),
-      radial-gradient(ellipse 58% 46% at 92% 4%, var(--tg-glow-b), transparent 60%),
-      radial-gradient(ellipse 56% 48% at 6% 92%, var(--tg-glow-c), transparent 62%),
-      radial-gradient(var(--tg-grid-dot) 1px, transparent 1px);
-    background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px;
+      radial-gradient(ellipse 80% 42% at 50% -12%, var(--tg-glow-a), transparent 68%),
+      radial-gradient(ellipse 52% 36% at 88% 0%, var(--tg-glow-b), transparent 64%);
+    background-repeat: no-repeat;
     color: var(--color-ink);
     font-family: var(--font-sans);
     font-variant-numeric: tabular-nums;
@@ -114,12 +112,12 @@
   }
 
   ::selection {
-    background-color: color-mix(in srgb, var(--color-accent) 22%, transparent);
+    background-color: color-mix(in srgb, var(--color-accent) 18%, transparent);
     color: var(--color-ink);
   }
 
   :focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--color-accent) 65%, transparent);
+    outline: 2px solid color-mix(in srgb, var(--color-accent) 55%, transparent);
     outline-offset: 2px;
   }
 
@@ -132,11 +130,11 @@
 @keyframes tg-pulse-ring {
   0% {
     transform: scale(1);
-    opacity: 0.7;
+    opacity: 0.35;
   }
-  75%,
+  70%,
   100% {
-    transform: scale(2.6);
+    transform: scale(1.45);
     opacity: 0;
   }
 }
@@ -144,7 +142,7 @@
 @keyframes tg-panel-in {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -158,54 +156,27 @@
   }
 }
 
-@keyframes tg-radar-sweep-rot {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes tg-radar-beam-flow {
-  from {
-    stroke-dashoffset: 26;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-
-@keyframes tg-radar-hub-pulse {
-  0% {
-    transform: scale(0.92);
-    opacity: 0.55;
-  }
-  70%,
-  100% {
-    transform: scale(1.42);
-    opacity: 0;
-  }
-}
-
-.tg-radar-sweep {
-  transform-origin: 0 0;
-  animation: tg-radar-sweep-rot 9s linear infinite;
-}
-
+/* Topology map: calm hairline styling without sweeping radar animations */
+.tg-radar-sweep,
 .tg-radar-sweep-idle {
-  animation-duration: 6.5s;
+  opacity: 0;
+  pointer-events: none;
+  animation: none;
 }
 
 .tg-radar-beam-active {
-  stroke-dasharray: 6 7;
-  animation: tg-radar-beam-flow 1.15s linear infinite;
+  stroke-dasharray: none;
+  opacity: 0.72;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    stroke 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .tg-radar-hub-halo {
   transform-box: fill-box;
   transform-origin: center;
-  animation: tg-radar-hub-pulse 2.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  opacity: 0.2;
+  animation: none;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .tg-radar-node {
@@ -214,7 +185,8 @@
 }
 
 .tg-radar-node .tg-radar-node-body {
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
   transform-box: fill-box;
   transform-origin: center;
 }
@@ -222,7 +194,11 @@
 .tg-radar-node:hover .tg-radar-node-body,
 .tg-radar-node:focus-visible .tg-radar-node-body,
 .tg-radar-node[aria-pressed="true"] .tg-radar-node-body {
-  transform: scale(1.16);
+  transform: scale(1.06);
+}
+
+.tg-radar-focus-ring {
+  transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .tg-radar-node:focus-visible .tg-radar-focus-ring {
@@ -230,12 +206,13 @@
 }
 
 .tg-radar-node-label {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 9px;
-  font-weight: 600;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
   fill: var(--color-muted);
   pointer-events: none;
-  transition: fill 150ms ease;
+  transition: fill 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .tg-radar-node:hover .tg-radar-node-label,

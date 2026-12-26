@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal, createUniqueId, onCleanup, onMount } from 'solid-js';
+import { For, Show, createMemo } from 'solid-js';
 import type { WorkerRecord } from '@tabgrid/protocol';
 import { deduplicateFleetWorkers, formatGflops } from '../utils/format';
 
@@ -11,59 +11,47 @@ export interface FleetRadarProps {
 
 type NodeTier = 'webgpu' | 'npu' | 'cpu' | 'offline';
 
-interface TierPalette {
+interface TierMeta {
   tier: NodeTier;
   label: string;
   shortTag: string;
-  stroke: string;
-  secondary: string;
-  fill: string;
-  glow: string;
   badgeClass: string;
 }
 
-const TIER_PALETTES: Record<NodeTier, TierPalette> = {
+const TIER_META: Record<NodeTier, TierMeta> = {
   webgpu: {
     tier: 'webgpu',
     label: 'WebGPU',
     shortTag: 'GPU',
-    stroke: '#38bdf8',
-    secondary: '#818cf8',
-    fill: 'rgba(56, 189, 248, 0.16)',
-    glow: 'rgba(56, 189, 248, 0.45)',
-    badgeClass: 'border-accent/35 bg-accent/15 text-accent'
+    badgeClass: 'border-border bg-elevated/80 text-ink'
   },
   npu: {
     tier: 'npu',
     label: 'NPU',
     shortTag: 'NPU',
-    stroke: '#e879f9',
-    secondary: '#fbbf24',
-    fill: 'rgba(232, 121, 249, 0.16)',
-    glow: 'rgba(232, 121, 249, 0.42)',
-    badgeClass: 'border-npu/35 bg-npu/15 text-npu'
+    badgeClass: 'border-border bg-elevated/80 text-ink'
   },
   cpu: {
     tier: 'cpu',
     label: 'CPU',
     shortTag: 'CPU',
-    stroke: '#34d399',
-    secondary: '#10b981',
-    fill: 'rgba(52, 211, 153, 0.15)',
-    glow: 'rgba(52, 211, 153, 0.38)',
-    badgeClass: 'border-ok/35 bg-ok/15 text-ok'
+    badgeClass: 'border-border bg-elevated/80 text-muted'
   },
   offline: {
     tier: 'offline',
     label: 'Offline',
     shortTag: 'OFF',
-    stroke: '#7b8798',
-    secondary: '#64748b',
-    fill: 'rgba(123, 135, 152, 0.12)',
-    glow: 'rgba(123, 135, 152, 0.22)',
-    badgeClass: 'border-border bg-elevated text-muted'
+    badgeClass: 'border-border bg-subtle text-dim'
   }
 };
+
+// Restrained architectural status palette (Emerald / Indigo / Amber / Slate)
+const STATUS_COLORS = {
+  online: '#10b981',
+  busy: '#6366f1',
+  reconnecting: '#fbbf24',
+  offline: '#64748b'
+} as const;
 
 const VIEWBOX_W = 520;
 const VIEWBOX_H = 260;
@@ -75,22 +63,7 @@ const INNER_RY = 62;
 const OUTER_RX = 204;
 const OUTER_RY = 94;
 
-const COMPASS_TICKS = Array.from({ length: 12 }, (_, idx) => {
-  const angle = (idx * Math.PI) / 6;
-  const cos = Math.cos(angle);
-  const sin = Math.sin(angle);
-  const isCardinal = idx % 3 === 0;
-  const innerScale = isCardinal ? 0.945 : 0.968;
-  return {
-    x1: HUB_X + OUTER_RX * innerScale * cos,
-    y1: HUB_Y + OUTER_RY * innerScale * sin,
-    x2: HUB_X + OUTER_RX * 1.02 * cos,
-    y2: HUB_Y + OUTER_RY * 1.02 * sin,
-    isCardinal
-  };
-});
-
-interface RadarNodeLayout {
+interface TopologyNodeLayout {
   worker: WorkerRecord;
   x: number;
   y: number;
@@ -98,14 +71,15 @@ interface RadarNodeLayout {
   labelY: number;
   displayLabel: string;
   tier: NodeTier;
-  palette: TierPalette;
+  meta: TierMeta;
+  statusColor: string;
   hasDualAccel: boolean;
   isInnerOrbit: boolean;
   isBusy: boolean;
   isReconnecting: boolean;
   isOffline: boolean;
   isLocal: boolean;
-  beamPath: string;
+  arcPath: string;
   ariaLabel: string;
 }
 
@@ -122,6 +96,20 @@ function classifyWorkerTier(worker: WorkerRecord): NodeTier {
   return 'cpu';
 }
 
+function statusDotColor(status: WorkerRecord['status']): string {
+  switch (status) {
+    case 'busy':
+      return STATUS_COLORS.busy;
+    case 'online':
+      return STATUS_COLORS.online;
+    case 'reconnecting':
+      return STATUS_COLORS.reconnecting;
+    case 'offline':
+    default:
+      return STATUS_COLORS.offline;
+  }
+}
+
 function truncateText(text: string, maxLen: number): string {
   if (text.length <= maxLen) {
     return text;
@@ -129,15 +117,13 @@ function truncateText(text: string, maxLen: number): string {
   return `${text.slice(0, Math.max(1, maxLen - 1))}\u2026`;
 }
 
+// Orbit assignment depends strictly on hardware capability and online state
+// so nodes do not jump orbits when tasks rapidly toggle busy <-> online.
 function isInnerOrbitWorker(worker: WorkerRecord): boolean {
   if (worker.status === 'offline') {
     return false;
   }
-  return (
-    worker.status === 'busy' ||
-    worker.capabilities.webgpu ||
-    Boolean(worker.capabilities.npu)
-  );
+  return worker.capabilities.webgpu || Boolean(worker.capabilities.npu);
 }
 
 function computeOrbitPosition(
@@ -153,6 +139,19 @@ function computeOrbitPosition(
   const x = HUB_X + rx * (1 + radialShift) * Math.cos(angle);
   const y = HUB_Y + ry * (1 + radialShift) * Math.sin(angle);
   return { x, y };
+}
+
+function computeArcPath(x: number, y: number, index: number): string {
+  const dx = x - HUB_X;
+  const dy = y - HUB_Y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const midX = (HUB_X + x) / 2;
+  const midY = (HUB_Y + y) / 2;
+  // Subtle perpendicular bend keeps spokes crisp and readable without clutter.
+  const bend = (index % 2 === 0 ? 1 : -1) * Math.min(14, dist * 0.085);
+  const cpX = midX - (dy / dist) * bend;
+  const cpY = midY + (dx / dist) * bend;
+  return `M ${HUB_X} ${HUB_Y} Q ${cpX.toFixed(1)} ${cpY.toFixed(1)} ${x.toFixed(1)} ${y.toFixed(1)}`;
 }
 
 function formatHardwareSummary(worker: WorkerRecord): string {
@@ -176,14 +175,14 @@ function formatHardwareSummary(worker: WorkerRecord): string {
 function statusBadgeClass(status: WorkerRecord['status']): string {
   switch (status) {
     case 'busy':
-      return 'border-accent/35 bg-accent/15 text-accent';
+      return 'border-indigo-500/25 bg-indigo-500/10 text-indigo-300 light:text-indigo-700';
     case 'online':
-      return 'border-ok/35 bg-ok/15 text-ok';
+      return 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300 light:text-emerald-700';
     case 'reconnecting':
-      return 'border-warn/35 bg-warn/15 text-warn';
+      return 'border-amber-500/25 bg-amber-500/10 text-amber-300 light:text-amber-700';
     case 'offline':
     default:
-      return 'border-border bg-elevated text-muted';
+      return 'border-border bg-subtle text-muted';
   }
 }
 
@@ -192,9 +191,11 @@ function getTierGlyph(tier: NodeTier) {
     case 'webgpu':
       return (
         <path
-          d="M 0 -4.8 L 4.5 0 L 0 4.8 L -4.5 0 Z"
-          fill="currentColor"
-          fill-opacity="0.9"
+          d="M 0 -4.2 L 4 0 L 0 4.2 L -4 0 Z"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linejoin="round"
         />
       );
     case 'npu':
@@ -202,61 +203,59 @@ function getTierGlyph(tier: NodeTier) {
         <g fill="currentColor">
           <line
             x1="0"
-            y1="-3.8"
-            x2="-3.6"
-            y2="2.8"
+            y1="-3.4"
+            x2="-3.2"
+            y2="2.6"
             stroke="currentColor"
-            stroke-width="1.15"
+            stroke-width="1.1"
             stroke-opacity="0.7"
           />
           <line
             x1="0"
-            y1="-3.8"
-            x2="3.6"
-            y2="2.8"
+            y1="-3.4"
+            x2="3.2"
+            y2="2.6"
             stroke="currentColor"
-            stroke-width="1.15"
+            stroke-width="1.1"
             stroke-opacity="0.7"
           />
           <line
-            x1="-3.6"
-            y1="2.8"
-            x2="3.6"
-            y2="2.8"
+            x1="-3.2"
+            y1="2.6"
+            x2="3.2"
+            y2="2.6"
             stroke="currentColor"
-            stroke-width="1.15"
+            stroke-width="1.1"
             stroke-opacity="0.7"
           />
-          <circle cx="0" cy="-3.8" r="1.6" />
-          <circle cx="-3.6" cy="2.8" r="1.6" />
-          <circle cx="3.6" cy="2.8" r="1.6" />
+          <circle cx="0" cy="-3.4" r="1.35" />
+          <circle cx="-3.2" cy="2.6" r="1.35" />
+          <circle cx="3.2" cy="2.6" r="1.35" />
         </g>
       );
     case 'cpu':
       return (
-        <g>
-          <rect
-            x="-3.6"
-            y="-3.6"
-            width="7.2"
-            height="7.2"
-            rx="1.2"
-            fill="currentColor"
-            fill-opacity="0.88"
-          />
-          <rect x="-1.4" y="-1.4" width="2.8" height="2.8" rx="0.5" fill="var(--color-surface)" />
-        </g>
+        <rect
+          x="-3.2"
+          y="-3.2"
+          width="6.4"
+          height="6.4"
+          rx="1.2"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+        />
       );
     case 'offline':
     default:
       return (
         <line
-          x1="-3.8"
+          x1="-3.2"
           y1="0"
-          x2="3.8"
+          x2="3.2"
           y2="0"
           stroke="currentColor"
-          stroke-width="1.8"
+          stroke-width="1.4"
           stroke-linecap="round"
         />
       );
@@ -264,30 +263,6 @@ function getTierGlyph(tier: NodeTier) {
 }
 
 export function FleetRadar(props: FleetRadarProps) {
-  const uid = createUniqueId();
-  const bgGradId = `tg-radar-bg-${uid}`;
-  const sweepGradId = `tg-radar-sweep-${uid}`;
-  const [prefersReducedMotion, setPrefersReducedMotion] = createSignal(
-    typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
-
-  onMount(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-      return;
-    }
-    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-    setPrefersReducedMotion(mq.matches);
-    const onChange = (event: MediaQueryListEvent) => {
-      setPrefersReducedMotion(event.matches);
-    };
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', onChange);
-      onCleanup(() => mq.removeEventListener('change', onChange));
-    }
-  });
-
   const visibleWorkers = createMemo(() => deduplicateFleetWorkers(props.workers));
 
   const counts = createMemo(() => {
@@ -324,7 +299,7 @@ export function FleetRadar(props: FleetRadarProps) {
     };
   });
 
-  const nodes = createMemo<RadarNodeLayout[]>(() => {
+  const nodes = createMemo<TopologyNodeLayout[]>(() => {
     const innerWorkers: WorkerRecord[] = [];
     const outerWorkers: WorkerRecord[] = [];
 
@@ -348,25 +323,26 @@ export function FleetRadar(props: FleetRadarProps) {
     const buildNode = (
       worker: WorkerRecord,
       pos: { x: number; y: number },
-      isInnerOrbit: boolean
-    ): RadarNodeLayout => {
+      isInnerOrbit: boolean,
+      arcIndex: number
+    ): TopologyNodeLayout => {
       const tier = classifyWorkerTier(worker);
-      const palette = TIER_PALETTES[tier];
+      const meta = TIER_META[tier];
       const isBusy = worker.status === 'busy';
       const isReconnecting = worker.status === 'reconnecting';
       const isOffline = worker.status === 'offline';
       const isLocal = Boolean(props.localWorkerId && worker.id === props.localWorkerId);
       const rawName = worker.name || worker.id.slice(0, 12);
-      const shortName = truncateText(rawName, 13);
+      const shortName = truncateText(rawName, 14);
       const tagSuffix =
         worker.capabilities.webgpu && worker.capabilities.npu && !isOffline
           ? 'GPU+NPU'
-          : palette.shortTag;
+          : meta.shortTag;
       const displayLabel = `${shortName} \u00b7 ${tagSuffix}`;
       const labelX = Math.max(56, Math.min(VIEWBOX_W - 56, pos.x));
       const labelY = pos.y > HUB_Y + 62 ? pos.y - 20 : pos.y + 23;
-      const beamPath = `M ${HUB_X} ${HUB_Y} L ${pos.x.toFixed(1)} ${pos.y.toFixed(1)}`;
-      const ariaLabel = `${rawName}, ${palette.label}, ${worker.status}${isLocal ? ', local device' : ''}, ${worker.completedTasks} tasks completed`;
+      const arcPath = computeArcPath(pos.x, pos.y, arcIndex);
+      const ariaLabel = `${rawName}, ${meta.label}, ${worker.status}${isLocal ? ', local device' : ''}, ${worker.completedTasks} tasks completed`;
 
       return {
         worker,
@@ -376,7 +352,8 @@ export function FleetRadar(props: FleetRadarProps) {
         labelY,
         displayLabel,
         tier,
-        palette,
+        meta,
+        statusColor: statusDotColor(worker.status),
         hasDualAccel:
           !isOffline && worker.capabilities.webgpu && Boolean(worker.capabilities.npu),
         isInnerOrbit,
@@ -384,12 +361,12 @@ export function FleetRadar(props: FleetRadarProps) {
         isReconnecting,
         isOffline,
         isLocal,
-        beamPath,
+        arcPath,
         ariaLabel
       };
     };
 
-    const layout: RadarNodeLayout[] = [];
+    const layout: TopologyNodeLayout[] = [];
 
     innerWorkers.forEach((worker, idx) => {
       const pos = computeOrbitPosition(
@@ -400,7 +377,7 @@ export function FleetRadar(props: FleetRadarProps) {
         innerStart,
         true
       );
-      layout.push(buildNode(worker, pos, true));
+      layout.push(buildNode(worker, pos, true, idx));
     });
 
     outerWorkers.forEach((worker, idx) => {
@@ -412,7 +389,7 @@ export function FleetRadar(props: FleetRadarProps) {
         outerStart,
         true
       );
-      layout.push(buildNode(worker, pos, false));
+      layout.push(buildNode(worker, pos, false, idx + innerWorkers.length));
     });
 
     return layout;
@@ -460,48 +437,53 @@ export function FleetRadar(props: FleetRadarProps) {
 
   return (
     <div
-      class="relative overflow-hidden rounded-xl border border-border bg-surface/80 p-3 shadow-inner"
+      class="relative overflow-hidden rounded-xl border border-border bg-subtle/50 p-3.5 sm:p-4"
       data-testid="fleet-radar"
     >
-      <div class="mb-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
-        <div class="inline-flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">
+      <div class="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+        <div class="inline-flex items-center gap-2 text-xs font-medium text-ink">
           <span
-            class={`h-1.5 w-1.5 rounded-full ${counts().active > 0 ? 'bg-ok shadow-[0_0_6px_var(--color-ok)]' : 'bg-dim'}`}
+            class="h-1.5 w-1.5 rounded-full transition-colors duration-200"
+            style={{
+              background:
+                counts().busy > 0
+                  ? STATUS_COLORS.busy
+                  : counts().online > 0
+                    ? STATUS_COLORS.online
+                    : STATUS_COLORS.offline
+            }}
           />
-          Live Cluster Topology
+          Cluster Topology
+          <span class="font-mono text-[11px] font-normal tabular-nums text-dim">
+            {counts().active}/{counts().total}
+          </span>
         </div>
 
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted" aria-hidden="true">
+        <div class="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-muted" aria-hidden="true">
           <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-            <span class="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: TIER_PALETTES.webgpu.stroke }} />
-            WebGPU
+            <span
+              class="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{ background: STATUS_COLORS.online }}
+            />
+            Online
           </span>
           <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-            <span class="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: TIER_PALETTES.npu.stroke }} />
-            NPU
+            <span
+              class="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{ background: STATUS_COLORS.busy }}
+            />
+            Working
           </span>
           <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-            <span class="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: TIER_PALETTES.cpu.stroke }} />
-            CPU
-          </span>
-          <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-            <span class="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: TIER_PALETTES.offline.stroke }} />
+            <span
+              class="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{ background: STATUS_COLORS.offline }}
+            />
             Offline
           </span>
-          <Show when={counts().busy > 0}>
-            <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-              <span
-                class="h-0.5 w-3.5 shrink-0 rounded-full"
-                style={{
-                  background: 'repeating-linear-gradient(90deg, #38bdf8 0 4px, transparent 4px 7px)'
-                }}
-              />
-              Active
-            </span>
-          </Show>
           <Show when={props.localWorkerId}>
             <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-              <span class="h-2.5 w-2.5 shrink-0 rounded-full border border-dashed border-accent" />
+              <span class="h-2.5 w-2.5 shrink-0 rounded-full border border-dashed border-muted" />
               Local
             </span>
           </Show>
@@ -510,67 +492,22 @@ export function FleetRadar(props: FleetRadarProps) {
 
       <div class="relative w-full">
         <svg
-          class="block h-auto max-h-[240px] w-full select-none"
+          class="block h-auto max-h-[244px] w-full select-none"
           viewBox={`0 0 ${VIEWBOX_W} ${VIEWBOX_H}`}
           width="100%"
           role="group"
           aria-label={svgAriaLabel()}
         >
-          <defs>
-            <radialGradient id={bgGradId} cx="50%" cy="50%" r="55%">
-              <stop offset="0%" stop-color="var(--color-accent)" stop-opacity="0.14" />
-              <stop offset="55%" stop-color="var(--color-secondary)" stop-opacity="0.05" />
-              <stop offset="100%" stop-color="var(--color-accent)" stop-opacity="0" />
-            </radialGradient>
-
-            <linearGradient id={sweepGradId} x1="0%" y1="0%" x2="100%" y2="0%">
-              <stop offset="0%" stop-color="var(--color-accent)" stop-opacity="0" />
-              <stop offset="100%" stop-color="var(--color-accent)" stop-opacity="0.22" />
-            </linearGradient>
-          </defs>
-
-          <ellipse cx={HUB_X} cy={HUB_Y} rx={OUTER_RX + 26} ry={OUTER_RY + 22} fill={`url(#${bgGradId})`} />
-
-          <line
-            x1={HUB_X - OUTER_RX - 14}
-            y1={HUB_Y}
-            x2={HUB_X + OUTER_RX + 14}
-            y2={HUB_Y}
-            stroke="var(--color-border)"
-            stroke-width="1"
-            stroke-dasharray="2 6"
-          />
-          <line
-            x1={HUB_X}
-            y1={HUB_Y - OUTER_RY - 12}
-            x2={HUB_X}
-            y2={HUB_Y + OUTER_RY + 12}
-            stroke="var(--color-border)"
-            stroke-width="1"
-            stroke-dasharray="2 6"
-          />
-
+          {/* Subtle architectural concentric guides */}
           <ellipse
             cx={HUB_X}
             cy={HUB_Y}
             rx={OUTER_RX}
             ry={OUTER_RY}
             fill="none"
-            stroke="var(--color-border-strong)"
-            stroke-width="1"
-            stroke-dasharray="4 6"
-            opacity="0.7"
-          />
-          <ellipse
-            cx={HUB_X}
-            cy={HUB_Y}
-            rx={(INNER_RX + OUTER_RX) / 2}
-            ry={(INNER_RY + OUTER_RY) / 2}
-            fill="none"
             stroke="var(--color-border)"
             stroke-width="1"
-            stroke-dasharray="2 7"
-            opacity="0.65"
+            stroke-opacity="0.7"
           />
           <ellipse
             cx={HUB_X}
@@ -578,149 +515,65 @@ export function FleetRadar(props: FleetRadarProps) {
             rx={INNER_RX}
             ry={INNER_RY}
             fill="none"
-            stroke="var(--color-accent)"
-            stroke-opacity="0.24"
+            stroke="var(--color-border-strong)"
             stroke-width="1"
-            stroke-dasharray="3 5"
+            stroke-opacity="0.45"
+            stroke-dasharray="2 5"
           />
 
-          <g opacity="0.55">
-            <For each={COMPASS_TICKS}>
-              {(tick) => (
-                <line
-                  x1={tick.x1}
-                  y1={tick.y1}
-                  x2={tick.x2}
-                  y2={tick.y2}
-                  stroke={tick.isCardinal ? 'var(--color-accent)' : 'var(--color-border-strong)'}
-                  stroke-width={tick.isCardinal ? '1.3' : '0.9'}
-                  stroke-linecap="round"
-                />
-              )}
-            </For>
-          </g>
-
-          <g
-            transform={`translate(${HUB_X} ${HUB_Y}) scale(1 ${(OUTER_RY / OUTER_RX).toFixed(4)})`}
-            pointer-events="none"
-          >
-            <g class={counts().total === 0 ? 'tg-radar-sweep tg-radar-sweep-idle' : 'tg-radar-sweep'}>
-              <path
-                d={`M 0 0 L ${OUTER_RX} 0 A ${OUTER_RX} ${OUTER_RX} 0 0 0 ${(
-                  OUTER_RX * Math.cos(-0.62)
-                ).toFixed(1)} ${(OUTER_RX * Math.sin(-0.62)).toFixed(1)} Z`}
-                fill={`url(#${sweepGradId})`}
-                opacity={counts().total === 0 ? '0.85' : '0.45'}
-              />
-              <line
-                x1="0"
-                y1="0"
-                x2={OUTER_RX}
-                y2="0"
-                stroke="var(--color-accent)"
-                stroke-width="1.2"
-                stroke-opacity={counts().total === 0 ? '0.55' : '0.28'}
-              />
-            </g>
-          </g>
-
-          <text
-            x={HUB_X}
-            y={HUB_Y - INNER_RY - 5}
-            text-anchor="middle"
-            font-size="7.5"
-            font-family="var(--font-mono)"
-            letter-spacing="0.1em"
-            fill="var(--color-dim)"
-            opacity="0.72"
-            pointer-events="none"
-          >
-            ACCELERATED
-          </text>
-          <text
-            x={HUB_X}
-            y={HUB_Y - OUTER_RY - 5}
-            text-anchor="middle"
-            font-size="7.5"
-            font-family="var(--font-mono)"
-            letter-spacing="0.1em"
-            fill="var(--color-dim)"
-            opacity="0.62"
-            pointer-events="none"
-          >
-            STANDBY / CPU
-          </text>
-
+          {/* Clean hairline connection arcs */}
           <g>
             <For each={nodes()}>
               {(node) => {
                 const isSelected = () =>
                   Boolean(props.selectedWorkerId && node.worker.id === props.selectedWorkerId);
+                const arcStroke = () => {
+                  if (node.isBusy) return STATUS_COLORS.busy;
+                  if (isSelected()) return node.statusColor;
+                  return node.isOffline ? 'var(--color-border)' : 'var(--color-border-strong)';
+                };
+                const arcWidth = () => {
+                  if (isSelected() && node.isBusy) return '2';
+                  if (node.isBusy || isSelected()) return '1.5';
+                  return '1';
+                };
+                const arcOpacity = () => {
+                  if (node.isBusy && isSelected()) return '0.9';
+                  if (node.isBusy) return '0.68';
+                  if (isSelected()) return '0.78';
+                  if (node.isOffline) return '0.45';
+                  return '0.6';
+                };
+
                 return (
-                  <g>
-                    <Show
-                      when={node.isBusy}
-                      fallback={
-                        <path
-                          d={node.beamPath}
-                          fill="none"
-                          stroke={node.palette.stroke}
-                          stroke-width={isSelected() ? '1.8' : node.isOffline ? '1' : '1.25'}
-                          stroke-opacity={
-                            isSelected() ? '0.68' : node.isOffline ? '0.24' : '0.32'
-                          }
-                          stroke-dasharray={node.isOffline ? '2 5' : undefined}
-                          stroke-linecap="round"
-                        />
-                      }
-                    >
-                      <path
-                        d={node.beamPath}
-                        fill="none"
-                        stroke={node.palette.stroke}
-                        stroke-width={isSelected() ? '5.5' : '4'}
-                        stroke-opacity="0.2"
-                        stroke-linecap="round"
-                      />
-                      <path
-                        class="tg-radar-beam-active"
-                        d={node.beamPath}
-                        fill="none"
-                        stroke={node.palette.stroke}
-                        stroke-width={isSelected() ? '2.4' : '1.8'}
-                        stroke-opacity="0.92"
-                        stroke-linecap="round"
-                      />
-                      <Show when={!prefersReducedMotion()}>
-                        <circle r="2.7" fill={node.palette.secondary}>
-                          <animateMotion dur="1.7s" repeatCount="indefinite" path={node.beamPath} />
-                        </circle>
-                      </Show>
-                    </Show>
-                  </g>
+                  <path
+                    d={node.arcPath}
+                    fill="none"
+                    stroke={arcStroke()}
+                    stroke-width={arcWidth()}
+                    stroke-opacity={arcOpacity()}
+                    stroke-dasharray={node.isOffline ? '3 4' : undefined}
+                    stroke-linecap="round"
+                    style={{
+                      transition: 'stroke 200ms ease, stroke-opacity 200ms ease, stroke-width 200ms ease'
+                    }}
+                  />
                 );
               }}
             </For>
           </g>
 
+          {/* Calm central coordinator hub */}
           <g pointer-events="none">
-            <Show when={counts().active > 0}>
-              <circle
-                class="tg-radar-hub-halo"
-                cx={HUB_X}
-                cy={HUB_Y}
-                r="24"
-                fill="none"
-                stroke="var(--color-accent)"
-                stroke-width="1.4"
-              />
-            </Show>
-
-            <circle cx={HUB_X} cy={HUB_Y - 23} r="2" fill="var(--color-accent)" opacity="0.7" />
-            <circle cx={HUB_X + 23} cy={HUB_Y} r="2" fill="var(--color-secondary)" opacity="0.7" />
-            <circle cx={HUB_X} cy={HUB_Y + 23} r="2" fill="var(--color-accent)" opacity="0.7" />
-            <circle cx={HUB_X - 23} cy={HUB_Y} r="2" fill="var(--color-secondary)" opacity="0.7" />
-
+            <circle
+              cx={HUB_X}
+              cy={HUB_Y}
+              r="28"
+              fill="none"
+              stroke="var(--color-border)"
+              stroke-width="1"
+              stroke-opacity="0.55"
+            />
             <circle
               cx={HUB_X}
               cy={HUB_Y}
@@ -728,62 +581,48 @@ export function FleetRadar(props: FleetRadarProps) {
               fill="var(--color-surface)"
               stroke={
                 counts().busy > 0
-                  ? 'var(--color-accent)'
-                  : counts().active > 0
-                    ? 'var(--color-ok)'
+                  ? STATUS_COLORS.busy
+                  : counts().online > 0
+                    ? STATUS_COLORS.online
                     : 'var(--color-border-strong)'
               }
-              stroke-width="2"
-            />
-            <circle
-              cx={HUB_X}
-              cy={HUB_Y}
-              r="18"
-              fill="none"
-              stroke="var(--color-secondary)"
-              stroke-opacity="0.35"
-              stroke-width="1"
-              stroke-dasharray="2 3"
+              stroke-opacity={counts().active > 0 ? '0.65' : '0.9'}
+              stroke-width="1.25"
+              style={{ transition: 'stroke 200ms ease, stroke-opacity 200ms ease' }}
             />
             <text
               x={HUB_X}
-              y={HUB_Y + 1}
+              y={HUB_Y - 2.5}
               text-anchor="middle"
               dominant-baseline="middle"
-              font-family="var(--font-mono)"
-              font-size="13"
-              font-weight="800"
               fill="var(--color-ink)"
+              style={{
+                'font-family': 'var(--font-sans)',
+                'font-size': '13.5px',
+                'font-weight': '600',
+                'font-variant-numeric': 'tabular-nums'
+              }}
             >
               {counts().active}
             </text>
             <text
               x={HUB_X}
-              y={HUB_Y + 12}
+              y={HUB_Y + 9.5}
               text-anchor="middle"
               dominant-baseline="middle"
-              font-family="var(--font-mono)"
-              font-size="6.4"
-              font-weight="700"
-              letter-spacing="0.08em"
-              fill="var(--color-muted)"
-            >
-              {counts().active > 0 ? 'LIVE' : 'IDLE'}
-            </text>
-            <text
-              x={HUB_X}
-              y={HUB_Y + 34}
-              text-anchor="middle"
-              font-family="var(--font-mono)"
-              font-size="8"
-              font-weight="700"
-              letter-spacing="0.08em"
               fill="var(--color-dim)"
+              style={{
+                'font-family': 'var(--font-sans)',
+                'font-size': '7.5px',
+                'font-weight': '500',
+                'letter-spacing': '0.08em'
+              }}
             >
               HUB
             </text>
           </g>
 
+          {/* Device nodes */}
           <g>
             <For each={nodes()}>
               {(node) => {
@@ -799,6 +638,10 @@ export function FleetRadar(props: FleetRadarProps) {
                     aria-pressed={isSelected()}
                     data-worker-id={node.worker.id}
                     data-tier={node.tier}
+                    style={{
+                      transition: 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease',
+                      opacity: node.isOffline ? '0.68' : '1'
+                    }}
                     onClick={() => toggleWorker(node.worker.id)}
                     onKeyDown={(e) => handleNodeKeyDown(e, node.worker.id)}
                   >
@@ -806,76 +649,74 @@ export function FleetRadar(props: FleetRadarProps) {
 
                     <circle
                       class="tg-radar-focus-ring"
-                      r="21"
+                      r="19"
                       fill="none"
-                      stroke="var(--color-accent)"
-                      stroke-width="1.8"
+                      stroke={STATUS_COLORS.busy}
+                      stroke-width="1.5"
                       opacity="0"
+                      style={{ transition: 'opacity 200ms ease' }}
                     />
 
                     <Show when={isSelected()}>
                       <circle
-                        r="19.5"
-                        fill={node.palette.fill}
-                        stroke={node.palette.stroke}
-                        stroke-width="1.8"
+                        r="17"
+                        fill={node.statusColor}
+                        fill-opacity="0.09"
+                        stroke={node.statusColor}
+                        stroke-opacity="0.7"
+                        stroke-width="1.25"
+                        style={{ transition: 'stroke 200ms ease, fill 200ms ease' }}
                       />
                     </Show>
 
                     <Show when={node.isLocal}>
                       <circle
-                        r="16.5"
+                        r="14.8"
                         fill="none"
-                        stroke="var(--color-accent)"
-                        stroke-width="1.35"
-                        stroke-dasharray="3 2.5"
-                        opacity="0.88"
+                        stroke="var(--color-muted)"
+                        stroke-width="1"
+                        stroke-dasharray="2.5 2.5"
+                        stroke-opacity="0.7"
                       />
                     </Show>
 
-                    <g class="tg-radar-node-body">
-                      <Show when={node.isBusy}>
-                        <circle r="14.5" fill={node.palette.glow} opacity="0.32" />
-                      </Show>
-
+                    <g>
                       <circle
-                        r={node.isBusy || isSelected() ? '12' : '10.8'}
+                        r="11"
                         fill="var(--color-surface)"
-                        stroke={node.palette.stroke}
-                        stroke-width={isSelected() ? '2.2' : node.isBusy ? '2' : '1.6'}
-                      />
-                      <circle
-                        r={node.isBusy || isSelected() ? '9.6' : '8.5'}
-                        fill={node.palette.fill}
+                        stroke={
+                          isSelected()
+                            ? node.statusColor
+                            : node.isBusy
+                              ? STATUS_COLORS.busy
+                              : 'var(--color-border-strong)'
+                        }
+                        stroke-opacity={isSelected() || node.isBusy ? '0.85' : '0.9'}
+                        stroke-width={isSelected() ? '1.5' : '1.2'}
+                        style={{ transition: 'stroke 200ms ease, stroke-width 200ms ease' }}
                       />
 
-                      <Show when={node.hasDualAccel}>
-                        <path
-                          d="M 0 -12 A 12 12 0 0 1 12 0"
-                          fill="none"
-                          stroke="#38bdf8"
-                          stroke-width="2"
-                          stroke-linecap="round"
-                        />
-                      </Show>
-
-                      <g color={node.palette.stroke}>{getTierGlyph(node.tier)}</g>
+                      <g
+                        color={
+                          node.isBusy
+                            ? STATUS_COLORS.busy
+                            : node.isOffline
+                              ? 'var(--color-dim)'
+                              : 'var(--color-muted)'
+                        }
+                        style={{ transition: 'color 200ms ease' }}
+                      >
+                        {getTierGlyph(node.tier)}
+                      </g>
 
                       <circle
                         cx="8.5"
                         cy="-8.5"
                         r="3.2"
-                        fill={
-                          node.isBusy
-                            ? '#38bdf8'
-                            : node.isReconnecting
-                              ? '#fbbf24'
-                              : node.isOffline
-                                ? '#64748b'
-                                : '#34d399'
-                        }
+                        fill={node.statusColor}
                         stroke="var(--color-surface)"
-                        stroke-width="1.3"
+                        stroke-width="1.5"
+                        style={{ transition: 'fill 200ms ease' }}
                       />
                     </g>
 
@@ -885,6 +726,14 @@ export function FleetRadar(props: FleetRadarProps) {
                       y={node.labelY - node.y}
                       text-anchor="middle"
                       dominant-baseline="middle"
+                      style={{
+                        'font-family': 'var(--font-sans)',
+                        'font-size': '9.5px',
+                        'font-weight': isSelected() ? '600' : '500',
+                        'font-variant-numeric': 'tabular-nums',
+                        fill: isSelected() ? 'var(--color-ink)' : 'var(--color-muted)',
+                        transition: 'fill 200ms ease'
+                      }}
                     >
                       {node.displayLabel}
                     </text>
@@ -897,20 +746,20 @@ export function FleetRadar(props: FleetRadarProps) {
 
         <Show when={props.workers.length === 0}>
           <p class="pb-1 text-center text-xs text-muted">
-            Radar standing by. Click <strong class="font-semibold text-ink">Subscribe to Tasks</strong> or
-            paste the <strong class="font-semibold text-ink">terminal join command</strong> to bring your
-            first device onto the grid.
+            Radar standing by. Click <strong class="font-medium text-ink">Subscribe to Tasks</strong>{' '}
+            or paste the <strong class="font-medium text-ink">terminal join command</strong> to
+            connect your first device.
           </p>
         </Show>
       </div>
 
       <Show when={props.workers.length > 0}>
-        <div class="mt-2 flex min-h-[38px] flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
+        <div class="mt-2.5 flex min-h-[36px] flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-2.5">
           <Show
             when={selectedNode()}
             fallback={
-              <span class="text-xs text-muted">
-                Click or focus any node on the radar to inspect live telemetry and highlight it below.
+              <span class="text-xs text-dim">
+                Select a node to inspect hardware details and highlight its row below.
               </span>
             }
           >
@@ -924,34 +773,37 @@ export function FleetRadar(props: FleetRadarProps) {
                     {node().worker.name || node().worker.id}
                   </span>
                   <Show when={node().isLocal}>
-                    <span class="inline-flex items-center rounded-full border border-accent/35 bg-accent/15 px-2 py-0.5 text-[11px] font-medium text-accent">
+                    <span class="inline-flex items-center rounded-md border border-border bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-muted">
                       Local node
                     </span>
                   </Show>
                   <span
-                    class={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${node().palette.badgeClass}`}
+                    class={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${node().meta.badgeClass}`}
                   >
-                    {node().hasDualAccel ? 'WebGPU + NPU' : node().palette.label}
+                    {node().hasDualAccel ? 'WebGPU + NPU' : node().meta.label}
                   </span>
                   <span
-                    class={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass(node().worker.status)}`}
+                    class={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${statusBadgeClass(node().worker.status)}`}
                   >
-                    <span class="h-1.5 w-1.5 rounded-full bg-current" />
+                    <span
+                      class="h-1.5 w-1.5 rounded-full"
+                      style={{ background: node().statusColor }}
+                    />
                     {node().worker.status}
                   </span>
-                  <span class="font-mono text-[11px] tabular-nums text-muted">
+                  <span class="text-[11px] tabular-nums text-muted">
                     {formatHardwareSummary(node().worker)}
                   </span>
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2">
-                  <span class="inline-flex items-center rounded-full border border-border bg-elevated px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted">
+                  <span class="text-[11px] tabular-nums text-muted">
                     {node().worker.completedTasks} done
                     {node().worker.failedTasks > 0 ? ` / ${node().worker.failedTasks} fail` : ''}
                   </span>
                   <button
                     type="button"
-                    class="cursor-pointer rounded-md border border-border bg-elevated/70 px-2 py-0.5 text-[11px] font-medium text-muted transition-colors hover:border-border-strong hover:text-ink"
+                    class="cursor-pointer rounded-md border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-muted transition-colors duration-200 hover:border-border-strong hover:text-ink"
                     aria-label="Clear radar selection"
                     onClick={() => props.onSelectWorker?.(null)}
                   >
