@@ -5,10 +5,15 @@ interface WakeLockSentinelLike {
   removeEventListener?(type: string, listener: () => void): void;
 }
 
+interface LockManagerLike {
+  request(name: string, callback: () => Promise<unknown>): Promise<unknown>;
+}
+
 interface NavigatorWithWakeLock {
   wakeLock?: {
     request(type: 'screen'): Promise<WakeLockSentinelLike>;
   };
+  locks?: LockManagerLike;
 }
 
 interface VideoElementLike {
@@ -30,6 +35,36 @@ interface VideoElementLike {
   removeEventListener?(type: string, listener: () => void): void;
 }
 
+interface AudioBufferSourceNodeLike {
+  buffer: unknown;
+  loop: boolean;
+  connect(destination: unknown): void;
+  start(when?: number): void;
+  stop?(when?: number): void;
+  disconnect?(): void;
+}
+
+interface GainNodeLike {
+  gain: { value: number };
+  connect(destination: unknown): void;
+  disconnect?(): void;
+}
+
+interface AudioContextLike {
+  readonly state?: string;
+  readonly sampleRate?: number;
+  readonly destination: unknown;
+  createBuffer(channels: number, length: number, sampleRate: number): unknown;
+  createBufferSource(): AudioBufferSourceNodeLike;
+  createGain(): GainNodeLike;
+  resume?(): Promise<void> | void;
+  close?(): Promise<void> | void;
+  addEventListener?(type: string, listener: () => void): void;
+  removeEventListener?(type: string, listener: () => void): void;
+}
+
+type AudioContextConstructor = new () => AudioContextLike;
+
 interface DocumentLike {
   visibilityState?: string;
   body?: { appendChild?(node: unknown): void } | null;
@@ -39,13 +74,23 @@ interface DocumentLike {
 }
 
 interface WindowLike {
+  AudioContext?: AudioContextConstructor;
+  webkitAudioContext?: AudioContextConstructor;
   addEventListener?(type: string, listener: () => void, options?: AddEventListenerOptions): void;
   removeEventListener?(type: string, listener: () => void): void;
+}
+
+export interface WakeLockLayers {
+  native: boolean;
+  video: boolean;
+  audio: boolean;
+  webLock: boolean;
 }
 
 export interface WakeLockState {
   active: boolean;
   needsGesture: boolean;
+  layers?: WakeLockLayers;
 }
 
 export interface WakeLockManagerOptions {
@@ -59,13 +104,35 @@ const SILENT_MP4_DATA_URI =
 const GESTURE_EVENTS = ['pointerdown', 'touchstart', 'keydown'] as const;
 const HIDDEN_VIDEO_STYLE =
   'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0.001;pointer-events:none';
+const WEB_LOCK_NAME = 'tabgrid-active-worker';
+const WATCHDOG_INTERVAL_MS = 15_000;
+
+function getAudioContextConstructor(): AudioContextConstructor | null {
+  const g = globalThis as {
+    AudioContext?: AudioContextConstructor;
+    webkitAudioContext?: AudioContextConstructor;
+    window?: WindowLike;
+  };
+  const ctor =
+    g.window?.AudioContext ??
+    g.window?.webkitAudioContext ??
+    g.AudioContext ??
+    g.webkitAudioContext;
+  return typeof ctor === 'function' ? ctor : null;
+}
 
 /**
- * Manages a Screen Wake Lock sentinel with an iOS/iPadOS-safe 1x1px muted
- * looping playsinline MP4 `<video>` fallback. Both mechanisms start
- * synchronously inside `enable()` before any `await` so Safari preserves user
- * gesture activation. If both fail, attaches one-time passive gesture retry
- * listeners on `window` and reports `needsGesture: true`.
+ * Manages stacked browser keep-awake and anti-tab-freeze layers:
+ * 1. Screen Wake Lock sentinel (`navigator.wakeLock.request('screen')`).
+ * 2. Hidden 1x1px muted looping playsinline H.264 MP4 `<video>` fallback.
+ * 3. Silent looping Web Audio API `AudioBufferSourceNode` routed through a 0-gain `GainNode`.
+ * 4. Held Web Locks API lock (`'tabgrid-active-worker'`) to prevent tab freeze/discard.
+ * 5. Self-healing 15-second watchdog timer that re-acquires or resumes dropped layers.
+ *
+ * Screen/media layers start synchronously inside `enable()` before any `await`
+ * so Safari preserves user gesture activation. If all attempted screen/media
+ * layers fail, one-time passive gesture retry listeners are attached on `window`
+ * and `needsGesture: true` is reported.
  */
 export class WakeLockManager {
   private enabled = false;
@@ -73,13 +140,28 @@ export class WakeLockManager {
   private sentinelReleaseListener: (() => void) | null = null;
   private videoEl: VideoElementLike | null = null;
   private videoActive = false;
+  private audioCtx: AudioContextLike | null = null;
+  private audioSource: AudioBufferSourceNodeLike | null = null;
+  private audioGain: GainNodeLike | null = null;
+  private audioStateListener: (() => void) | null = null;
+  private audioActive = false;
+  private webLockActive = false;
+  private webLockRelease: (() => void) | null = null;
+  private webLockEpoch = 0;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private needsGestureFlag = false;
   private acquirePromise: Promise<boolean> | null = null;
   private acquireEpoch = 0;
   private visibilityListenerAttached = false;
   private gestureListenersAttached = false;
-  private lastEmittedActive = false;
-  private lastEmittedNeedsGesture = false;
+  private lastEmittedState = {
+    active: false,
+    needsGesture: false,
+    native: false,
+    video: false,
+    audio: false,
+    webLock: false
+  };
   private readonly stateListeners = new Set<(state: WakeLockState) => void>();
 
   constructor(opts: WakeLockManagerOptions = {}) {
@@ -95,18 +177,51 @@ export class WakeLockManager {
     this.sentinelReleaseListener = null;
   }
 
+  private detachAudioListener(ctx: AudioContextLike | null): void {
+    if (ctx && this.audioStateListener) {
+      ctx.removeEventListener?.('statechange', this.audioStateListener);
+    }
+    this.audioStateListener = null;
+  }
+
   private readonly onVideoPauseOrEnd = (): void => {
     this.videoActive = false;
     this.emitStateIfChanged();
   };
 
+  private canCreateVideoElement(doc?: DocumentLike): boolean {
+    return (
+      doc !== undefined &&
+      typeof doc.createElement === 'function' &&
+      typeof doc.body?.appendChild === 'function'
+    );
+  }
+
+  private isAudioNeedsResume(): boolean {
+    if (!this.audioCtx) {
+      return false;
+    }
+    return this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted';
+  }
+
+  private hasWebLocksApi(): boolean {
+    const nav = (globalThis as { navigator?: NavigatorWithWakeLock }).navigator;
+    return typeof nav?.locks?.request === 'function';
+  }
+
   private readonly onVisibilityChange = (): void => {
     const doc = (globalThis as { document?: DocumentLike }).document;
-    if (
-      this.enabled &&
-      doc?.visibilityState === 'visible' &&
-      (!this.hasActiveSentinel() || !this.videoActive)
-    ) {
+    if (!this.enabled || doc?.visibilityState !== 'visible') {
+      return;
+    }
+    if (this.hasWebLocksApi() && this.webLockRelease === null) {
+      this.acquireWebLock();
+    }
+    const needsAudio =
+      this.audioCtx !== null
+        ? this.isAudioNeedsResume() || !this.audioActive
+        : !this.audioActive && getAudioContextConstructor() !== null;
+    if (!this.hasActiveSentinel() || !this.videoActive || needsAudio) {
       void this.acquire();
     }
   };
@@ -118,19 +233,105 @@ export class WakeLockManager {
     }
   };
 
+  private runWatchdogTick(): void {
+    if (!this.enabled) {
+      this.stopWatchdog();
+      return;
+    }
+    const doc = (globalThis as { document?: DocumentLike }).document;
+    if (doc?.visibilityState === 'hidden') {
+      return;
+    }
+    const nav = (globalThis as { navigator?: NavigatorWithWakeLock }).navigator;
+    const nativeSupported = typeof nav?.wakeLock?.request === 'function';
+    const needsNative = nativeSupported && !this.hasActiveSentinel();
+
+    let needsVideo = false;
+    if (this.videoEl !== null) {
+      if (this.videoEl.paused === true) {
+        this.videoActive = false;
+        needsVideo = true;
+      }
+    } else if (!this.videoActive && this.canCreateVideoElement(doc)) {
+      needsVideo = true;
+    }
+
+    let needsAudio = false;
+    if (this.audioCtx !== null) {
+      if (this.isAudioNeedsResume()) {
+        this.audioActive = false;
+        needsAudio = true;
+      }
+    } else if (!this.audioActive && getAudioContextConstructor() !== null) {
+      needsAudio = true;
+    }
+
+    if (this.hasWebLocksApi() && this.webLockRelease === null) {
+      this.acquireWebLock();
+    }
+
+    if (needsNative || needsVideo || needsAudio) {
+      this.emitStateIfChanged();
+      void this.acquire();
+    }
+  }
+
+  private startWatchdog(): void {
+    if (this.watchdogTimer !== null) {
+      return;
+    }
+    this.watchdogTimer = setInterval(() => {
+      this.runWatchdogTick();
+    }, WATCHDOG_INTERVAL_MS);
+    if (typeof (this.watchdogTimer as { unref?: () => void }).unref === 'function') {
+      (this.watchdogTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdogTimer !== null) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
   private hasActiveSentinel(): boolean {
     return this.sentinel !== null && this.sentinel.released !== true;
+  }
+
+  private getLayers(): WakeLockLayers {
+    return {
+      native: this.hasActiveSentinel(),
+      video: this.videoActive,
+      audio: this.audioActive,
+      webLock: this.webLockActive
+    };
   }
 
   private emitStateIfChanged(): void {
     const active = this.isActive();
     const needsGesture = this.needsGestureFlag;
-    if (active === this.lastEmittedActive && needsGesture === this.lastEmittedNeedsGesture) {
+    const layers = this.getLayers();
+    const prev = this.lastEmittedState;
+    if (
+      active === prev.active &&
+      needsGesture === prev.needsGesture &&
+      layers.native === prev.native &&
+      layers.video === prev.video &&
+      layers.audio === prev.audio &&
+      layers.webLock === prev.webLock
+    ) {
       return;
     }
-    this.lastEmittedActive = active;
-    this.lastEmittedNeedsGesture = needsGesture;
-    const state: WakeLockState = { active, needsGesture };
+    this.lastEmittedState = {
+      active,
+      needsGesture,
+      native: layers.native,
+      video: layers.video,
+      audio: layers.audio,
+      webLock: layers.webLock
+    };
+    const state: WakeLockState = { active, needsGesture, layers };
     for (const listener of this.stateListeners) {
       try {
         listener(state);
@@ -190,10 +391,10 @@ export class WakeLockManager {
   }
 
   private createHiddenVideo(doc: DocumentLike): VideoElementLike | null {
-    if (typeof doc.createElement !== 'function' || typeof doc.body?.appendChild !== 'function') {
+    if (!this.canCreateVideoElement(doc)) {
       return null;
     }
-    const video = doc.createElement('video') as VideoElementLike | null;
+    const video = doc.createElement!('video') as VideoElementLike | null;
     if (!video || typeof video.play !== 'function') {
       return null;
     }
@@ -213,7 +414,7 @@ export class WakeLockManager {
     }
     video.addEventListener?.('pause', this.onVideoPauseOrEnd);
     video.addEventListener?.('ended', this.onVideoPauseOrEnd);
-    doc.body.appendChild(video);
+    doc.body!.appendChild!(video);
     return video;
   }
 
@@ -249,6 +450,168 @@ export class WakeLockManager {
     }
   }
 
+  private createSilentAudio(): AudioContextLike | null {
+    const AudioCtxCtor = getAudioContextConstructor();
+    if (!AudioCtxCtor) {
+      return null;
+    }
+    const ctx = new AudioCtxCtor();
+    let source: AudioBufferSourceNodeLike | null = null;
+    let gain: GainNodeLike | null = null;
+    try {
+      const sampleRate =
+        typeof ctx.sampleRate === 'number' && Number.isFinite(ctx.sampleRate) && ctx.sampleRate > 0
+          ? Math.round(ctx.sampleRate)
+          : 44_100;
+      const buffer = ctx.createBuffer(1, sampleRate, sampleRate);
+      source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.loop = true;
+      gain = ctx.createGain();
+      gain.gain.value = 0;
+      source.connect(gain);
+      gain.connect(ctx.destination);
+      source.start();
+
+      const onStateChange = (): void => {
+        if (this.audioCtx !== ctx) {
+          return;
+        }
+        const nextActive = ctx.state === 'running';
+        if (nextActive !== this.audioActive) {
+          this.audioActive = nextActive;
+          this.emitStateIfChanged();
+        }
+      };
+      this.audioCtx = ctx;
+      this.audioSource = source;
+      this.audioGain = gain;
+      this.audioStateListener = onStateChange;
+      ctx.addEventListener?.('statechange', onStateChange);
+      return ctx;
+    } catch (err) {
+      this.detachAudioListener(ctx);
+      try {
+        source?.stop?.();
+      } catch {
+        // Ignore stop failures during partial setup cleanup.
+      }
+      try {
+        source?.disconnect?.();
+      } catch {
+        // Ignore disconnect failures during partial setup cleanup.
+      }
+      try {
+        gain?.disconnect?.();
+      } catch {
+        // Ignore disconnect failures during partial setup cleanup.
+      }
+      try {
+        const closed = ctx.close?.();
+        if (closed && typeof (closed as Promise<void>).catch === 'function') {
+          void (closed as Promise<void>).catch(() => {});
+        }
+      } catch {
+        // Ignore close failures during partial setup cleanup.
+      }
+      throw err;
+    }
+  }
+
+  private async stopAudio(): Promise<void> {
+    const ctx = this.audioCtx;
+    const source = this.audioSource;
+    const gain = this.audioGain;
+    this.audioCtx = null;
+    this.audioSource = null;
+    this.audioGain = null;
+    this.audioActive = false;
+    this.detachAudioListener(ctx);
+
+    try {
+      source?.stop?.();
+    } catch {
+      // Ignore stop failures (e.g. already stopped).
+    }
+    try {
+      source?.disconnect?.();
+    } catch {
+      // Ignore disconnect failures.
+    }
+    try {
+      gain?.disconnect?.();
+    } catch {
+      // Ignore disconnect failures.
+    }
+    if (ctx) {
+      try {
+        await ctx.close?.();
+      } catch {
+        // Ignore close failures (e.g. already closed).
+      }
+    }
+  }
+
+  private acquireWebLock(): void {
+    if (this.webLockRelease !== null) {
+      return;
+    }
+    const nav = (globalThis as { navigator?: NavigatorWithWakeLock }).navigator;
+    if (typeof nav?.locks?.request !== 'function') {
+      return;
+    }
+    const lockEpoch = ++this.webLockEpoch;
+    let releaseFn!: () => void;
+    const heldPromise = new Promise<void>((resolve) => {
+      releaseFn = resolve;
+    });
+    this.webLockRelease = releaseFn;
+
+    try {
+      const lockPromise = nav.locks.request(WEB_LOCK_NAME, async () => {
+        if (!this.enabled || this.webLockEpoch !== lockEpoch) {
+          return;
+        }
+        this.webLockActive = true;
+        this.emitStateIfChanged();
+        await heldPromise;
+      });
+      if (lockPromise && typeof (lockPromise as Promise<unknown>).then === 'function') {
+        void (lockPromise as Promise<unknown>).then(
+          () => {
+            if (this.webLockEpoch === lockEpoch) {
+              this.webLockActive = false;
+              this.webLockRelease = null;
+              this.emitStateIfChanged();
+            }
+          },
+          () => {
+            if (this.webLockEpoch === lockEpoch) {
+              this.webLockActive = false;
+              this.webLockRelease = null;
+              this.emitStateIfChanged();
+            }
+          }
+        );
+      }
+    } catch {
+      if (this.webLockEpoch === lockEpoch) {
+        this.webLockActive = false;
+        this.webLockRelease = null;
+      }
+    }
+  }
+
+  private releaseWebLock(): void {
+    this.webLockEpoch += 1;
+    const release = this.webLockRelease;
+    this.webLockRelease = null;
+    this.webLockActive = false;
+    if (release) {
+      release();
+    }
+  }
+
   private acquire(): Promise<boolean> {
     if (this.acquirePromise) {
       return this.acquirePromise;
@@ -258,23 +621,26 @@ export class WakeLockManager {
     const doc = (globalThis as { document?: DocumentLike }).document;
     const wakeLock = nav?.wakeLock;
     const canTryNative = typeof wakeLock?.request === 'function' && !this.hasActiveSentinel();
-    const canCreateVideo =
-      this.videoEl !== null ||
-      (doc !== undefined &&
-        typeof doc.createElement === 'function' &&
-        typeof doc.body?.appendChild === 'function');
+    const canCreateVideo = this.videoEl !== null || this.canCreateVideoElement(doc);
     const canTryVideo = canCreateVideo && !this.videoActive;
+    const audioCtor = getAudioContextConstructor();
+    const canTryAudio =
+      this.audioCtx !== null
+        ? this.isAudioNeedsResume() || !this.audioActive
+        : audioCtor !== null && !this.audioActive;
 
-    if (this.hasActiveSentinel() && (this.videoActive || !canCreateVideo)) {
-      return Promise.resolve(true);
+    // Ensure the Web Locks tab-freeze guard is requested synchronously while enabled.
+    if (this.hasWebLocksApi() && this.webLockRelease === null) {
+      this.acquireWebLock();
     }
-    if (!canTryNative && !canTryVideo) {
+
+    if (!canTryNative && !canTryVideo && !canTryAudio) {
       return Promise.resolve(this.isActive());
     }
 
     const epoch = ++this.acquireEpoch;
 
-    // Start native Wake Lock synchronously before any await to preserve user gesture.
+    // Layer 1: Start native Wake Lock synchronously before any await to preserve user gesture.
     let nativeAttempted = false;
     let nativePromise: Promise<WakeLockSentinelLike | null> | null = null;
     if (canTryNative) {
@@ -286,7 +652,7 @@ export class WakeLockManager {
       }
     }
 
-    // Start 1x1 silent looping MP4 <video> synchronously before any await for iOS Safari.
+    // Layer 2: Start 1x1 silent looping MP4 <video> synchronously before any await for iOS Safari.
     let videoAttempted = false;
     let createdVideo: VideoElementLike | null = null;
     let videoPromise: Promise<void> | void | null = null;
@@ -313,40 +679,59 @@ export class WakeLockManager {
       }
     }
 
+    // Layer 3: Start/resume silent Web Audio API keep-alive synchronously before any await.
+    let audioAttempted = false;
+    let activeAudioCtx: AudioContextLike | null = null;
+    let audioPromise: Promise<void> | void | null = null;
+    let audioSyncFailed = false;
+    if (canTryAudio) {
+      try {
+        const ctx = this.audioCtx ?? this.createSilentAudio();
+        if (ctx) {
+          audioAttempted = true;
+          activeAudioCtx = ctx;
+          audioPromise = ctx.resume?.();
+        }
+      } catch {
+        void this.stopAudio();
+        audioAttempted = true;
+        audioSyncFailed = true;
+      }
+    }
+
     const promise = (async (): Promise<boolean> => {
       try {
-        let sentinel: WakeLockSentinelLike | null = null;
-        let videoOk = this.videoActive;
+        const [nativeResult, videoResult, audioResult] = await Promise.allSettled([
+          nativeAttempted && nativePromise ? Promise.resolve(nativePromise) : Promise.resolve(null),
+          videoAttempted && !videoSyncFailed ? Promise.resolve(videoPromise) : Promise.resolve(undefined),
+          audioAttempted && !audioSyncFailed ? Promise.resolve(audioPromise) : Promise.resolve(undefined)
+        ]);
 
-        if (nativePromise && videoAttempted && !videoSyncFailed) {
-          const [nativeResult, videoResult] = await Promise.allSettled([
-            nativePromise,
-            Promise.resolve(videoPromise)
-          ]);
-          sentinel = nativeResult.status === 'fulfilled' ? nativeResult.value : null;
+        const sentinel: WakeLockSentinelLike | null =
+          nativeAttempted && nativePromise && nativeResult.status === 'fulfilled'
+            ? nativeResult.value
+            : null;
+
+        let videoOk = this.videoActive;
+        if (videoAttempted) {
           videoOk =
+            !videoSyncFailed &&
             videoResult.status === 'fulfilled' &&
             createdVideo !== null &&
             createdVideo.paused !== true;
-        } else {
-          if (nativePromise) {
-            try {
-              sentinel = await nativePromise;
-            } catch {
-              sentinel = null;
-            }
-          }
-          if (videoAttempted && !videoSyncFailed) {
-            try {
-              await videoPromise;
-              videoOk = createdVideo !== null && createdVideo.paused !== true;
-            } catch {
-              videoOk = false;
-            }
-          } else if (videoSyncFailed) {
-            videoOk = false;
-          }
         }
+
+        let audioOk = this.audioActive;
+        if (audioAttempted) {
+          audioOk =
+            !audioSyncFailed &&
+            audioResult.status === 'fulfilled' &&
+            activeAudioCtx !== null &&
+            activeAudioCtx.state !== 'suspended' &&
+            activeAudioCtx.state !== 'interrupted' &&
+            activeAudioCtx.state !== 'closed';
+        }
+
         if (!this.enabled || this.acquireEpoch !== epoch) {
           // disable() or a newer enable() ran while requests were in flight.
           if (sentinel) {
@@ -362,6 +747,9 @@ export class WakeLockManager {
             this.destroyVideo(createdVideo);
             this.videoEl = null;
             this.videoActive = false;
+          }
+          if (activeAudioCtx && !this.enabled) {
+            await this.stopAudio();
           }
           return false;
         }
@@ -401,11 +789,15 @@ export class WakeLockManager {
           }
         }
 
+        if (audioAttempted && activeAudioCtx && this.audioCtx === activeAudioCtx) {
+          this.audioActive = audioOk;
+        }
+
         const active = this.isActive();
         if (active) {
           this.needsGestureFlag = false;
           this.detachGestureListeners();
-        } else if (nativeAttempted || videoAttempted) {
+        } else if (nativeAttempted || videoAttempted || audioAttempted) {
           this.needsGestureFlag = true;
           this.attachGestureListeners();
         }
@@ -433,6 +825,7 @@ export class WakeLockManager {
   enable(): Promise<boolean> {
     this.enabled = true;
     this.attachVisibilityListener();
+    this.startWatchdog();
     return this.acquire();
   }
 
@@ -441,13 +834,17 @@ export class WakeLockManager {
     this.acquireEpoch += 1;
     this.acquirePromise = null;
     this.needsGestureFlag = false;
+    this.stopWatchdog();
     this.detachVisibilityListener();
     this.detachGestureListeners();
+    this.releaseWebLock();
 
     const currentVideo = this.videoEl;
     this.videoEl = null;
     this.videoActive = false;
     this.destroyVideo(currentVideo);
+
+    await this.stopAudio();
 
     const current = this.sentinel;
     this.sentinel = null;
@@ -464,7 +861,7 @@ export class WakeLockManager {
   }
 
   isActive(): boolean {
-    return this.hasActiveSentinel() || this.videoActive;
+    return this.hasActiveSentinel() || this.videoActive || this.audioActive;
   }
 
   getNeedsGesture(): boolean {
@@ -474,7 +871,8 @@ export class WakeLockManager {
   getState(): WakeLockState {
     return {
       active: this.isActive(),
-      needsGesture: this.needsGestureFlag
+      needsGesture: this.needsGestureFlag,
+      layers: this.getLayers()
     };
   }
 }

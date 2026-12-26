@@ -14,6 +14,11 @@ import { GoalProgressTracker, TelemetryTracker } from '../src/telemetry.js';
 const originalNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
 const originalDocumentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
 const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+const originalAudioContextDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'AudioContext');
+const originalWebkitAudioContextDescriptor = Object.getOwnPropertyDescriptor(
+  globalThis,
+  'webkitAudioContext'
+);
 
 function setMockNavigator(value: unknown): void {
   Object.defineProperty(globalThis, 'navigator', {
@@ -55,6 +60,17 @@ function restoreGlobals(): void {
   } else {
     delete (globalThis as Record<string, unknown>).window;
   }
+  if (originalAudioContextDescriptor) {
+    Object.defineProperty(globalThis, 'AudioContext', originalAudioContextDescriptor);
+  } else {
+    delete (globalThis as Record<string, unknown>).AudioContext;
+  }
+  if (originalWebkitAudioContextDescriptor) {
+    Object.defineProperty(globalThis, 'webkitAudioContext', originalWebkitAudioContextDescriptor);
+  } else {
+    delete (globalThis as Record<string, unknown>).webkitAudioContext;
+  }
+  vi.useRealTimers();
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -1259,7 +1275,11 @@ describe('WakeLockManager', () => {
     expect(winTarget.listenerCount('pointerdown')).toBe(1);
     expect(winTarget.listenerCount('touchstart')).toBe(1);
     expect(winTarget.listenerCount('keydown')).toBe(1);
-    expect(states[states.length - 1]).toEqual({ active: false, needsGesture: true });
+    expect(states[states.length - 1]).toEqual({
+      active: false,
+      needsGesture: true,
+      layers: { native: false, video: false, audio: false, webLock: false }
+    });
 
     // Simulate user tap where native Wake Lock still fails (iOS fallback) but <video>.play() succeeds!
     playShouldReject = false;
@@ -1273,7 +1293,11 @@ describe('WakeLockManager', () => {
     expect(winTarget.listenerCount('pointerdown')).toBe(0);
     expect(winTarget.listenerCount('touchstart')).toBe(0);
     expect(winTarget.listenerCount('keydown')).toBe(0);
-    expect(states[states.length - 1]).toEqual({ active: true, needsGesture: false });
+    expect(states[states.length - 1]).toEqual({
+      active: true,
+      needsGesture: false,
+      layers: { native: false, video: true, audio: false, webLock: false }
+    });
 
     const activeVideo = videos[videos.length - 1]!;
     expect(activeVideo.paused).toBe(false);
@@ -1301,6 +1325,325 @@ describe('WakeLockManager', () => {
     expect(activeVideo.removed).toBe(true);
     expect(docTarget.listenerCount('visibilitychange')).toBe(0);
     expect(winTarget.listenerCount('pointerdown')).toBe(0);
+  });
+
+  it('starts silent Web Audio keep-alive synchronously on enable(), handles webkitAudioContext, and closes cleanly on disable()', async () => {
+    const createMockAudio = () => {
+      const target = createMockEventTarget();
+      const source = {
+        buffer: null as unknown,
+        loop: false,
+        connect: vi.fn(),
+        start: vi.fn(),
+        stop: vi.fn(),
+        disconnect: vi.fn()
+      };
+      const gain = {
+        gain: { value: 1 },
+        connect: vi.fn(),
+        disconnect: vi.fn()
+      };
+      const destination = { kind: 'destination' };
+      const ctx = {
+        state: 'suspended',
+        sampleRate: 48_000,
+        destination,
+        createBuffer: vi.fn((channels: number, length: number, sampleRate: number) => ({
+          channels,
+          length,
+          sampleRate
+        })),
+        createBufferSource: vi.fn(() => source),
+        createGain: vi.fn(() => gain),
+        resume: vi.fn(async () => {
+          ctx.state = 'running';
+          target.dispatch('statechange');
+        }),
+        close: vi.fn(async () => {
+          ctx.state = 'closed';
+        }),
+        addEventListener: target.addEventListener,
+        removeEventListener: target.removeEventListener,
+        dispatch: target.dispatch,
+        source,
+        gain
+      };
+      return ctx;
+    };
+
+    const created: Array<ReturnType<typeof createMockAudio>> = [];
+    const MockWebkitAudioContext = vi.fn(function () {
+      const ctx = createMockAudio();
+      created.push(ctx);
+      return ctx;
+    });
+
+    setMockNavigator({
+      wakeLock: { request: vi.fn().mockRejectedValue(new Error('denied')) }
+    });
+    setMockWindow({
+      webkitAudioContext: MockWebkitAudioContext,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    });
+
+    const mgr = new WakeLockManager();
+    // Must construct, wire silent graph, start, and resume synchronously before any await.
+    const enablePromise = mgr.enable();
+    expect(MockWebkitAudioContext).toHaveBeenCalledTimes(1);
+    const ctx = created[0]!;
+    expect(ctx.createBuffer).toHaveBeenCalledWith(1, 48_000, 48_000);
+    expect(ctx.source.loop).toBe(true);
+    expect(ctx.gain.gain.value).toBe(0);
+    expect(ctx.source.connect).toHaveBeenCalledWith(ctx.gain);
+    expect(ctx.gain.connect).toHaveBeenCalledWith(ctx.destination);
+    expect(ctx.source.start).toHaveBeenCalledTimes(1);
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+
+    // Native failed, but audio succeeded -> isActive() true and needsGesture false.
+    expect(await enablePromise).toBe(true);
+    expect(mgr.isActive()).toBe(true);
+    expect(mgr.getNeedsGesture()).toBe(false);
+    expect(mgr.getState()).toEqual({
+      active: true,
+      needsGesture: false,
+      layers: { native: false, video: false, audio: true, webLock: false }
+    });
+
+    // Suspending the AudioContext drops audio layer cleanly.
+    ctx.state = 'suspended';
+    ctx.dispatch('statechange');
+    expect(mgr.isActive()).toBe(false);
+    expect(mgr.getState().layers?.audio).toBe(false);
+
+    // disable() stops, disconnects, and closes cleanly.
+    await mgr.disable();
+    expect(ctx.source.stop).toHaveBeenCalledTimes(1);
+    expect(ctx.source.disconnect).toHaveBeenCalledTimes(1);
+    expect(ctx.gain.disconnect).toHaveBeenCalledTimes(1);
+    expect(ctx.close).toHaveBeenCalledTimes(1);
+    expect(mgr.isActive()).toBe(false);
+    expect(mgr.getState().layers).toEqual({
+      native: false,
+      video: false,
+      audio: false,
+      webLock: false
+    });
+  });
+
+  it('acquires and holds navigator.locks tabgrid-active-worker while enabled and releases on disable()', async () => {
+    let lockHeld = false;
+    let lockResolved = false;
+    let lockNameSeen = '';
+    const states: Array<{ active: boolean; needsGesture: boolean; layers?: { native: boolean; video: boolean; audio: boolean; webLock: boolean } }> = [];
+
+    const locksRequest = vi.fn((name: string, callback: () => Promise<unknown>) => {
+      lockNameSeen = name;
+      lockHeld = true;
+      return Promise.resolve()
+        .then(() => callback())
+        .then(() => {
+          lockHeld = false;
+          lockResolved = true;
+        });
+    });
+
+    setMockNavigator({ locks: { request: locksRequest } });
+
+    const mgr = new WakeLockManager({ onStateChange: (s) => states.push(s) });
+    expect(await mgr.enable()).toBe(false);
+    // Allow microtask to enter lock callback.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(locksRequest).toHaveBeenCalledTimes(1);
+    expect(lockNameSeen).toBe('tabgrid-active-worker');
+    expect(lockHeld).toBe(true);
+    expect(lockResolved).toBe(false);
+    // webLock alone does not report screen/media active=true.
+    expect(mgr.isActive()).toBe(false);
+    expect(mgr.getState().layers).toEqual({
+      native: false,
+      video: false,
+      audio: false,
+      webLock: true
+    });
+    expect(states[states.length - 1]?.layers?.webLock).toBe(true);
+
+    // Calling disable() resolves the held lock callback cleanly.
+    await mgr.disable();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lockHeld).toBe(false);
+    expect(lockResolved).toBe(true);
+    expect(mgr.getState().layers?.webLock).toBe(false);
+  });
+
+  it('runs 15-second self-healing watchdog to resume paused video / suspended AudioContext / released sentinel and stops on disable()', async () => {
+    vi.useFakeTimers();
+
+    const docTarget = createMockEventTarget();
+    const videoTarget = createMockEventTarget();
+    const audioTarget = createMockEventTarget();
+
+    const video = {
+      src: '',
+      muted: false,
+      loop: false,
+      playsInline: false,
+      width: 0,
+      height: 0,
+      paused: true,
+      style: { cssText: '' },
+      setAttribute: vi.fn(),
+      play: vi.fn(async () => {
+        video.paused = false;
+      }),
+      pause: vi.fn(() => {
+        video.paused = true;
+      }),
+      load: vi.fn(),
+      remove: vi.fn(),
+      addEventListener: videoTarget.addEventListener,
+      removeEventListener: videoTarget.removeEventListener
+    };
+
+    const doc = {
+      visibilityState: 'visible',
+      body: { appendChild: vi.fn() },
+      createElement: vi.fn(() => video),
+      addEventListener: docTarget.addEventListener,
+      removeEventListener: docTarget.removeEventListener
+    };
+
+    const audioCtx = {
+      state: 'suspended',
+      sampleRate: 44_100,
+      destination: {},
+      createBuffer: vi.fn(() => ({})),
+      createBufferSource: vi.fn(() => ({
+        buffer: null,
+        loop: false,
+        connect: vi.fn(),
+        start: vi.fn(),
+        stop: vi.fn(),
+        disconnect: vi.fn()
+      })),
+      createGain: vi.fn(() => ({
+        gain: { value: 1 },
+        connect: vi.fn(),
+        disconnect: vi.fn()
+      })),
+      resume: vi.fn(async () => {
+        audioCtx.state = 'running';
+      }),
+      close: vi.fn(async () => {
+        audioCtx.state = 'closed';
+      }),
+      addEventListener: audioTarget.addEventListener,
+      removeEventListener: audioTarget.removeEventListener
+    };
+
+    const MockAudioContext = vi.fn(function () {
+      return audioCtx;
+    });
+
+    const sentinels: Array<{ released: boolean; release: ReturnType<typeof vi.fn> }> = [];
+    const wakeRequest = vi.fn(async () => {
+      const s = {
+        released: false,
+        release: vi.fn(async () => {
+          s.released = true;
+        }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn()
+      };
+      sentinels.push(s);
+      return s;
+    });
+
+    setMockDocument(doc);
+    setMockWindow({
+      AudioContext: MockAudioContext,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    });
+    setMockNavigator({ wakeLock: { request: wakeRequest } });
+
+    const mgr = new WakeLockManager();
+    expect(await mgr.enable()).toBe(true);
+    expect(wakeRequest).toHaveBeenCalledTimes(1);
+    expect(video.play).toHaveBeenCalledTimes(1);
+    expect(audioCtx.resume).toHaveBeenCalledTimes(1);
+    expect(mgr.getState().layers).toEqual({
+      native: true,
+      video: true,
+      audio: true,
+      webLock: false
+    });
+
+    // Mutate all three layers as dropped without dispatching events.
+    sentinels[0]!.released = true;
+    video.paused = true;
+    audioCtx.state = 'suspended';
+
+    // Hidden tab skips watchdog tick.
+    doc.visibilityState = 'hidden';
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(wakeRequest).toHaveBeenCalledTimes(1);
+    expect(video.play).toHaveBeenCalledTimes(1);
+    expect(audioCtx.resume).toHaveBeenCalledTimes(1);
+
+    // Visible tab triggers self-healing on next 15s tick.
+    doc.visibilityState = 'visible';
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(wakeRequest).toHaveBeenCalledTimes(2);
+    expect(video.play).toHaveBeenCalledTimes(2);
+    expect(audioCtx.resume).toHaveBeenCalledTimes(2);
+    expect(mgr.getState().layers).toEqual({
+      native: true,
+      video: true,
+      audio: true,
+      webLock: false
+    });
+
+    // disable() clears watchdog so subsequent ticks do nothing.
+    await mgr.disable();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wakeRequest).toHaveBeenCalledTimes(2);
+    expect(video.play).toHaveBeenCalledTimes(2);
+    expect(audioCtx.resume).toHaveBeenCalledTimes(2);
+  });
+
+  it('degrades gracefully when AudioContext or navigator.locks throw synchronously', async () => {
+    const ThrowingAudio = vi.fn(function () {
+      throw new Error('AudioContext blocked');
+    });
+    const locksRequest = vi.fn(() => {
+      throw new Error('Web Locks denied');
+    });
+
+    setMockWindow({
+      AudioContext: ThrowingAudio,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    });
+    setMockNavigator({
+      wakeLock: { request: vi.fn().mockRejectedValue(new Error('denied')) },
+      locks: { request: locksRequest }
+    });
+
+    const mgr = new WakeLockManager();
+    expect(await mgr.enable()).toBe(false);
+    expect(mgr.isActive()).toBe(false);
+    expect(mgr.getNeedsGesture()).toBe(true);
+    expect(mgr.getState().layers).toEqual({
+      native: false,
+      video: false,
+      audio: false,
+      webLock: false
+    });
+    await mgr.disable();
   });
 });
 
