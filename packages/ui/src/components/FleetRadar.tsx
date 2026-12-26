@@ -272,7 +272,9 @@ function getTierGlyph(tier: NodeTier) {
 }
 
 export function FleetRadar(props: FleetRadarProps) {
-  const visibleWorkers = createMemo(() => deduplicateFleetWorkers(props.workers));
+  const visibleWorkers = createMemo(() =>
+    deduplicateFleetWorkers(props.workers).filter((worker) => worker.status !== 'offline')
+  );
 
   const counts = createMemo(() => {
     let online = 0;
@@ -494,13 +496,15 @@ export function FleetRadar(props: FleetRadarProps) {
             />
             Working
           </span>
-          <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-            <span
-              class="h-1.5 w-1.5 shrink-0 rounded-full"
-              style={{ background: STATUS_COLORS.offline }}
-            />
-            Offline
-          </span>
+          <Show when={counts().reconnecting > 0}>
+            <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <span
+                class="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{ background: STATUS_COLORS.reconnecting }}
+              />
+              Reconnecting
+            </span>
+          </Show>
           <Show when={props.localWorkerId}>
             <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
               <span class="h-2.5 w-2.5 shrink-0 rounded-full border border-dashed border-muted" />
@@ -764,7 +768,7 @@ export function FleetRadar(props: FleetRadarProps) {
           </g>
         </svg>
 
-        <Show when={props.workers.length === 0}>
+        <Show when={visibleWorkers().length === 0}>
           <p class="pb-1 text-center text-xs text-muted">
             Radar standing by. Click <strong class="font-medium text-ink">Subscribe to Tasks</strong>{' '}
             or paste the <strong class="font-medium text-ink">terminal join command</strong> to
@@ -773,7 +777,7 @@ export function FleetRadar(props: FleetRadarProps) {
         </Show>
       </div>
 
-      <Show when={props.workers.length > 0}>
+      <Show when={visibleWorkers().length > 0}>
         <div class="mt-2.5 flex min-h-[36px] flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-2.5">
           <Show
             when={selectedNode()}

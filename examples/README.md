@@ -20,12 +20,20 @@ capability routing, WebAssembly portability, and resumable checkpointing.
    npm install && npm run build
    ```
 2. **Stage the self-contained example assets** (skip if only running `webgpu-vector-add`):
-   ```bash
-   mkdir -p assets/examples/js-module-hello assets/examples/wasm-kernel-math assets/examples/checkpoint-resume
-   cp examples/js-module-hello/worker.mjs assets/examples/js-module-hello/
-   cp examples/wasm-kernel-math/kernel.wasm assets/examples/wasm-kernel-math/
-   cp examples/checkpoint-resume/worker.mjs assets/examples/checkpoint-resume/
-   ```
+   - **POSIX (Linux / macOS / Git Bash):**
+     ```bash
+     mkdir -p assets/examples/js-module-hello assets/examples/wasm-kernel-math assets/examples/checkpoint-resume
+     cp examples/js-module-hello/worker.mjs assets/examples/js-module-hello/
+     cp examples/wasm-kernel-math/kernel.wasm assets/examples/wasm-kernel-math/
+     cp examples/checkpoint-resume/worker.mjs assets/examples/checkpoint-resume/
+     ```
+   - **Windows PowerShell:**
+     ```powershell
+     New-Item -ItemType Directory -Force assets/examples/js-module-hello, assets/examples/wasm-kernel-math, assets/examples/checkpoint-resume | Out-Null
+     Copy-Item examples/js-module-hello/worker.mjs assets/examples/js-module-hello/
+     Copy-Item examples/wasm-kernel-math/kernel.wasm assets/examples/wasm-kernel-math/
+     Copy-Item examples/checkpoint-resume/worker.mjs assets/examples/checkpoint-resume/
+     ```
 3. **Start the coordinator**:
    ```bash
    node packages/coordinator/dist/cli.js serve --assets ./assets --db ./tabgrid.db

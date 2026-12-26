@@ -1456,20 +1456,39 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                   </ul>
                 </div>
               </div>
-
-              <button
-                type="button"
-                data-testid="toggle-more-runs"
-                aria-expanded={showMoreRuns()}
-                aria-controls="older-local-runs"
-                onClick={() => setShowMoreRuns((open) => !open)}
-                class="flex h-8 w-full cursor-pointer items-center justify-center border-t border-border/60 bg-transparent text-[11px] font-medium text-dim transition-colors hover:bg-elevated/60 hover:text-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
-              >
-                {showMoreRuns()
-                  ? 'Show less'
-                  : `Show ${unifiedFeed().overflow.length} more`}
-              </button>
             </Show>
+
+            <div
+              class="h-8 w-full overflow-hidden border-t border-border/60"
+              data-testid="feed-footer-slot"
+            >
+              <Show
+                when={unifiedFeed().overflow.length > 0}
+                fallback={
+                  <div
+                    class="flex h-full w-full select-none items-center justify-center text-[11px] font-medium text-dim/75"
+                    aria-hidden="true"
+                  >
+                    {(props.recentRuns?.length ?? 0) > 0
+                      ? 'Latest runs'
+                      : 'Active runs'}
+                  </div>
+                }
+              >
+                <button
+                  type="button"
+                  data-testid="toggle-more-runs"
+                  aria-expanded={showMoreRuns()}
+                  aria-controls="older-local-runs"
+                  onClick={() => setShowMoreRuns((open) => !open)}
+                  class="flex h-full w-full cursor-pointer items-center justify-center bg-transparent text-[11px] font-medium text-dim transition-colors hover:bg-elevated/60 hover:text-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+                >
+                  {showMoreRuns()
+                    ? 'Show less'
+                    : `Show ${unifiedFeed().overflow.length} more`}
+                </button>
+              </Show>
+            </div>
           </div>
         </Show>
 

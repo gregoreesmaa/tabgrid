@@ -12,7 +12,9 @@ This document specifies the HTTP REST API and Server-Sent Events (SSE) wire prot
 Authorization: Bearer <secret>
 ```
 
-For browser `EventSource` clients on `GET /api/events`, the token may alternatively be supplied via the `?token=<secret>` query parameter. Missing or mismatched bearer tokens return `401 Unauthorized` with `{ "error": "Unauthorized" }`. Liveness probes (`GET /api/health`, `GET /api/version`) remain accessible for container and reverse-proxy health checks.
+For browser `EventSource` clients on `GET /api/events`, the token may alternatively be supplied via the `?token=<secret>` query parameter. Token verification hashes both the provided and expected secrets with **SHA-256** before `crypto.timingSafeEqual` so the expected token length is not leaked via timing. Missing or mismatched bearer tokens return `401 Unauthorized` with `{ "error": "Unauthorized" }`. Liveness probes (`GET /api/health`, `GET /api/version`) remain accessible for container and reverse-proxy health checks.
+
+- **Security Headers:** All `/api/*` routes (including `/api/events` SSE) and `/join.*` endpoints (`/join.mjs`, `/join.sh`, `/join.ps1`) set `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`.
 
 - **Lease Security:** Public responses (`GET /api/snapshot`, `GET /api/workers`, `GET /api/jobs/:id`, and SSE events) strip internal `leaseToken` and `activeLeaseToken` fields. Only `POST /api/workers/:id/claim` returns a `leaseToken` to the claiming worker.
 - **Error Envelope:** All `4xx` / `5xx` JSON responses return:
@@ -254,6 +256,35 @@ Broadcast a remote reload signal to one worker or all connected browser clients.
 }
 ```
 - **SSE emitted:** `worker.reload`.
+
+### `DELETE /api/workers/:id`
+Permanently delete a worker record. Active (`online` or `busy`) workers return `409` unless `?force=1` (or `?force=true`) is passed to release any leased tasks and delete the worker atomically.
+
+- **Query parameters (optional):**
+  - `force=1` or `force=true` – Release any leased tasks and emit `worker.offline` before deleting an active worker.
+- **Response `200`:** `{ "ok": true, "workerId": "wrk_..." }`
+- **Errors:** `404` if worker not found, `409` if worker is not `offline` and `force` is not enabled.
+- **SSE emitted (when `force` deletes an active worker or releases leases):** `worker.offline`, plus `task.requeued` / `task.failed` and `job.updated` for any affected tasks/jobs.
+
+### `POST /api/workers/prune`
+Delete `offline` workers from the database, optionally filtered by heartbeat age. (The background reaper also automatically prunes `offline` workers older than `staleOfflineWorkerRetentionMs`, defaulting to `24h`.)
+
+- **Request body (all fields optional):**
+```json
+{
+  "olderThanMs": 86400000
+}
+```
+  - `olderThanMs`: non-negative finite number of milliseconds; prunes `offline` workers whose `lastHeartbeatAt <= now - olderThanMs`. Omit (defaults to `0`) to prune all currently `offline` workers.
+- **Response `200`:**
+```json
+{
+  "ok": true,
+  "deletedCount": 3,
+  "deletedWorkerIds": ["wrk_..."]
+}
+```
+- **Errors:** `400` on non-object body or invalid `olderThanMs`.
 
 ---
 

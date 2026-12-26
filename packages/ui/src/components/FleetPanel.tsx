@@ -6,6 +6,7 @@ import {
   formatGflops,
   formatGpuLabel,
   formatRelativeTime,
+  formatTimestamp,
   getNativeGpuBackend,
   hasAnyGpu,
   hasNativeGpu
@@ -16,6 +17,25 @@ export interface FleetPanelProps {
   workers: WorkerRecord[];
   localWorkerId: string | null;
   connected: boolean;
+  onRemoveOfflineWorker?: (workerId: string) => void | Promise<unknown>;
+  onPruneOfflineWorkers?: () => void | Promise<unknown>;
+}
+
+const STORAGE_KEY_AUTH_TOKEN = 'tabgrid.authToken';
+
+function readStandaloneAuthToken(): string {
+  try {
+    return typeof window !== 'undefined'
+      ? (window.sessionStorage.getItem(STORAGE_KEY_AUTH_TOKEN) ?? '').trim()
+      : '';
+  } catch {
+    return '';
+  }
+}
+
+function buildStandaloneHeaders(): HeadersInit | undefined {
+  const token = readStandaloneAuthToken();
+  return token ? { Authorization: `Bearer ${token}` } : undefined;
 }
 
 function workerBadgeClass(status: WorkerRecord['status']): string {
@@ -119,18 +139,36 @@ function initialRadarOpen(): boolean {
 export function FleetPanel(props: FleetPanelProps) {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [radarOpen, setRadarOpen] = createSignal<boolean>(initialRadarOpen());
-  const radarPanelId = `${createUniqueId()}-fleet-radar`;
+  const [offlineOpen, setOfflineOpen] = createSignal<boolean>(false);
+  const [dismissedOfflineIds, setDismissedOfflineIds] = createSignal<ReadonlySet<string>>(new Set());
+  const [removingIds, setRemovingIds] = createSignal<ReadonlySet<string>>(new Set());
+  const [pruningOffline, setPruningOffline] = createSignal<boolean>(false);
+  const [offlineNote, setOfflineNote] = createSignal<string | null>(null);
 
-  const visibleWorkers = createMemo(() => deduplicateFleetWorkers(props.workers));
+  const uniquePrefix = createUniqueId();
+  const radarPanelId = `${uniquePrefix}-fleet-radar`;
+  const offlinePanelId = `${uniquePrefix}-fleet-offline`;
+
+  const deduplicatedWorkers = createMemo(() => deduplicateFleetWorkers(props.workers));
+  const activeWorkers = createMemo(() =>
+    deduplicatedWorkers().filter((worker) => worker.status !== 'offline')
+  );
+  const offlineWorkers = createMemo(() => {
+    const dismissed = dismissedOfflineIds();
+    return deduplicatedWorkers().filter(
+      (worker) => worker.status === 'offline' && !dismissed.has(worker.id)
+    );
+  });
+
   const workerById = createMemo(() => {
     const map = new Map<string, WorkerRecord>();
-    for (const worker of visibleWorkers()) {
+    for (const worker of activeWorkers()) {
       map.set(worker.id, worker);
     }
     return map;
   });
   const workerIds = createMemo(
-    () => visibleWorkers().map((worker) => worker.id),
+    () => activeWorkers().map((worker) => worker.id),
     [] as string[],
     {
       equals: (a, b) => a.length === b.length && a.every((id, idx) => id === b[idx])
@@ -142,7 +180,7 @@ export function FleetPanel(props: FleetPanelProps) {
     if (!id) {
       return null;
     }
-    return visibleWorkers().some((worker) => worker.id === id) ? id : null;
+    return activeWorkers().some((worker) => worker.id === id) ? id : null;
   });
 
   const selectedWorker = createMemo(() => {
@@ -150,7 +188,7 @@ export function FleetPanel(props: FleetPanelProps) {
     if (!id) {
       return null;
     }
-    return visibleWorkers().find((worker) => worker.id === id) ?? null;
+    return activeWorkers().find((worker) => worker.id === id) ?? null;
   });
 
   const summary = createMemo(() => {
@@ -161,37 +199,51 @@ export function FleetPanel(props: FleetPanelProps) {
     let nativeGpuNodes = 0;
     let npuNodes = 0;
     let totalDiskBytes = 0;
+    let totalCpuGflops = 0;
+    let totalGpuGflops = 0;
 
-    for (const worker of visibleWorkers()) {
+    for (const worker of activeWorkers()) {
       if (worker.status === 'online') {
         online += 1;
       } else if (worker.status === 'busy') {
         busy += 1;
       }
-      if (worker.status !== 'offline') {
-        if (
-          typeof worker.capabilities.cores === 'number' &&
-          Number.isFinite(worker.capabilities.cores) &&
-          worker.capabilities.cores > 0
-        ) {
-          totalCores += worker.capabilities.cores;
-        }
-        if (hasAnyGpu(worker.capabilities)) {
-          gpuNodes += 1;
-        }
-        if (hasNativeGpu(worker.capabilities)) {
-          nativeGpuNodes += 1;
-        }
-        if (worker.capabilities.npu) {
-          npuNodes += 1;
-        }
-        if (
-          typeof worker.capabilities.diskAvailableBytes === 'number' &&
-          Number.isFinite(worker.capabilities.diskAvailableBytes) &&
-          worker.capabilities.diskAvailableBytes > 0
-        ) {
-          totalDiskBytes += worker.capabilities.diskAvailableBytes;
-        }
+      if (
+        typeof worker.capabilities.cores === 'number' &&
+        Number.isFinite(worker.capabilities.cores) &&
+        worker.capabilities.cores > 0
+      ) {
+        totalCores += worker.capabilities.cores;
+      }
+      if (hasAnyGpu(worker.capabilities)) {
+        gpuNodes += 1;
+      }
+      if (hasNativeGpu(worker.capabilities)) {
+        nativeGpuNodes += 1;
+      }
+      if (worker.capabilities.npu) {
+        npuNodes += 1;
+      }
+      if (
+        typeof worker.capabilities.diskAvailableBytes === 'number' &&
+        Number.isFinite(worker.capabilities.diskAvailableBytes) &&
+        worker.capabilities.diskAvailableBytes > 0
+      ) {
+        totalDiskBytes += worker.capabilities.diskAvailableBytes;
+      }
+      if (
+        typeof worker.capabilities.cpuGflops === 'number' &&
+        Number.isFinite(worker.capabilities.cpuGflops) &&
+        worker.capabilities.cpuGflops > 0
+      ) {
+        totalCpuGflops += worker.capabilities.cpuGflops;
+      }
+      if (
+        typeof worker.capabilities.gpuGflops === 'number' &&
+        Number.isFinite(worker.capabilities.gpuGflops) &&
+        worker.capabilities.gpuGflops > 0
+      ) {
+        totalGpuGflops += worker.capabilities.gpuGflops;
       }
     }
 
@@ -203,9 +255,89 @@ export function FleetPanel(props: FleetPanelProps) {
       gpuNodes,
       nativeGpuNodes,
       npuNodes,
-      totalDiskBytes
+      totalDiskBytes,
+      totalCpuGflops,
+      totalGpuGflops,
+      totalGflops: totalCpuGflops + totalGpuGflops
     };
   });
+
+  async function handleRemoveOfflineWorker(workerId: string): Promise<void> {
+    if (removingIds().has(workerId)) {
+      return;
+    }
+    setOfflineNote(null);
+    setRemovingIds((prev) => {
+      const next = new Set(prev);
+      next.add(workerId);
+      return next;
+    });
+    try {
+      if (props.onRemoveOfflineWorker) {
+        await props.onRemoveOfflineWorker(workerId);
+        return;
+      }
+      const res = await fetch(`/api/workers/${encodeURIComponent(workerId)}`, {
+        method: 'DELETE',
+        headers: buildStandaloneHeaders()
+      });
+      if (res.ok) {
+        setDismissedOfflineIds((prev) => {
+          const next = new Set(prev);
+          next.add(workerId);
+          return next;
+        });
+      } else if (res.status === 404) {
+        setOfflineNote('Coordinator does not support removing offline workers yet (HTTP 404).');
+      } else {
+        setOfflineNote(`Could not remove worker (HTTP ${res.status}).`);
+      }
+    } catch {
+      setOfflineNote('Could not reach coordinator to remove offline worker.');
+    } finally {
+      setRemovingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(workerId);
+        return next;
+      });
+    }
+  }
+
+  async function handlePruneOfflineWorkers(): Promise<void> {
+    if (pruningOffline()) {
+      return;
+    }
+    setOfflineNote(null);
+    setPruningOffline(true);
+    try {
+      if (props.onPruneOfflineWorkers) {
+        await props.onPruneOfflineWorkers();
+        return;
+      }
+      const currentOfflineIds = offlineWorkers().map((worker) => worker.id);
+      const res = await fetch('/api/workers/prune', {
+        method: 'POST',
+        headers: buildStandaloneHeaders()
+      });
+      if (res.ok) {
+        setDismissedOfflineIds((prev) => {
+          const next = new Set(prev);
+          for (const id of currentOfflineIds) {
+            next.add(id);
+          }
+          return next;
+        });
+      } else if (res.status === 404) {
+        setOfflineNote('Coordinator does not support clearing offline workers yet (HTTP 404).');
+      } else {
+        setOfflineNote(`Could not clear offline workers (HTTP ${res.status}).`);
+      }
+    } catch {
+      setOfflineNote('Could not reach coordinator to clear offline workers.');
+    } finally {
+      setPruningOffline(false);
+    }
+  }
 
   return (
     <section
@@ -252,7 +384,7 @@ export function FleetPanel(props: FleetPanelProps) {
             </svg>
             Topology Radar
             <span class="font-mono text-[10px] tabular-nums text-dim">
-              {summary().active}/{visibleWorkers().length}
+              {summary().active}/{activeWorkers().length}
             </span>
           </button>
 
@@ -273,7 +405,7 @@ export function FleetPanel(props: FleetPanelProps) {
       </header>
 
       <div class="fleet-summary grid grid-cols-2 sm:grid-cols-3 gap-px overflow-hidden rounded-xl border border-border bg-border lg:flex lg:flex-nowrap lg:gap-0 lg:divide-x lg:divide-border lg:bg-subtle/40">
-        <div class="flex min-w-[96px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
+        <div class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">Online</span>
           <span
             class={`text-sm font-semibold tabular-nums ${
@@ -283,7 +415,7 @@ export function FleetPanel(props: FleetPanelProps) {
             {summary().online}
           </span>
         </div>
-        <div class="flex min-w-[88px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
+        <div class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">Busy</span>
           <span
             class={`text-sm font-semibold tabular-nums ${
@@ -293,24 +425,30 @@ export function FleetPanel(props: FleetPanelProps) {
             {summary().busy}
           </span>
         </div>
-        <div class="flex min-w-[116px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
+        <div class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">Total Cores</span>
           <span class="text-sm font-semibold tabular-nums text-ink">{summary().totalCores}</span>
         </div>
-        <div class="flex min-w-[128px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
+        <div class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">
             {summary().nativeGpuNodes > 0 ? 'GPU Nodes' : 'WebGPU Nodes'}
           </span>
           <span class="text-sm font-semibold tabular-nums text-ink">{summary().gpuNodes}</span>
         </div>
-        <div class="flex min-w-[120px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
+        <div class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
+          <span class="text-[11px] font-medium text-muted">Total GFLOPS</span>
+          <span class="text-sm font-semibold tabular-nums text-ink">
+            {summary().totalGflops > 0 ? formatGflops(summary().totalGflops) : '0 GFLOPS'}
+          </span>
+        </div>
+        <div class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
           <span class="text-[11px] font-medium text-muted">Total Disk</span>
           <span class="text-sm font-semibold tabular-nums text-ink">
             {summary().totalDiskBytes > 0 ? formatBytes(summary().totalDiskBytes) : '0 B'}
           </span>
         </div>
         <Show when={summary().npuNodes > 0}>
-          <div class="flex min-w-[116px] flex-1 items-baseline justify-between gap-3 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
+          <div class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
             <span class="text-[11px] font-medium text-muted">NPU Nodes</span>
             <span class="text-sm font-semibold tabular-nums text-ink">{summary().npuNodes}</span>
           </div>
@@ -331,7 +469,7 @@ export function FleetPanel(props: FleetPanelProps) {
       >
         <div class="tg-collapse-inner">
           <FleetRadar
-            workers={visibleWorkers()}
+            workers={activeWorkers()}
             localWorkerId={props.localWorkerId}
             selectedWorkerId={effectiveSelectedId()}
             onSelectWorker={setSelectedId}
@@ -340,12 +478,22 @@ export function FleetPanel(props: FleetPanelProps) {
       </div>
 
       <Show
-        when={visibleWorkers().length > 0}
+        when={activeWorkers().length > 0}
         fallback={
           <div class="rounded-xl border border-dashed border-border-strong bg-subtle/30 px-5 py-10 text-center text-xs text-muted">
-            No devices are currently registered with the coordinator. Click{' '}
-            <strong class="font-medium text-ink">Subscribe to Tasks</strong> on the first tab to
-            join the fleet.
+            {offlineWorkers().length > 0 ? (
+              <>
+                No active devices are currently connected. {offlineWorkers().length}{' '}
+                {offlineWorkers().length === 1 ? 'offline device is' : 'offline devices are'}{' '}
+                hidden below.
+              </>
+            ) : (
+              <>
+                No devices are currently registered with the coordinator. Click{' '}
+                <strong class="font-medium text-ink">Subscribe to Tasks</strong> on the first tab
+                to join the fleet.
+              </>
+            )}
           </div>
         }
       >
@@ -566,6 +714,108 @@ export function FleetPanel(props: FleetPanelProps) {
               </For>
             </tbody>
           </table>
+        </div>
+      </Show>
+
+      <Show when={offlineWorkers().length > 0}>
+        <div class="flex flex-col gap-3 border-t border-border/70 pt-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-subtle/40 px-2.5 py-1 text-[11px] font-medium text-muted transition-colors duration-200 hover:border-border-strong hover:text-ink"
+              aria-expanded={offlineOpen()}
+              aria-controls={offlinePanelId}
+              onClick={() => setOfflineOpen((open) => !open)}
+            >
+              <svg
+                class={`h-3 w-3 shrink-0 transition-transform duration-200 ${
+                  offlineOpen() ? 'rotate-90' : ''
+                }`}
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M6 4l4 4-4 4" />
+              </svg>
+              <span>Show offline ({offlineWorkers().length})</span>
+            </button>
+
+            <Show when={offlineOpen()}>
+              <button
+                type="button"
+                class="cursor-pointer rounded-lg border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-muted transition-colors duration-200 hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={pruningOffline()}
+                onClick={() => void handlePruneOfflineWorkers()}
+              >
+                {pruningOffline() ? 'Clearing...' : 'Clear all offline'}
+              </button>
+            </Show>
+          </div>
+
+          <Show when={offlineOpen()}>
+            <div
+              id={offlinePanelId}
+              data-testid="fleet-offline-section"
+              class="flex flex-col gap-2 rounded-xl border border-border/80 bg-subtle/30 p-3"
+            >
+              <Show when={offlineNote()}>
+                {(note) => (
+                  <p role="status" class="text-[11px] text-amber-300 light:text-amber-700">
+                    {note()}
+                  </p>
+                )}
+              </Show>
+
+              <ul class="divide-y divide-border/60">
+                <For each={offlineWorkers()}>
+                  {(worker) => {
+                    const isRemoving = () => removingIds().has(worker.id);
+                    const caps = () => worker.capabilities;
+                    return (
+                      <li
+                        data-offline-worker-id={worker.id}
+                        class="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0 last:pb-0"
+                      >
+                        <div class="min-w-0 flex-1">
+                          <div class="flex flex-wrap items-center gap-2">
+                            <span class="truncate text-xs font-medium text-muted">
+                              {worker.name || worker.id}
+                            </span>
+                            <span class="font-mono text-[10px] text-dim">
+                              {worker.id.slice(0, 12)}
+                            </span>
+                            <Show when={hasAnyGpu(caps())}>
+                              <span class="text-[10px] text-dim">{formatGpuLabel(caps())}</span>
+                            </Show>
+                          </div>
+                          <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums text-dim">
+                            <span>{caps().cores} cores</span>
+                            <span aria-hidden="true">{'\u00b7'}</span>
+                            <span title={formatTimestamp(worker.lastHeartbeatAt)}>
+                              Last seen {formatRelativeTime(worker.lastHeartbeatAt)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          class="cursor-pointer rounded-md border border-border bg-surface px-2 py-1 text-[11px] font-medium text-muted transition-colors duration-200 hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                          disabled={isRemoving() || pruningOffline()}
+                          onClick={() => void handleRemoveOfflineWorker(worker.id)}
+                        >
+                          {isRemoving() ? 'Removing...' : 'Remove'}
+                        </button>
+                      </li>
+                    );
+                  }}
+                </For>
+              </ul>
+            </div>
+          </Show>
         </div>
       </Show>
     </section>

@@ -30,11 +30,11 @@ Start the HTTP/HTTPS/SSE coordinator server, SQLite WAL database, static asset h
 | `--db <path>` | `TABGRID_DB` | `./tabgrid.db` | SQLite WAL database file path |
 | `--assets <dir>` | `TABGRID_ASSETS` | `./assets` | Static assets directory served at `/assets/*` |
 | `--ui <dir>` | `TABGRID_UI` | `./packages/ui/dist` | Built WebUI static directory |
-| `--auth-token <secret>` | `TABGRID_AUTH_TOKEN` / `TABGRID_TOKEN` | – | Require `Authorization: Bearer <secret>` on protected API & worker routes |
+| `--auth-token <secret>` | `TABGRID_AUTH_TOKEN` / `TABGRID_TOKEN` | – | Require SHA-256 constant-time `Authorization: Bearer <secret>` on protected API & worker routes |
 | `--cors-origin <origin>` | `TABGRID_CORS_ORIGIN` | Same-origin (no wildcard) | Explicit `Access-Control-Allow-Origin` header value (e.g. `https://app.local` or `*`) |
 | `--trust-proxy` | `TABGRID_TRUST_PROXY=1` | `false` | Trust `X-Forwarded-Proto` when behind a TLS-terminating reverse proxy |
 | `--coop-coep` | `TABGRID_COOP_COEP=1` | `false` | Send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for `SharedArrayBuffer` |
-| `--reaper-interval-ms <ms>` | `TABGRID_REAPER_INTERVAL_MS` | `5000` | Background lease/worker expiration reaper interval in milliseconds (`>= 0`) |
+| `--reaper-interval-ms <ms>` | `TABGRID_REAPER_INTERVAL_MS` | `5000` | Background lease/worker expiration reaper and stale-offline worker pruning (`24h` default retention) interval in milliseconds (`>= 0`) |
 | `--tls-cert <path>` | `TABGRID_TLS_CERT` | – | Path to PEM TLS certificate (must be paired with `--tls-key`) |
 | `--tls-key <path>` | `TABGRID_TLS_KEY` | – | Path to PEM TLS private key (must be paired with `--tls-cert`) |
 | `--https-port <port>` | `TABGRID_HTTPS_PORT` | `8443` | Native HTTPS port when TLS cert/key are provided |
@@ -87,7 +87,7 @@ curl -fsSL http://<host>:8765/join.sh | sh -s -- --name linux-box --concurrency 
 irm http://<host>:8765/join.ps1 | iex
 ```
 
-The coordinator also serves the self-contained single-file ESM bundle directly at `GET /join.mjs` with `globalThis.__TABGRID_DEFAULT_URL__` pre-populated from the request origin (`Host` and, when `--trust-proxy` is enabled, `X-Forwarded-Proto`). For local/private HTTPS origins, `/join.sh` and `/join.ps1` automatically pass `--insecure` for self-signed LAN certificates.
+The coordinator also serves the self-contained single-file ESM bundle directly at `GET /join.mjs` with `globalThis.__TABGRID_DEFAULT_URL__` pre-populated from the request origin (`Host` and, when `--trust-proxy` is enabled, `X-Forwarded-Proto`). For local/private HTTPS origins, `/join.sh` and `/join.ps1` automatically pass `--insecure` for self-signed LAN certificates. All `/api/*` and `/join.*` responses include `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`.
 
 ---
 
@@ -301,6 +301,8 @@ List all registered/connected worker nodes, reported capabilities, live telemetr
 tabgrid nodes
 tabgrid nodes --json
 ```
+
+Stale `offline` workers are automatically pruned by the coordinator reaper after `24h` (`staleOfflineWorkerRetentionMs`), or can be deleted/pruned immediately via the REST API (`DELETE /api/workers/:id[?force=1]` and `POST /api/workers/prune` – see [docs/protocol.md](docs/protocol.md)).
 
 ---
 

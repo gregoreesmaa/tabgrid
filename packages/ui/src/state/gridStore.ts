@@ -2264,6 +2264,97 @@ export function createGridStore(options: GridStoreOptions = {}) {
     return data.tasks ?? [];
   }
 
+  async function removeOfflineWorker(workerIdToRemove: string): Promise<boolean> {
+    const trimmedId = workerIdToRemove.trim();
+    if (!trimmedId) {
+      return false;
+    }
+    try {
+      const res = await fetchWithAuth(
+        `${coordinatorUrl()}/api/workers/${encodeURIComponent(trimmedId)}`,
+        { method: 'DELETE' }
+      );
+      if (disposed) {
+        return false;
+      }
+      if (res.ok) {
+        setWorkers((prev) => prev.filter((w) => w.id !== trimmedId));
+        pushActivity('info', 'fleet', `Removed offline worker ${trimmedId}`);
+        return true;
+      }
+      if (res.status === 404) {
+        pushActivity(
+          'warn',
+          'fleet',
+          `Worker ${trimmedId} could not be removed (HTTP 404)`
+        );
+        return false;
+      }
+      pushActivity(
+        'warn',
+        'fleet',
+        `Failed to remove worker ${trimmedId} (HTTP ${res.status})`
+      );
+      return false;
+    } catch (error) {
+      if (!disposed) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to remove offline worker';
+        pushActivity('warn', 'fleet', msg);
+      }
+      return false;
+    }
+  }
+
+  async function pruneOfflineWorkers(): Promise<boolean> {
+    try {
+      const res = await fetchWithAuth(`${coordinatorUrl()}/api/workers/prune`, {
+        method: 'POST'
+      });
+      if (disposed) {
+        return false;
+      }
+      if (res.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          deletedWorkerIds?: unknown;
+        } | null;
+        const deletedIds = Array.isArray(data?.deletedWorkerIds)
+          ? new Set(
+              data.deletedWorkerIds.filter((id): id is string => typeof id === 'string')
+            )
+          : null;
+        setWorkers((prev) =>
+          deletedIds
+            ? prev.filter((w) => !deletedIds.has(w.id))
+            : prev.filter((w) => w.status !== 'offline')
+        );
+        pushActivity('info', 'fleet', 'Pruned offline workers');
+        return true;
+      }
+      if (res.status === 404) {
+        pushActivity(
+          'warn',
+          'fleet',
+          'Coordinator does not support pruning offline workers (HTTP 404)'
+        );
+        return false;
+      }
+      pushActivity(
+        'warn',
+        'fleet',
+        `Failed to prune offline workers (HTTP ${res.status})`
+      );
+      return false;
+    } catch (error) {
+      if (!disposed) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to prune offline workers';
+        pushActivity('warn', 'fleet', msg);
+      }
+      return false;
+    }
+  }
+
   function clearActivity() {
     setActivity([]);
   }
@@ -2330,6 +2421,8 @@ export function createGridStore(options: GridStoreOptions = {}) {
     enqueueJob,
     cancelJob,
     fetchJobResults,
+    removeOfflineWorker,
+    pruneOfflineWorkers,
     clearActivity,
     fetchMetrics,
     fetchDiagnostics,

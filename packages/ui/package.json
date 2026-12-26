@@ -6,6 +6,7 @@
   "author": "Gregor Eesmaa",
   "license": "MIT",
   "private": true,
+  "files": ["dist"],
   "homepage": "https://github.com/gregoreesmaa/tabgrid#readme",
   "repository": {
     "type": "git",

@@ -87,7 +87,7 @@ interface ToastCardProps {
 function ToastCard(props: ToastCardProps) {
   return (
     <div
-      class={`tg-toast-enter pointer-events-auto flex max-w-full items-start gap-2.5 rounded-lg border border-border-strong border-l-[3px] bg-surface/95 px-3.5 py-2.5 text-sm leading-snug text-ink shadow-[0_12px_32px_rgba(0,0,0,0.32)] light:shadow-[0_10px_28px_rgba(15,23,42,0.12)] backdrop-blur-md ${toastBorderClass(props.toast.level)}`}
+      class={`tg-toast-enter pointer-events-auto flex max-w-full items-start gap-2.5 rounded-lg border border-border-strong border-l-[3px] bg-surface/95 px-3.5 py-2.5 text-sm leading-snug text-ink shadow-[0_12px_32px_rgba(0,0,0,0.32)] transition-[opacity,transform] duration-200 ease-out will-change-transform light:shadow-[0_10px_28px_rgba(15,23,42,0.12)] backdrop-blur-md ${toastBorderClass(props.toast.level)}`}
       role={props.toast.level === 'error' ? 'alert' : 'status'}
     >
       <ToastIcon level={props.toast.level} />
@@ -124,7 +124,7 @@ function ToastCard(props: ToastCardProps) {
 export function ToastHost(props: ToastHostProps) {
   return (
     <div
-      class="pointer-events-none fixed right-4 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-50 flex w-[calc(100vw-2rem)] max-w-sm flex-col gap-2 sm:bottom-5"
+      class="pointer-events-none fixed top-4 right-4 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-50 flex w-[calc(100vw-2rem)] max-w-sm flex-col-reverse gap-2 overflow-hidden [contain:layout_style] sm:bottom-5"
       role="region"
       aria-label="Notifications"
       aria-live="polite"

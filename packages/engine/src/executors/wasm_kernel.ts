@@ -5,9 +5,11 @@ import {
   type TaskExecutor,
 } from './types.js';
 
+export type WasmImports = Record<string, Record<string, unknown>>;
+
 export interface WasmKernelExecutorOptions {
   /** Optional custom import object passed to WebAssembly.instantiate. */
-  imports?: WebAssembly.Imports;
+  imports?: WasmImports;
   /** Maximum number of compiled WebAssembly.Module instances cached in memory. */
   maxCachedModules?: number;
 }
@@ -116,7 +118,7 @@ async function computeModuleCacheKey(
  */
 export class WasmKernelExecutor implements TaskExecutor {
   readonly kind = 'wasm-kernel' as const;
-  private readonly imports: WebAssembly.Imports;
+  private readonly imports: WasmImports;
   private readonly maxCachedModules: number;
   private readonly moduleCache = new Map<string, WebAssembly.Module>();
 
@@ -182,7 +184,10 @@ export class WasmKernelExecutor implements TaskExecutor {
     ctx.reportProgress(clampProgress(0.35), 'Instantiating WebAssembly module');
     const module = await this.compileOrGetCached(bytes, matchedAsset?.sha256);
     throwIfAborted(ctx.signal);
-    const instance = await WebAssembly.instantiate(module, this.imports);
+    const instance = await WebAssembly.instantiate(
+      module,
+      this.imports as WebAssembly.Imports,
+    );
     throwIfAborted(ctx.signal);
 
     const exportsMap = instance.exports;

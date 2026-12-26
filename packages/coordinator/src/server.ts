@@ -417,6 +417,7 @@ function sendText(
 ): void {
   res.statusCode = statusCode;
   res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-cache');
   if (extraHeaders) {
@@ -496,6 +497,8 @@ function sendJson(
   const payload = JSON.stringify(body);
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Content-Length', Buffer.byteLength(payload));
@@ -541,18 +544,24 @@ function applyBaseHeaders(
   }
 }
 
-function timingSafeTokenMatches(
+/**
+ * Compares a provided bearer/query token against the expected token in
+ * constant time by hashing both values with SHA-256 first so the expected
+ * token length is never leaked via timing.
+ */
+export function timingSafeTokenMatches(
   provided: string | undefined,
-  expectedBuf: Buffer
+  expected: string | Buffer
 ): boolean {
   if (!provided) {
     return false;
   }
-  const providedBuf = Buffer.from(provided, 'utf8');
-  if (providedBuf.length !== expectedBuf.length) {
-    return false;
-  }
-  return timingSafeEqual(providedBuf, expectedBuf);
+  const providedDigest = createHash('sha256').update(provided, 'utf8').digest();
+  const expectedDigest =
+    typeof expected === 'string'
+      ? createHash('sha256').update(expected, 'utf8').digest()
+      : createHash('sha256').update(expected).digest();
+  return timingSafeEqual(providedDigest, expectedDigest);
 }
 
 function extractBearerToken(req: IncomingMessage): string | undefined {
@@ -586,6 +595,7 @@ function getAllowedMethodsForApiPath(pathname: string): string[] | null {
   if (
     pathname === '/api/workers/register' ||
     pathname === '/api/workers/reload' ||
+    pathname === '/api/workers/prune' ||
     pathname === '/api/jobs/prune'
   ) {
     return ['POST'];
@@ -595,6 +605,9 @@ function getAllowedMethodsForApiPath(pathname: string): string[] | null {
   }
   if (/^\/api\/workers\/[^/]+\/(heartbeat|offline|claim)$/.test(pathname)) {
     return ['POST'];
+  }
+  if (/^\/api\/workers\/[^/]+$/.test(pathname)) {
+    return ['DELETE'];
   }
   if (/^\/api\/tasks\/[^/]+\/(complete|fail|checkpoint)$/.test(pathname)) {
     return ['POST'];
@@ -879,11 +892,6 @@ export function createCoordinatorServer(
     applyBaseHeaders(res, corsOrigin, crossOriginIsolation);
 
     const method = (req.method ?? 'GET').toUpperCase();
-    if (method === 'OPTIONS') {
-      sendNoContent(res);
-      return;
-    }
-
     const rawUrl = req.url ?? '/';
     const safeRawUrl = rawUrl.startsWith('//') ? '/' + rawUrl.replace(/^\/+/, '') : rawUrl;
     const qIdx = safeRawUrl.indexOf('?');
@@ -892,9 +900,28 @@ export function createCoordinatorServer(
     try {
       parsedUrl = new URL(safeRawUrl, 'http://localhost');
     } catch {
+      if (method === 'OPTIONS') {
+        sendNoContent(res);
+        return;
+      }
       throw new HttpError(400, 'Malformed request URL');
     }
     const pathname = parsedUrl.pathname;
+
+    if (
+      pathname.startsWith('/api/') ||
+      pathname === '/join.mjs' ||
+      pathname === '/join.sh' ||
+      pathname === '/join.ps1'
+    ) {
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+    }
+
+    if (method === 'OPTIONS') {
+      sendNoContent(res);
+      return;
+    }
 
     // ------------------------------------------------------------------
     // API Routes
@@ -1089,6 +1116,54 @@ export function createCoordinatorServer(
 
     if (pathname === '/api/workers' && method === 'GET') {
       sendJson(res, 200, { workers: store.listWorkers().map(sanitizeWorkerForPublic) });
+      return;
+    }
+
+    if (pathname === '/api/workers/prune' && method === 'POST') {
+      const body = await readJsonBody(req, maxBodyBytes);
+      if (!isRecord(body)) {
+        throw new HttpError(400, 'Request body must be an object');
+      }
+
+      let olderThanMs: number | undefined;
+      if (body.olderThanMs !== undefined && body.olderThanMs !== null) {
+        if (
+          typeof body.olderThanMs !== 'number' ||
+          !Number.isFinite(body.olderThanMs) ||
+          body.olderThanMs < 0
+        ) {
+          throw new HttpError(400, 'Field "olderThanMs" must be a non-negative finite number');
+        }
+        olderThanMs = body.olderThanMs;
+      }
+
+      const pruned = store.pruneOfflineWorkers({
+        ...(olderThanMs !== undefined ? { olderThanMs } : {})
+      });
+      sendJson(res, 200, {
+        ok: true,
+        deletedCount: pruned.deletedCount,
+        deletedWorkerIds: pruned.deletedWorkerIds
+      });
+      return;
+    }
+
+    const workerDeleteMatch = /^\/api\/workers\/([^/]+)$/.exec(pathname);
+    if (
+      workerDeleteMatch &&
+      method === 'DELETE' &&
+      workerDeleteMatch[1] !== 'register' &&
+      workerDeleteMatch[1] !== 'reload' &&
+      workerDeleteMatch[1] !== 'prune'
+    ) {
+      const workerId = decodeSegment(workerDeleteMatch[1]);
+      const forceParam = parsedUrl.searchParams.get('force');
+      const force = forceParam === 'true' || forceParam === '1';
+      const deleted = store.deleteWorkerWithEvents(workerId, { force });
+      for (const ev of deleted.events) {
+        emit(ev);
+      }
+      sendJson(res, 200, { ok: true, workerId });
       return;
     }
 
@@ -1715,7 +1790,7 @@ export function createCoordinatorServer(
     // ------------------------------------------------------------------
     if (rawPathname === '/assets' || rawPathname.startsWith('/assets/')) {
       if (method !== 'GET' && method !== 'HEAD') {
-        throw new HttpError(405, 'Method Not Allowed');
+        throw new HttpError(405, 'Method Not Allowed', { Allow: 'GET, HEAD' });
       }
       if (!assetsDir) {
         throw new HttpError(404, 'Asset server is not configured');

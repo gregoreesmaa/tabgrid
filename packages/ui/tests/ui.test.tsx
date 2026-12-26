@@ -2,7 +2,7 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VolunteerNode } from '@tabgrid/engine';
 import type {
   DeviceCapabilities,
@@ -54,6 +54,10 @@ import {
 } from '../src/utils/format';
 
 const originalFetch = globalThis.fetch;
+
+beforeEach(() => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => null);
+});
 
 afterEach(() => {
   cleanup();
@@ -972,7 +976,7 @@ describe('FleetRadar', () => {
     expect(screen.queryByTestId('radar-detail-pill')).not.toBeInTheDocument();
   });
 
-  it('renders WebGPU, NPU, CPU, and offline nodes and supports click + Enter selection', () => {
+  it('renders WebGPU, NPU, and CPU nodes while hiding offline nodes and supports click + Enter selection', () => {
     const [selectedId, setSelectedId] = createSignal<string | null>(null);
     const { container } = render(() => (
       <FleetRadar
@@ -986,12 +990,12 @@ describe('FleetRadar', () => {
     const gpuNode = container.querySelector('.tg-radar-node[data-worker-id="w-gpu"]') as HTMLElement;
     const npuNode = container.querySelector('.tg-radar-node[data-worker-id="w-npu"]') as HTMLElement;
     const cpuNode = container.querySelector('.tg-radar-node[data-worker-id="w-cpu"]') as HTMLElement;
-    const offNode = container.querySelector('.tg-radar-node[data-worker-id="w-off"]') as HTMLElement;
+    const offNode = container.querySelector('.tg-radar-node[data-worker-id="w-off"]');
 
     expect(gpuNode).toHaveAttribute('data-tier', 'webgpu');
     expect(npuNode).toHaveAttribute('data-tier', 'npu');
     expect(cpuNode).toHaveAttribute('data-tier', 'cpu');
-    expect(offNode).toHaveAttribute('data-tier', 'offline');
+    expect(offNode).toBeNull();
 
     fireEvent.click(gpuNode);
     const pill = screen.getByTestId('radar-detail-pill');
@@ -1515,11 +1519,14 @@ describe('ToastHost', () => {
     expect(onDismiss).toHaveBeenCalledWith('t-1');
   });
 
-  it('keeps the aria-live container permanently mounted when toasts list is empty', () => {
+  it('keeps the aria-live container permanently mounted and top-pinned when toasts list is empty', () => {
     render(() => <ToastHost toasts={[]} onDismiss={vi.fn()} />);
     const region = screen.getByRole('region', { name: 'Notifications' });
     expect(region).toBeInTheDocument();
     expect(region).toHaveAttribute('aria-live', 'polite');
+    expect(region.className).toContain('top-4');
+    expect(region.className).toContain('flex-col-reverse');
+    expect(region.className).toContain('pointer-events-none');
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Dismiss notification' })).not.toBeInTheDocument();
@@ -3112,13 +3119,15 @@ describe('Round 2 fixes and Recent Completed mini-receipt', () => {
     expect(getCollapse()).toHaveAttribute('data-open', 'true');
     expect(getCollapse()).toHaveAttribute('aria-hidden', 'false');
 
-    // Shrink overflow to 0 -> toggle disappears and expanded state auto-resets
+    // Shrink overflow to 0 -> toggle disappears and expanded state auto-resets, while fixed h-8 footer slot remains stable
     setRecentRuns(makeRuns(4));
     expect(screen.queryByTestId('toggle-more-runs')).not.toBeInTheDocument();
     expect(document.getElementById('older-local-runs')).not.toBeInTheDocument();
+    expect(screen.getByTestId('feed-footer-slot')).toHaveClass('h-8');
 
     // Growing overflow back shows collapsed state again
     setRecentRuns(makeRuns(6));
+    expect(screen.getByTestId('feed-footer-slot')).toHaveClass('h-8');
     expect(screen.getByTestId('toggle-more-runs')).toHaveTextContent('Show 2 more');
     expect(screen.getByTestId('toggle-more-runs')).toHaveAttribute('aria-expanded', 'false');
     expect(getCollapse()).toHaveAttribute('data-open', 'false');
@@ -4163,7 +4172,7 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
     expect(getRowIds()).toEqual(expectedConnectedOrder);
     expect(getRadarIds()).toEqual(initialRadarIds);
 
-    // Only moving a worker to offline shifts it to the bottom
+    // Moving a worker to offline removes it from the active table and moves it to collapsed offline disclosure
     setWorkers((prev) =>
       prev.map((w) =>
         w.id === 'wrk-2'
@@ -4177,9 +4186,9 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
       'wrk-4',
       'wrk-5',
       'wrk-1',
-      'wrk-6',
-      'wrk-2'
+      'wrk-6'
     ]);
+    expect(screen.getByRole('button', { name: /Show offline \(1\)/i })).toBeInTheDocument();
   });
 
   it('deduplicates FleetPanel table, FleetRadar nodes, and App Fleet tab badge', async () => {
@@ -4256,13 +4265,19 @@ describe('Stable device workerId persistence & Fleet deduplication', () => {
 
     await waitFor(() => {
       const rows = container.querySelectorAll('tbody tr[data-worker-id]');
-      expect(rows).toHaveLength(2);
+      expect(rows).toHaveLength(1);
       const ids = Array.from(rows).map((r) => r.getAttribute('data-worker-id'));
-      expect(ids).toEqual(['wrk-mac-live', 'wrk-deck-old-2']);
+      expect(ids).toEqual(['wrk-mac-live']);
       const radarNodes = container.querySelectorAll('.tg-radar-node[data-worker-id]');
-      expect(radarNodes).toHaveLength(2);
-      expect(screen.getByRole('button', { name: /Topology Radar/i })).toHaveTextContent('1/2');
+      expect(radarNodes).toHaveLength(1);
+      expect(screen.getByRole('button', { name: /Topology Radar/i })).toHaveTextContent('1/1');
+      expect(screen.getByRole('button', { name: /Show offline \(1\)/i })).toBeInTheDocument();
     });
+
+    fireEvent.click(screen.getByRole('button', { name: /Show offline \(1\)/i }));
+    expect(
+      container.querySelector('[data-offline-worker-id="wrk-deck-old-2"]')
+    ).toBeInTheDocument();
   });
 
   it('persists and reuses localStorage["tabgrid.deviceWorkerId"] across gridStore instances', async () => {

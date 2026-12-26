@@ -91,6 +91,8 @@ Long-running executors persist resumable progress via `ctx.saveCheckpoint(state,
 
 - **`DELETE /api/jobs/:id[?force=1]`** – Removes a terminal job (`completed`, `failed`, or `cancelled`) and its tasks atomically (returns `409` for active jobs unless `?force=1` or `?force=true` is passed to cancel active tasks and delete the job).
 - **`POST /api/jobs/prune`** – Deletes terminal jobs (`completed`, `failed`, or `cancelled`), optionally filtered by `olderThanMs` and `statuses`, returning `{ ok, deletedCount, deletedJobIds }`.
+- **`DELETE /api/workers/:id[?force=1]`** – Deletes an `offline` worker permanently (`{ ok: true, workerId }`), returning `404` if unknown or `409` if still `online`/`busy` unless `?force=1` (`?force=true`) is passed to release leased tasks and delete atomically.
+- **`POST /api/workers/prune`** – Deletes `offline` workers matching `{ olderThanMs?: number }` (`lastHeartbeatAt <= now - olderThanMs`, defaulting to `0` when omitted), returning `{ ok: true, deletedCount, deletedWorkerIds }`.
 - **`GET /api/version`** – Lightweight endpoint returning `{ version, buildVersion, protocolVersion, nodeVersion }` for health monitors, deployment checks, and automation.
 
 ### Unified Client Diagnostics & Errors
@@ -121,6 +123,7 @@ Browser UI, engine, executor, and CLI clients forward structured error/diagnosti
 - Default lease duration: `min(60_000 ms, task.timeoutMs)`
 - Suggested heartbeat interval: clamped to `[50 ms, 15_000 ms]` at roughly `leaseDurationMs / 3`
 - Worker offline threshold: `90_000 ms` since last heartbeat
+- Stale offline worker auto-prune retention (`staleOfflineWorkerRetentionMs`): `24h` (`86_400_000 ms`) by default – periodic reaping automatically deletes `offline` workers whose last heartbeat is older than this window
 - Background reaper interval: `5_000 ms` (configurable via `--reaper-interval-ms` or `TABGRID_REAPER_INTERVAL_MS`)
 - Completion, checkpoint, and failure calls verify `(task.status === 'leased', task.workerId, task.leaseToken)`, returning HTTP `409` on stale or mismatched leases.
 
@@ -185,7 +188,7 @@ TabGrid is designed for **trusted LAN / private-network compute grids** (home la
 
 - **Optional Shared-Secret Authentication (`--auth-token` / `TABGRID_AUTH_TOKEN` / `TABGRID_TOKEN`):**
   - By default, the coordinator runs without authentication for frictionless trusted-LAN use. **Do not expose an unauthenticated coordinator directly to the public internet.**
-  - Supplying `--auth-token <secret>` (or `TABGRID_AUTH_TOKEN` / `TABGRID_TOKEN`) enforces constant-time `Authorization: Bearer <secret>` verification on protected REST, SSE, and worker endpoints, returning HTTP `401 Unauthorized` when missing or invalid. Always transmit bearer tokens over TLS.
+  - Supplying `--auth-token <secret>` (or `TABGRID_AUTH_TOKEN` / `TABGRID_TOKEN`) enforces constant-time `Authorization: Bearer <secret>` verification on protected REST, SSE, and worker endpoints by hashing both the provided and expected tokens with **SHA-256** before `crypto.timingSafeEqual` (preventing token-length timing leaks), returning HTTP `401 Unauthorized` when missing or invalid. Always transmit bearer tokens over TLS.
 - **Node CLI Full-Host-Privilege `js-module` Boundary:**
   - In **browser tabs**, dynamically imported `js-module` entrypoints run inside the browser's page-origin sandbox (with access to origin storage, OPFS, WebGPU, and permitted network requests).
   - In **headless Node.js CLI workers (`tabgrid join`)**, dynamically imported `js-module` entrypoints execute directly inside the Node.js process with **full host OS user privileges** (filesystem, environment variables, child processes, and network).
@@ -195,8 +198,9 @@ TabGrid is designed for **trusted LAN / private-network compute grids** (home la
   - Cross-origin isolation (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`) is opt-in via `--coop-coep` (or `TABGRID_COOP_COEP=1`) when `SharedArrayBuffer` is needed for multi-threaded WASM runtimes.
 - **Reverse-Proxy Trust (`--trust-proxy`):**
   - `X-Forwarded-Proto` is ignored by default to prevent header spoofing on direct connections. Enable `--trust-proxy` (or `TABGRID_TRUST_PROXY=1`) only when the coordinator sits behind a trusted TLS-terminating reverse proxy.
-- **Static Asset Sandboxing & Traversal Protection:**
+- **Static Asset Sandboxing, Security Headers, & Traversal Protection:**
   - `/assets/*` and UI static serving resolve canonical paths and reject null bytes, backslashes, and `..` traversal (`400` / `403`), and apply active-content sandboxing headers (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`) to user assets.
+  - All `/api/*` routes (including `/api/events` SSE) and `/join.*` bootstrap routes (`/join.mjs`, `/join.sh`, `/join.ps1`) globally set `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff` (and UI HTML responses enforce `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`).
 - **Dual HTTP + Native HTTPS:**
   - Pass `--tls-cert <path> --tls-key <path>` (plus optional `--https-port`, default `8443`) to serve native TLS via `node:https` alongside HTTP. Remote LAN browsers require HTTPS to unlock **WebGPU**, **OPFS**, **Screen Wake Lock**, **WebNN**, and **`crypto.subtle`** SHA-256 verification.
 - **Lease & Token Integrity:**
