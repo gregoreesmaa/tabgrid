@@ -117,9 +117,14 @@ class LayerTimeoutError extends Error {
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  onTimeout?: () => void
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
+      onTimeout?.();
       reject(new LayerTimeoutError(ms));
     }, ms);
     if (typeof (timer as { unref?: () => void }).unref === 'function') {
@@ -749,9 +754,33 @@ export class WakeLockManager {
 
     const promise = (async (): Promise<boolean> => {
       try {
+        let nativeTimedOut = false;
+        if (nativeAttempted && nativePromise) {
+          void Promise.resolve(nativePromise).then(
+            (lateSentinel) => {
+              if (nativeTimedOut && lateSentinel && typeof lateSentinel.release === 'function') {
+                try {
+                  void Promise.resolve(lateSentinel.release()).catch(() => {});
+                } catch {
+                  // Ignore synchronous release errors.
+                }
+              }
+            },
+            () => {
+              // Ignore late rejections; handled by withTimeout below.
+            }
+          );
+        }
+
         const [nativeResult, videoResult, audioResult] = await Promise.allSettled([
           nativeAttempted && nativePromise
-            ? withTimeout(Promise.resolve(nativePromise), LAYER_REQUEST_TIMEOUT_MS)
+            ? withTimeout(
+                Promise.resolve(nativePromise),
+                LAYER_REQUEST_TIMEOUT_MS,
+                () => {
+                  nativeTimedOut = true;
+                }
+              )
             : Promise.resolve(null),
           videoAttempted && !videoSyncFailed
             ? withTimeout(Promise.resolve(videoPromise), LAYER_REQUEST_TIMEOUT_MS)

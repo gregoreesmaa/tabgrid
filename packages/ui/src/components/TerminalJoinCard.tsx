@@ -4,6 +4,7 @@ export type TerminalPlatform = 'posix' | 'powershell' | 'node';
 
 export interface TerminalJoinCardProps {
   coordinatorUrl: string;
+  deviceName?: string;
   onCopied?: (cmd: string) => void;
   compact?: boolean;
 }
@@ -114,6 +115,14 @@ export function isLocalHttpsUrl(urlStr: string): boolean {
 
 export interface BuildTerminalJoinCommandOptions {
   allowTrustedCommands?: boolean;
+  deviceName?: string;
+}
+
+export function sanitizeTerminalDeviceName(raw?: string): string {
+  if (!raw) {
+    return '';
+  }
+  return raw.trim().replace(/[^A-Za-z0-9._-]+/g, '');
 }
 
 export function buildTerminalJoinCommand(
@@ -125,7 +134,15 @@ export function buildTerminalJoinCommand(
   const isIpv6 = baseUrl.includes('[');
   const isLocalHttps = isLocalHttpsUrl(baseUrl);
   const allowTrusted = options?.allowTrustedCommands === true;
-  const trustedFlag = '--allow-trusted-commands';
+  const safeDeviceName = sanitizeTerminalDeviceName(options?.deviceName);
+  const extraParts: string[] = [];
+  if (safeDeviceName) {
+    extraParts.push(`--name ${safeDeviceName}`);
+  }
+  if (allowTrusted) {
+    extraParts.push('--allow-trusted-commands');
+  }
+  const extraArgs = extraParts.join(' ');
   const curlFlags = isLocalHttps
     ? isIpv6
       ? '-gkfsSL'
@@ -135,22 +152,22 @@ export function buildTerminalJoinCommand(
       : '-fsSL';
   switch (platform) {
     case 'powershell':
-      if (allowTrusted) {
+      if (extraArgs) {
         return isLocalHttps
-          ? `if($PSVersionTable.PSVersion.Major -ge 7){&([scriptblock]::Create((irm -SkipCertificateCheck '${baseUrl}/join.ps1'))) ${trustedFlag}}else{$c=[Net.ServicePointManager]::ServerCertificateValidationCallback;try{[Net.ServicePointManager]::ServerCertificateValidationCallback={$true};&([scriptblock]::Create((irm '${baseUrl}/join.ps1'))) ${trustedFlag}}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$c}}`
-          : `& ([scriptblock]::Create((irm '${baseUrl}/join.ps1'))) ${trustedFlag}`;
+          ? `if($PSVersionTable.PSVersion.Major -ge 7){&([scriptblock]::Create((irm -SkipCertificateCheck '${baseUrl}/join.ps1'))) ${extraArgs}}else{$c=[Net.ServicePointManager]::ServerCertificateValidationCallback;try{[Net.ServicePointManager]::ServerCertificateValidationCallback={$true};&([scriptblock]::Create((irm '${baseUrl}/join.ps1'))) ${extraArgs}}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$c}}`
+          : `& ([scriptblock]::Create((irm '${baseUrl}/join.ps1'))) ${extraArgs}`;
       }
       return isLocalHttps
         ? `if($PSVersionTable.PSVersion.Major -ge 7){irm -SkipCertificateCheck '${baseUrl}/join.ps1'|iex}else{$c=[Net.ServicePointManager]::ServerCertificateValidationCallback;try{[Net.ServicePointManager]::ServerCertificateValidationCallback={$true};irm '${baseUrl}/join.ps1'|iex}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$c}}`
         : `irm '${baseUrl}/join.ps1' | iex`;
     case 'node':
-      return allowTrusted
-        ? `curl ${curlFlags} '${baseUrl}/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs ${trustedFlag}`
+      return extraArgs
+        ? `curl ${curlFlags} '${baseUrl}/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs ${extraArgs}`
         : `curl ${curlFlags} '${baseUrl}/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs`;
     case 'posix':
     default:
-      return allowTrusted
-        ? `curl ${curlFlags} '${baseUrl}/join.sh' | sh -s -- ${trustedFlag}`
+      return extraArgs
+        ? `curl ${curlFlags} '${baseUrl}/join.sh' | sh -s -- ${extraArgs}`
         : `curl ${curlFlags} '${baseUrl}/join.sh' | sh`;
   }
 }
@@ -210,7 +227,8 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
 
   const command = createMemo(() =>
     buildTerminalJoinCommand(platform(), props.coordinatorUrl, {
-      allowTrustedCommands: allowTrustedCommands()
+      allowTrustedCommands: allowTrustedCommands(),
+      deviceName: props.deviceName
     })
   );
 
@@ -463,14 +481,31 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
         </label>
 
         <p class="text-[11px] leading-relaxed text-dim">
-          Optional native GPU/NPU:{' '}
+          Optional native GPU/NPU: install{' '}
           <code class="rounded border border-border/60 bg-subtle/70 px-1 py-0.5 font-mono text-[10.5px] text-muted">
-            npm i -g onnxruntime-node webgpu
+            onnxruntime-node
+          </code>{' '}
+          /{' '}
+          <code class="rounded border border-border/60 bg-subtle/70 px-1 py-0.5 font-mono text-[10.5px] text-muted">
+            webgpu
+          </code>{' '}
+          locally in your project, or use Python CUDA/MPS/MLX with{' '}
+          <code class="rounded border border-border/60 bg-subtle/70 px-1 py-0.5 font-mono text-[10.5px] text-muted">
+            --allow-trusted-commands
           </code>
+          .
         </p>
 
         <p class="text-[11px] leading-relaxed text-dim">
-          CLI join scripts automatically update and restart on coordinator reload.
+          CLI join scripts automatically update and restart on coordinator reload (use{' '}
+          <strong class="font-medium text-muted">macOS / Linux</strong> or{' '}
+          <strong class="font-medium text-muted">Windows</strong> tabs for automatic self-update
+          &amp; crash recovery;{' '}
+          <strong class="font-medium text-muted">Direct Node</strong> runs{' '}
+          <code class="rounded border border-border/60 bg-subtle/70 px-1 py-0.5 font-mono text-[10.5px] text-muted">
+            join.mjs
+          </code>{' '}
+          once without auto-restart).
         </p>
       </div>
 

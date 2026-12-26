@@ -448,10 +448,34 @@ class HttpError extends Error {
   }
 }
 
+const CSRF_SIMPLE_CONTENT_TYPES = new Set([
+  'text/plain',
+  'application/x-www-form-urlencoded',
+  'multipart/form-data'
+]);
+
+function assertNotSimpleCsrfContentType(req: IncomingMessage): void {
+  const rawContentType = req.headers['content-type'];
+  const headerValue = Array.isArray(rawContentType)
+    ? rawContentType[0]
+    : rawContentType;
+  if (typeof headerValue !== 'string' || headerValue.trim().length === 0) {
+    return;
+  }
+  const mediaType = headerValue.split(';', 1)[0]!.trim().toLowerCase();
+  if (CSRF_SIMPLE_CONTENT_TYPES.has(mediaType)) {
+    throw new HttpError(
+      415,
+      `Unsupported Media Type: "${mediaType}" is not allowed; use application/json`
+    );
+  }
+}
+
 async function readJsonBody(
   req: IncomingMessage,
   maxBytes: number
 ): Promise<unknown> {
+  assertNotSimpleCsrfContentType(req);
   const contentLengthHeader = req.headers['content-length'];
   if (contentLengthHeader !== undefined) {
     const rawLength = Array.isArray(contentLengthHeader)
@@ -767,6 +791,8 @@ function recordHttp5xxDiagnostic(
   stack?: string
 ): void {
   try {
+    const rawUrl = req.url ?? '/';
+    const sanitizedUrl = rawUrl.replace(/([?&]token=)[^&]*/gi, '$1[REDACTED]');
     store.recordDiagnostic({
       source: 'coordinator',
       level: 'error',
@@ -776,7 +802,7 @@ function recordHttp5xxDiagnostic(
       context: {
         statusCode,
         method: req.method ?? 'GET',
-        url: req.url ?? '/'
+        url: sanitizedUrl
       }
     });
   } catch {
@@ -931,10 +957,12 @@ export function createCoordinatorServer(
         method === 'GET' && (pathname === '/api/health' || pathname === '/api/version');
       if (!isPublicApiRoute) {
         const bearerToken = extractBearerToken(req);
-        const queryToken =
-          pathname === '/api/events' && method === 'GET'
-            ? (parsedUrl.searchParams.get('token')?.trim() || undefined)
-            : undefined;
+        const allowQueryToken =
+          (pathname === '/api/events' && method === 'GET') ||
+          (method === 'POST' && /^\/api\/workers\/[^/]+\/offline$/.test(pathname));
+        const queryToken = allowQueryToken
+          ? (parsedUrl.searchParams.get('token')?.trim() || undefined)
+          : undefined;
         const authorized =
           timingSafeTokenMatches(bearerToken, expectedAuthTokenBuf) ||
           timingSafeTokenMatches(queryToken, expectedAuthTokenBuf);
@@ -1693,6 +1721,7 @@ export function createCoordinatorServer(
 
     const jobCancelMatch = /^\/api\/jobs\/([^/]+)\/cancel$/.exec(pathname);
     if (jobCancelMatch && method === 'POST') {
+      assertNotSimpleCsrfContentType(req);
       const jobId = decodeSegment(jobCancelMatch[1]);
       const cancelResult = store.cancelJobWithEvents(jobId);
       if (!cancelResult) {
@@ -1866,7 +1895,9 @@ export function createCoordinatorServer(
         '  set -- --auth-token "$TABGRID_AUTH_TOKEN" "$@"',
         'fi',
         '_tg_iter=0',
+        '_tg_dl_backoff=1',
         'while true; do',
+        '  set +e',
         '  if [ "$_tg_iter" -eq 0 ] && [ -z "${CF_ACCESS_CLIENT_ID:-}" ] && [ -z "${CF_ACCESS_CLIENT_SECRET:-}" ]; then',
         `    curl ${curlFlags} "${origin}/join.mjs" -o "$TMP"`,
         '  else',
@@ -1884,6 +1915,17 @@ export function createCoordinatorServer(
         `      curl ${curlFlags} "$_tg_url" -o "$TMP"`,
         '    fi',
         '  fi',
+        '  _tg_dl_rc=$?',
+        '  set -e',
+        '  if [ "$_tg_dl_rc" -ne 0 ]; then',
+        '    echo "[tabgrid] Failed to download worker bundle (curl exit $_tg_dl_rc) - retrying in ${_tg_dl_backoff}s..." >&2',
+        '    sleep "$_tg_dl_backoff"',
+        '    _tg_dl_backoff=$((_tg_dl_backoff * 2))',
+        '    if [ "$_tg_dl_backoff" -gt 30 ]; then _tg_dl_backoff=30; fi',
+        '    _tg_iter=$((_tg_iter + 1))',
+        '    continue',
+        '  fi',
+        '  _tg_dl_backoff=1',
         '  set +e',
         `  ${nodeCmd}`,
         '  rc=$?',
@@ -1941,6 +1983,7 @@ export function createCoordinatorServer(
             '$hadNodeTls = Test-Path Env:NODE_TLS_REJECT_UNAUTHORIZED',
             '$prevNodeTls = $env:NODE_TLS_REJECT_UNAUTHORIZED',
             'try {',
+            '  $_tgDlBackoff = 1',
             '  while ($true) {',
             '    $cacheBust = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()',
             `    $irmParams = @{ Uri = "${origin}/join.mjs?t=$cacheBust"; OutFile = $tmp }`,
@@ -1950,7 +1993,17 @@ export function createCoordinatorServer(
             '    } else {',
             '      [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }',
             '    }',
-            '    Invoke-RestMethod @irmParams',
+            '    $_tgDlOk = $false',
+            '    try {',
+            '      Invoke-RestMethod @irmParams',
+            '      $_tgDlOk = $true',
+            '    } catch {',
+            '      Write-Warning "[tabgrid] Failed to download worker bundle ($($_.Exception.Message)) - retrying in ${_tgDlBackoff}s..."',
+            '      Start-Sleep -Seconds $_tgDlBackoff',
+            '      $_tgDlBackoff = [Math]::Min(30, $_tgDlBackoff * 2)',
+            '      continue',
+            '    }',
+            '    if ($_tgDlOk) { $_tgDlBackoff = 1 }',
             "    $env:NODE_TLS_REJECT_UNAUTHORIZED = '0'",
             `    & node $tmp --url "${origin}" --insecure @authArgs @args`,
             '    $rc = $LASTEXITCODE',
@@ -1990,19 +2043,31 @@ export function createCoordinatorServer(
             "if (-not [string]::IsNullOrWhiteSpace($env:CF_ACCESS_CLIENT_SECRET)) { $cfHeaders['CF-Access-Client-Secret'] = $env:CF_ACCESS_CLIENT_SECRET }",
             'try {',
             '  $_tgIter = 0',
+            '  $_tgDlBackoff = 1',
             '  while ($true) {',
-            '    if (($_tgIter -eq 0) -and ($cfHeaders.Count -eq 0)) {',
-            `      Invoke-RestMethod "${origin}/join.mjs" -OutFile $tmp`,
-            '    } else {',
-            `      $joinUrl = "${origin}/join.mjs"`,
-            '      if ($_tgIter -gt 0) {',
-            '        $cacheBust = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()',
-            '        $joinUrl = "${joinUrl}?t=$cacheBust"',
+            '    $_tgDlOk = $false',
+            '    try {',
+            '      if (($_tgIter -eq 0) -and ($cfHeaders.Count -eq 0)) {',
+            `        Invoke-RestMethod "${origin}/join.mjs" -OutFile $tmp`,
+            '      } else {',
+            `        $joinUrl = "${origin}/join.mjs"`,
+            '        if ($_tgIter -gt 0) {',
+            '          $cacheBust = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()',
+            '          $joinUrl = "${joinUrl}?t=$cacheBust"',
+            '        }',
+            '        $irmParams = @{ Uri = $joinUrl; OutFile = $tmp }',
+            "        if ($cfHeaders.Count -gt 0) { $irmParams['Headers'] = $cfHeaders }",
+            '        Invoke-RestMethod @irmParams',
             '      }',
-            '      $irmParams = @{ Uri = $joinUrl; OutFile = $tmp }',
-            "      if ($cfHeaders.Count -gt 0) { $irmParams['Headers'] = $cfHeaders }",
-            '      Invoke-RestMethod @irmParams',
+            '      $_tgDlOk = $true',
+            '    } catch {',
+            '      Write-Warning "[tabgrid] Failed to download worker bundle ($($_.Exception.Message)) - retrying in ${_tgDlBackoff}s..."',
+            '      Start-Sleep -Seconds $_tgDlBackoff',
+            '      $_tgDlBackoff = [Math]::Min(30, $_tgDlBackoff * 2)',
+            '      $_tgIter++',
+            '      continue',
             '    }',
+            '    if ($_tgDlOk) { $_tgDlBackoff = 1 }',
             `    & node $tmp --url "${origin}" @authArgs @args`,
             '    $rc = $LASTEXITCODE',
             '    if ($rc -eq 0) { exit 0 }',

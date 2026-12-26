@@ -723,9 +723,10 @@ export function isCoordinatorGpuTask(task: {
 export function scoreCoordinatorWorkerFit(
   caps: DeviceCapabilities,
   req: TaskRequirements | undefined,
-  workerTagsSet: ReadonlySet<string>
+  workerTagsSet: ReadonlySet<string>,
+  executor?: ExecutorKind
 ): number {
-  if (req?.requireCommand === true && caps.commandExec !== true) {
+  if ((executor === 'command' || req?.requireCommand === true) && caps.commandExec !== true) {
     return -1;
   }
   if (
@@ -739,10 +740,7 @@ export function scoreCoordinatorWorkerFit(
     return -1;
   }
   let bonus = 0;
-  if (req?.requireCommand === true && caps.commandExec === true) {
-    bonus += 25;
-  }
-  if (req?.requireNativeGpu === true && (caps.nativeGpuBackends?.length ?? 0) > 0) {
+  if (executor === 'command' && req?.requireCommand !== true && caps.commandExec === true) {
     bonus += 25;
   }
   return baseScore + bonus;
@@ -1912,10 +1910,9 @@ export class GridStore {
       }
 
       const deletedJobIds = matchingRows.map((row) => row.id);
-      const idPlaceholders = deletedJobIds.map(() => '?').join(', ');
       const res = this.db
-        .prepare(`DELETE FROM jobs WHERE id IN (${idPlaceholders})`)
-        .run(...deletedJobIds);
+        .prepare(`DELETE FROM jobs WHERE ${whereSql}`)
+        .run(...params);
 
       return {
         deletedCount: Number(res.changes),
@@ -1966,7 +1963,12 @@ export class GridStore {
           if (
             (allowGpu ||
               !isCoordinatorGpuTask({ executor: preferred.executor, requirements })) &&
-            scoreCoordinatorWorkerFit(capabilities, requirements, workerTagsSet) >= 0
+            scoreCoordinatorWorkerFit(
+              capabilities,
+              requirements,
+              workerTagsSet,
+              preferred.executor
+            ) >= 0
           ) {
             bestRow = preferred;
           }
@@ -1994,9 +1996,7 @@ export class GridStore {
           if (matchedPriority !== undefined && row.priority < matchedPriority) {
             break;
           }
-          const cacheKey = allowGpu
-            ? (row.requirements_json ?? '')
-            : `${row.executor}\0${row.requirements_json ?? ''}`;
+          const cacheKey = `${row.executor}\0${row.requirements_json ?? ''}`;
           let score = scoreCache.get(cacheKey);
           if (score === undefined) {
             const requirements =
@@ -2009,7 +2009,12 @@ export class GridStore {
             ) {
               score = -1;
             } else {
-              score = scoreCoordinatorWorkerFit(capabilities, requirements, workerTagsSet);
+              score = scoreCoordinatorWorkerFit(
+                capabilities,
+                requirements,
+                workerTagsSet,
+                row.executor
+              );
             }
             scoreCache.set(cacheKey, score);
           }

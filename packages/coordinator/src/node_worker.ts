@@ -1351,9 +1351,23 @@ const DEFAULT_COMMAND_TAIL_BYTES = 16_384;
 const DEFAULT_SIGKILL_GRACE_MS = 3_000;
 const FORBIDDEN_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BLOCKED_ENV_OVERRIDES = new Set([
+  'PATH',
   'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'LD_AUDIT',
   'DYLD_INSERT_LIBRARIES',
-  'NODE_OPTIONS'
+  'DYLD_LIBRARY_PATH',
+  'DYLD_FRAMEWORK_PATH',
+  'NODE_OPTIONS',
+  'PYTHONPATH',
+  'PYTHONSTARTUP',
+  'PYTHONHOME',
+  'BASH_ENV',
+  'ENV',
+  'RUBYOPT',
+  'PERL5OPT',
+  'JAVA_TOOL_OPTIONS',
+  'GIT_SSH_COMMAND'
 ]);
 
 function sha256File(filePath: string): Promise<string> {
@@ -1366,13 +1380,30 @@ function sha256File(filePath: string): Promise<string> {
   });
 }
 
+function isPathInsideDir(baseDir: string, targetPath: string): boolean {
+  const rel = path.relative(baseDir, targetPath);
+  return (
+    rel !== '' &&
+    rel !== '..' &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
+}
+
 async function hashVerifiedOutputs(
   verifyOutputs: readonly string[],
   cwd: string
 ): Promise<CommandOutputFileHash[]> {
   const results: CommandOutputFileHash[] = [];
+  const resolvedCwd = path.resolve(cwd);
+  let realCwd: string | null = null;
   for (const rawPath of verifyOutputs) {
-    const resolvedPath = path.resolve(cwd, rawPath);
+    const resolvedPath = path.resolve(resolvedCwd, rawPath);
+    if (!isPathInsideDir(resolvedCwd, resolvedPath)) {
+      throw new Error(
+        `Declared output path escapes working directory: ${rawPath}`
+      );
+    }
     let stats: fs.Stats;
     try {
       stats = await fs.promises.stat(resolvedPath);
@@ -1382,13 +1413,34 @@ async function hashVerifiedOutputs(
         `Declared output file missing or unreadable (${code ?? 'error'}): ${rawPath}`
       );
     }
+    if (realCwd === null) {
+      try {
+        realCwd = await fs.promises.realpath(resolvedCwd);
+      } catch {
+        realCwd = resolvedCwd;
+      }
+    }
+    let realPath: string;
+    try {
+      realPath = await fs.promises.realpath(resolvedPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      throw new Error(
+        `Declared output file missing or unreadable (${code ?? 'error'}): ${rawPath}`
+      );
+    }
+    if (!isPathInsideDir(realCwd, realPath)) {
+      throw new Error(
+        `Declared output path escapes working directory: ${rawPath}`
+      );
+    }
     if (!stats.isFile()) {
       throw new Error(`Declared output path is not a regular file: ${rawPath}`);
     }
     if (stats.size <= 0) {
       throw new Error(`Declared output file is empty (0 bytes): ${rawPath}`);
     }
-    const sha256 = await sha256File(resolvedPath);
+    const sha256 = await sha256File(realPath);
     results.push({
       path: rawPath,
       resolvedPath,
@@ -1549,29 +1601,75 @@ function appendBoundedTail(current: string, chunk: string, maxChars: number): st
   return combined.slice(combined.length - maxChars);
 }
 
+function normalizeCommandPathForMatch(value: string): string {
+  const normalized = path.normalize(value);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function matchesBareCommandName(commandName: string, bareEntry: string): boolean {
+  if (bareEntry === commandName) {
+    return true;
+  }
+  if (process.platform === 'win32') {
+    const lowerCmd = commandName.toLowerCase();
+    const lowerEntry = bareEntry.toLowerCase();
+    const cmdNoExe = lowerCmd.replace(/\.(exe|cmd|bat)$/i, '');
+    const entryNoExe = lowerEntry.replace(/\.(exe|cmd|bat)$/i, '');
+    if (lowerEntry === lowerCmd || entryNoExe === cmdNoExe) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function matchesCommandAllowlist(command: string, allowlist: readonly string[]): boolean {
-  const base = path.win32.basename(command.trim());
-  if (!base) {
+  const trimmedCmd = command.trim();
+  if (!trimmedCmd || trimmedCmd.includes('\0')) {
     return false;
   }
-  const lowerBase = base.toLowerCase();
-  const baseNoExe =
-    process.platform === 'win32' ? lowerBase.replace(/\.(exe|cmd|bat)$/i, '') : lowerBase;
+  const cmdHasSep = trimmedCmd.includes('/') || trimmedCmd.includes('\\');
+  const cmdHasDotDot = trimmedCmd.includes('..');
+  const cmdSegments = trimmedCmd.split(/[\\/]/);
+  const cmdHasTraversalSegment = cmdSegments.includes('..');
+  const normalizedCmd = normalizeCommandPathForMatch(trimmedCmd);
+  const normalizedProcessExec = process.execPath
+    ? normalizeCommandPathForMatch(process.execPath)
+    : '';
+  const isCurrentNodeBinary =
+    normalizedProcessExec.length > 0 && normalizedCmd === normalizedProcessExec;
 
   for (const rawEntry of allowlist) {
     const entry = rawEntry.trim();
     if (!entry) {
       continue;
     }
-    if (entry === base) {
-      return true;
-    }
-    if (process.platform === 'win32') {
-      const lowerEntry = entry.toLowerCase();
-      const entryNoExe = lowerEntry.replace(/\.(exe|cmd|bat)$/i, '');
-      if (lowerEntry === lowerBase || entryNoExe === baseNoExe) {
+    const entryHasSep = entry.includes('/') || entry.includes('\\');
+    if (!entryHasSep) {
+      if (cmdHasDotDot) {
+        continue;
+      }
+      if (cmdHasSep) {
+        // Allow the worker's own verified Node binary (process.execPath) when its
+        // bare command name (e.g. 'node') is explicitly allowlisted.
+        if (isCurrentNodeBinary) {
+          const execBase = path.basename(process.execPath);
+          if (matchesBareCommandName(execBase, entry)) {
+            return true;
+          }
+        }
+        continue;
+      }
+      if (matchesBareCommandName(trimmedCmd, entry)) {
         return true;
       }
+      continue;
+    }
+
+    if (cmdHasTraversalSegment) {
+      continue;
+    }
+    if (normalizedCmd === normalizeCommandPathForMatch(entry)) {
+      return true;
     }
   }
   return false;
@@ -1646,9 +1744,8 @@ export class CommandExecutor implements TaskExecutor {
       this.allowedCommandPrefixes !== undefined &&
       !matchesCommandAllowlist(command, this.allowedCommandPrefixes)
     ) {
-      const cmdBase = path.win32.basename(command);
       throw new Error(
-        `Command "${cmdBase}" is not permitted by allowedCommandPrefixes allowlist`
+        `Command "${command}" is not permitted by allowedCommandPrefixes allowlist`
       );
     }
 
@@ -1667,6 +1764,11 @@ export class CommandExecutor implements TaskExecutor {
     const effectiveCwd = cwd ?? process.cwd();
 
     let env: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === 'NODE_TLS_REJECT_UNAUTHORIZED') {
+        delete env[key];
+      }
+    }
     if (payload.env !== undefined) {
       if (typeof payload.env !== 'object' || payload.env === null || Array.isArray(payload.env)) {
         throw new Error('command payload "env" must be an object of string values');
@@ -1782,23 +1884,30 @@ export class CommandExecutor implements TaskExecutor {
       }
     };
 
+    const MAX_LINE_BUFFER_BYTES = 65_536;
+    const consumeLines = (lineBuf: string, chunkStr: string): string => {
+      let nextBuf = lineBuf + chunkStr;
+      const lines = nextBuf.split(/\r\n|\n|\r/);
+      nextBuf = lines.pop() ?? '';
+      if (Buffer.byteLength(nextBuf, 'utf8') > MAX_LINE_BUFFER_BYTES) {
+        nextBuf = nextBuf.slice(-MAX_LINE_BUFFER_BYTES);
+        while (Buffer.byteLength(nextBuf, 'utf8') > MAX_LINE_BUFFER_BYTES) {
+          nextBuf = nextBuf.slice(-Math.floor(nextBuf.length / 2));
+        }
+      }
+      for (const line of lines) {
+        handleLine(line);
+      }
+      return nextBuf;
+    };
+
     const feedChunk = (chunkStr: string, isStderr: boolean): void => {
       if (isStderr) {
         stderrTail = appendBoundedTail(stderrTail, chunkStr, this.maxOutputTailBytes);
-        stderrLineBuf += chunkStr;
-        const lines = stderrLineBuf.split(/\r?\n/);
-        stderrLineBuf = lines.pop() ?? '';
-        for (const line of lines) {
-          handleLine(line);
-        }
+        stderrLineBuf = consumeLines(stderrLineBuf, chunkStr);
       } else {
         stdoutTail = appendBoundedTail(stdoutTail, chunkStr, this.maxOutputTailBytes);
-        stdoutLineBuf += chunkStr;
-        const lines = stdoutLineBuf.split(/\r?\n/);
-        stdoutLineBuf = lines.pop() ?? '';
-        for (const line of lines) {
-          handleLine(line);
-        }
+        stdoutLineBuf = consumeLines(stdoutLineBuf, chunkStr);
       }
     };
 

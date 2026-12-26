@@ -34,7 +34,8 @@ docker compose up -d
 
 ### 2. Join Browsers or Terminals
 
-Open `http://localhost:8765` in any browser tab and click **Run Demo Job**, or join headless terminals without cloning the repo:
+Open `http://localhost:8765` in any browser tab and click **Subscribe to Tasks** / **Run Demo Job**.
+On a phone on the same Wi-Fi, open `http://<lan-ip>:8765` and tap **Subscribe to Tasks** / **Run Demo Job**, or join headless terminals without cloning the repo:
 
 ```bash
 # Linux / macOS / Raspberry Pi
@@ -52,6 +53,7 @@ irm http://localhost:8765/join.ps1 | iex
 - `wasm-kernel` – Portable WebAssembly kernels with SHA-256 verified OPFS asset caching.
 - `webgpu-compute` – WGSL compute shaders dispatched to GPU-capable browser tabs and nodes.
 - `onnx-runtime` – ML inference across browser runtimes and native CUDA/CPU CLI nodes.
+- `command` – Opt-in trusted native CLI training and command execution (`--allow-trusted-commands`, `tabgrid train`).
 - `builtin-demo` – Zero-setup prime-sieve, Mandelbrot, and MatMul smoke benchmarks.
 
 ## Security at a Glance

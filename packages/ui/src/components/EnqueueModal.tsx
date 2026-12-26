@@ -63,7 +63,24 @@ const WEBGPU_TEMPLATE: JobSpec = {
     {
       key: 'gpu-0',
       executor: 'webgpu-compute',
-      payload: { workgroups: 64, length: 4096 }
+      payload: {
+        wgsl: [
+          '@group(0) @binding(0) var<storage, read> inputData: array<f32>;',
+          '@group(0) @binding(1) var<storage, read_write> outputData: array<f32>;',
+          '@compute @workgroup_size(64)',
+          'fn main(@builtin(global_invocation_id) id: vec3<u32>) {',
+          '  let i = id.x;',
+          '  if (i < arrayLength(&outputData)) {',
+          '    outputData[i] = inputData[i] * 2.0;',
+          '  }',
+          '}'
+        ].join('\n'),
+        entryPoint: 'main',
+        input: [1, 2, 3, 4],
+        outputLength: 4,
+        workgroupSize: 64,
+        workgroups: 1
+      }
     }
   ]
 };

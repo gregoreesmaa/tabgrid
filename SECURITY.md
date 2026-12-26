@@ -37,10 +37,15 @@ TabGrid is designed as a lightweight, self-hosted distributed compute grid. Unde
 - Pass `--auth-token <secret>` (or set `TABGRID_AUTH_TOKEN`) to require `Authorization: Bearer <secret>` on protected coordinator API and worker endpoints.
 - Generate high-entropy tokens (e.g., `openssl rand -hex 32`) and transmit them only over TLS.
 
-### 3. Executor Code-Execution Privileges (`js-module`, `wasm-kernel`, `webgpu-compute`)
+### 3. Executor Code-Execution Privileges (`js-module`, `wasm-kernel`, `webgpu-compute`, `command`)
 - **`js-module` in browser tabs:** Dynamically imported ES modules execute with full **page-origin privileges** inside the volunteer browser tab (including access to origin storage, OPFS cache, WebGPU, and network requests permitted by the browser).
-- **`js-module` on Node.js CLI workers (`tabgrid join`):** Dynamically imported ES modules execute directly inside the Node.js process with **full host OS user privileges** (filesystem, environment variables, child processes, and network).
-- Treat every enqueued job payload, module URL, and static asset as **trusted executable code**. Only allow trusted users and automation pipelines to enqueue jobs or upload assets.
+- **`js-module` on Node.js CLI workers (`tabgrid join`):** Dynamically imported ES modules execute directly inside the Node.js process with **full host OS user privileges** (filesystem, environment variables, child processes, and network). Cross-origin, `data:`, `blob:`, and `file:` entrypoints are blocked by default on CLI workers (`assertSameOriginModuleUrl`) unless you explicitly pass `--allow-remote-js-modules`.
+- **`command` executor (`tabgrid join --allow-trusted-commands` / `tabgrid train`):**
+  - **Disabled by default:** Native OS command execution (`CommandExecutor`) refuses to run unless the worker explicitly opts in with `--allow-trusted-commands` (or `TABGRID_ALLOW_TRUSTED_COMMANDS=1`).
+  - **Command allowlisting (`--allow-cmd`):** Operators can restrict permitted executable basenames with `--allow-cmd <csv>` on `tabgrid join` (or `--allowed-command-prefixes` / `TABGRID_ALLOWED_COMMAND_PREFIXES` on `/join.mjs`). Commands spawn directly via `spawn(..., { shell: false })` to avoid shell interpolation.
+  - **Blocked environment overrides:** `CommandExecutor` rejects prototype-polluting keys (`__proto__`, `constructor`, `prototype`) and blocks dangerous dynamic-linker/runtime overrides case-insensitively (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `NODE_OPTIONS`).
+  - **`verifyOutputs` path resolution (`cwd`):** `verifyOutputs` resolves declared artifact paths via `path.resolve(cwd, rawPath)` and does not enforce directory containment inside `cwd` against `..` traversal or absolute paths. Treat `command`, `args`, `cwd`, `env`, and `verifyOutputs` in `CommandTaskPayload` as full-trust inputs.
+- Treat every enqueued job payload, module URL, command specification, and static asset as **trusted executable code**. Only allow trusted users and automation pipelines to enqueue jobs or upload assets.
 
 ### 4. Transport Security, Reverse Proxy & TLS Guidance
 - Remote browser tabs require a **secure context (HTTPS)** to unlock WebGPU, OPFS, Screen Wake Lock, WebNN, and `crypto.subtle` SHA-256 asset verification.

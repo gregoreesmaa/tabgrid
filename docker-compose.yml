@@ -51,6 +51,9 @@ services:
     environment:
       # Set to match tabgrid if API auth is enabled:
       # TABGRID_AUTH_TOKEN: "change-me"
+      # Optional Cloudflare Access service token headers if connecting through Access:
+      # CF_ACCESS_CLIENT_ID: ""
+      # CF_ACCESS_CLIENT_SECRET: ""
       NODE_ENV: "production"
     command:
       [

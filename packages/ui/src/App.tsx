@@ -368,7 +368,9 @@ export function App() {
   });
 
   async function copyJoinCommand(platform: 'posix' | 'powershell', label: string) {
-    const cmd = buildTerminalJoinCommand(platform, store.coordinatorUrl());
+    const cmd = buildTerminalJoinCommand(platform, store.coordinatorUrl(), {
+      deviceName: store.deviceName()
+    });
     const copied = await copyTextToClipboard(cmd);
     if (copied) {
       store.pushToast('info', `Copied ${label} join command to clipboard`);
@@ -550,7 +552,9 @@ export function App() {
         id: 'join-copy-posix',
         label: 'Copy macOS / Linux Join Command',
         group: 'Terminal Join',
-        hint: buildTerminalJoinCommand('posix', store.coordinatorUrl()),
+        hint: buildTerminalJoinCommand('posix', store.coordinatorUrl(), {
+          deviceName: store.deviceName()
+        }),
         keywords: ['copy', 'terminal', 'mac', 'macos', 'linux', 'posix', 'sh', 'curl', 'bash'],
         run: () => {
           void copyJoinCommand('posix', 'macOS / Linux');
@@ -560,7 +564,9 @@ export function App() {
         id: 'join-copy-powershell',
         label: 'Copy PowerShell Join Command',
         group: 'Terminal Join',
-        hint: buildTerminalJoinCommand('powershell', store.coordinatorUrl()),
+        hint: buildTerminalJoinCommand('powershell', store.coordinatorUrl(), {
+          deviceName: store.deviceName()
+        }),
         keywords: ['copy', 'terminal', 'windows', 'powershell', 'ps1', 'irm', 'iex'],
         run: () => {
           void copyJoinCommand('powershell', 'PowerShell');
@@ -581,8 +587,10 @@ export function App() {
 
   const paletteShortcutLabel = isApplePlatform() ? '⌘K' : 'Ctrl K';
 
-  const tabClass = (tab: ActiveTab) =>
+  const tabClass = (tab: ActiveTab, mobile = false) =>
     `inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer sm:px-3 ${
+      mobile ? 'min-h-[44px] ' : ''
+    }${
       activeTab() === tab
         ? 'bg-elevated text-ink ring-1 ring-border-strong'
         : 'text-muted hover:text-ink'
@@ -742,7 +750,7 @@ export function App() {
         </div>
       </header>
 
-      <main id="main-content" class="flex-1 px-4 pt-6 pb-24 sm:px-6 sm:pt-8 sm:pb-12">
+      <main id="main-content" class="flex-1 px-4 pt-6 pb-[calc(5.25rem+env(safe-area-inset-bottom))] sm:px-6 sm:pt-8 sm:pb-8">
         <div
           id="panel-device"
           role="tabpanel"
@@ -807,6 +815,7 @@ export function App() {
             <CollapsibleDrawer label="Join via Terminal" meta="No clone">
               <TerminalJoinCard
                 coordinatorUrl={store.coordinatorUrl()}
+                deviceName={store.deviceName()}
                 onCopied={() =>
                   store.pushToast('info', 'Copied terminal join command to clipboard')
                 }
@@ -835,6 +844,7 @@ export function App() {
           <CollapsibleDrawer label="Join via Terminal" meta="No clone">
             <TerminalJoinCard
               coordinatorUrl={store.coordinatorUrl()}
+              deviceName={store.deviceName()}
               onCopied={() =>
                 store.pushToast('info', 'Copied terminal join command to clipboard')
               }
@@ -897,7 +907,7 @@ export function App() {
           tabIndex={activeTab() === 'device' ? 0 : -1}
           aria-selected={activeTab() === 'device'}
           aria-controls="panel-device"
-          class={tabClass('device')}
+          class={tabClass('device', true)}
           onClick={() => selectTab('device')}
         >
           Device
@@ -909,7 +919,7 @@ export function App() {
           tabIndex={activeTab() === 'fleet' ? 0 : -1}
           aria-selected={activeTab() === 'fleet'}
           aria-controls="panel-fleet"
-          class={tabClass('fleet')}
+          class={tabClass('fleet', true)}
           onClick={() => selectTab('fleet')}
         >
           <span>Fleet</span>
@@ -922,7 +932,7 @@ export function App() {
           tabIndex={activeTab() === 'jobs' ? 0 : -1}
           aria-selected={activeTab() === 'jobs'}
           aria-controls="panel-jobs"
-          class={tabClass('jobs')}
+          class={tabClass('jobs', true)}
           onClick={() => selectTab('jobs')}
         >
           <span>Jobs</span>
@@ -935,7 +945,7 @@ export function App() {
           tabIndex={activeTab() === 'metrics' ? 0 : -1}
           aria-selected={activeTab() === 'metrics'}
           aria-controls="panel-metrics"
-          class={tabClass('metrics')}
+          class={tabClass('metrics', true)}
           onClick={() => selectTab('metrics')}
         >
           Metrics

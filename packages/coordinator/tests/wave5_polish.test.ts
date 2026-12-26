@@ -359,7 +359,11 @@ describe('Coordinator Wave 5 polish', () => {
       { path: '/api/workers', expectedStatus: 200 },
       { path: '/api/jobs', expectedStatus: 200 },
       { path: `/api/jobs/${job.id}/results?format=ndjson`, expectedStatus: 200 },
-      { path: `/api/workers/${w.id}/claim`, init: { method: 'POST', body: '{}' }, expectedStatus: 204 },
+      {
+        path: `/api/workers/${w.id}/claim`,
+        init: { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+        expectedStatus: 204
+      },
       { path: '/api/does-not-exist', expectedStatus: 404 },
       { path: '/api/health', init: { method: 'POST' }, expectedStatus: 405 }
     ];

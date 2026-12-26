@@ -3675,7 +3675,8 @@ describe('Local-SSL TerminalJoinCard, iOS wake-lock UX, and Round 4 UI polish', 
 
     render(() => <TerminalJoinCard coordinatorUrl="https://192.168.1.40:8443" />);
     expect(screen.getByText(/Optional native GPU\/NPU:/i)).toBeInTheDocument();
-    expect(screen.getByText('npm i -g onnxruntime-node webgpu')).toBeInTheDocument();
+    expect(screen.getByText(/locally in your project/i)).toBeInTheDocument();
+    expect(screen.getByText(/Python CUDA\/MPS\/MLX/i)).toBeInTheDocument();
   });
 
   it('shows Tap anywhere to keep screen awake pill when wakeLockNeedsGesture is true while subscribed', () => {

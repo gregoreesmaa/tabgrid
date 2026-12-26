@@ -12,7 +12,10 @@ const GPU_REQUIREMENT_TAGS = new Set([
   'gpu',
   'rocm',
   'directml',
-  'vulkan'
+  'vulkan',
+  'mps',
+  'mlx',
+  'metal'
 ]);
 
 function normalizeTag(tag: string): string {
@@ -34,7 +37,7 @@ export function isGpuTask(task: {
   if (!req) {
     return false;
   }
-  if (req.webgpu === true || req.shaderF16 === true) {
+  if (req.webgpu === true || req.shaderF16 === true || req.requireNativeGpu === true) {
     return true;
   }
   if (req.tags && req.tags.length > 0) {
@@ -73,6 +76,12 @@ export function matchesRequirements(
   }
   if (req.npu === true && !caps.npu) {
     reasons.push('Requires WebNN NPU support');
+  }
+  if (req.requireCommand === true && caps.commandExec !== true) {
+    reasons.push('Requires trusted command execution support');
+  }
+  if (req.requireNativeGpu === true && (caps.nativeGpuBackends?.length ?? 0) === 0) {
+    reasons.push('Requires native GPU backend support');
   }
   if (req.minCores !== undefined && caps.cores < req.minCores) {
     reasons.push(`Requires at least ${req.minCores} CPU cores (has ${caps.cores})`);
@@ -141,6 +150,7 @@ export function scoreWorkerFit(
   const needsGpu = Boolean(
     req?.webgpu ||
       req?.shaderF16 ||
+      req?.requireNativeGpu ||
       (req?.minBufferBytes ?? 0) > 0 ||
       (req?.minGpuGflops ?? 0) > 0
   );
@@ -185,6 +195,14 @@ export function scoreWorkerFit(
 
   if (req?.npu === true && caps.npu) {
     score += 40;
+  }
+
+  if (req?.requireCommand === true && caps.commandExec === true) {
+    score += 25;
+  }
+
+  if (req?.requireNativeGpu === true && (caps.nativeGpuBackends?.length ?? 0) > 0) {
+    score += 25;
   }
 
   if ((req?.minDiskBytes ?? 0) > 0 && (caps.diskAvailableBytes ?? 0) > 0) {

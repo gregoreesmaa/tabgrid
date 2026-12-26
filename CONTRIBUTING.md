@@ -50,7 +50,7 @@ npm run dev:ui
 All packages under `packages/*` (`@tabgrid/protocol`, `@tabgrid/coordinator`, `@tabgrid/engine`, `@tabgrid/ui`) **must remain strictly domain-agnostic**.
 
 - Do not add domain-specific model loaders, file formats, or business logic to core packages.
-- Keep domain-specific workloads isolated in external modules loaded via `js-module`, `wasm-kernel`, or `webgpu-compute` executors, or contribute them as self-contained examples under `examples/`.
+- Keep domain-specific workloads isolated in external modules or commands loaded via `js-module`, `wasm-kernel`, `webgpu-compute`, `onnx-runtime`, or `command` executors, or contribute them as self-contained examples under `examples/`.
 
 ## Pull Request Guidelines
 

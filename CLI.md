@@ -13,7 +13,9 @@ The `tabgrid` CLI (`packages/coordinator/dist/cli.js`, or `npm run tabgrid -- <c
 | `-v`, `--version` | – | `false` | Print the TabGrid CLI version and exit |
 | `-h`, `--help` | – | `false` | Show help text (or JSON command list with `--json`) |
 
-Exit code is `0` on success and `1` on errors, timeouts, or non-`completed` terminal job statuses in `wait` / `enqueue --wait`.
+Exit code is `0` on success and `1` on errors, timeouts, or non-`completed` terminal job statuses in `wait` / `enqueue --wait` (`train --wait` forwards the remote command's exit code on completion, or `1` if failed/timed out). For `join` / `subscribe`, exit code `75` (`TABGRID_RESTART_EXIT_CODE`) signals the `/join.sh` / `/join.ps1` supervisor wrapper to fetch the latest bundle and restart cleanly.
+
+When connecting through Cloudflare Access, CLI workers (`join`, `/join.sh`, `/join.ps1`, and CLI diagnostics) automatically read `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` from the environment and attach `CF-Access-Client-Id` / `CF-Access-Client-Secret` headers to same-origin coordinator requests.
 
 ---
 
@@ -87,7 +89,12 @@ curl -fsSL http://<host>:8765/join.sh | sh -s -- --name linux-box --concurrency 
 irm http://<host>:8765/join.ps1 | iex
 ```
 
-The coordinator also serves the self-contained single-file ESM bundle directly at `GET /join.mjs` with `globalThis.__TABGRID_DEFAULT_URL__` pre-populated from the request origin (`Host` and, when `--trust-proxy` is enabled, `X-Forwarded-Proto`). For local/private HTTPS origins, `/join.sh` and `/join.ps1` automatically pass `--insecure` for self-signed LAN certificates. All `/api/*` and `/join.*` responses include `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`.
+The coordinator also serves the self-contained single-file ESM bundle directly at `GET /join.mjs` with `globalThis.__TABGRID_DEFAULT_URL__` pre-populated from the request origin (`Host` and, when `--trust-proxy` is enabled, `X-Forwarded-Proto`). For local/private HTTPS origins, `/join.sh` and `/join.ps1` automatically pass `--insecure` for self-signed LAN certificates. Both wrappers run a supervisor loop that:
+- Automatically re-fetches `/join.mjs?t=<timestamp>` and restarts after `1s` whenever the worker drains and exits with code **`75`** (`TABGRID_RESTART_EXIT_CODE`, triggered by `tabgrid reload` / `worker.reload` or a coordinator `buildVersion` change).
+- Automatically recovers from unexpected worker crashes (non-`0` / non-`75` exits, excluding `130`/`143` in `/join.sh`) using exponential backoff (`2s` -> `4s` -> ... capped at `30s`) and re-fetches the latest `/join.mjs`.
+- Forwards `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` as `CF-Access-Client-Id` / `CF-Access-Client-Secret` headers when fetching `/join.mjs` and connecting to the coordinator.
+
+All `/api/*` and `/join.*` responses include `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`.
 
 ---
 
@@ -103,15 +110,19 @@ Subscribe the current terminal machine (desktop, laptop, Linux server, or CI run
 | `--concurrency <N>` | `1` | Total concurrent task lanes (`>= 1`) |
 | `--gpu-concurrency <N>` | Auto (`1` if GPU present) | Maximum concurrent GPU tasks (`>= 0`; `0` disables claiming GPU tasks; enforces GPU lane mutual exclusion via `allowGpu: false` when saturated) |
 | `--allow-remote-js-modules` | `false` | Opt-in to allow executing remote `http:` / `https:` `js-module` entrypoints in this Node process (see security note below) |
+| `--allow-trusted-commands` | `false` (or `TABGRID_ALLOW_TRUSTED_COMMANDS=1`) | Opt-in to execute trusted native `command` tasks (`CommandExecutor`, sets `commandExec: true` and adds `trusted-cmd` tag) |
+| `--allow-cmd <csv>` | – | Repeatable or comma-separated executable basename allowlist for `command` tasks (standalone `/join.mjs` also accepts `--allowed-command-prefixes` / `TABGRID_ALLOWED_COMMAND_PREFIXES`) |
 | `--tag <t>` | – | Custom capability tag (repeatable or comma-separated) |
 | `--no-benchmark` | `false` | Skip startup CPU/GPU GFLOPS micro-benchmarks |
 | `--insecure` | `false` | Skip TLS certificate validation for self-signed LAN certs |
 | `--json` | `false` | Stream NDJSON lifecycle, activity, telemetry, and shutdown events |
 
-**Automatic Hardware & NVIDIA CUDA Detection:**
-- Probes native OS CPU cores (`os.cpus()`), RAM (`os.totalmem()`), disk space (`fs.statfsSync()`), WASM SIMD, host battery status (Linux sysfs / macOS `pmset`), and optional CPU/GPU GFLOPS micro-benchmarks.
-- Automatically runs `nvidia-smi` (2 s timeout, silent fallback if absent) to detect local NVIDIA GPUs, populating `gpuVendor: "nvidia"`, `gpuRenderer: "<GPU Name>"`, and capability tags `nvidia`, `cuda`, and `vram-<N>gb`.
-- Optionally loads native `webgpu` (Dawn) and `onnxruntime-node` (`coreml`, `cuda`, `tensorrt`, `directml`, `cpu`) if installed in the environment.
+**Automatic Hardware, Native GPU, & Python ML Detection:**
+- Probes native OS CPU cores (`os.cpus()`), RAM (`os.totalmem()`), disk space (`fs.statfsSync()`), WASM SIMD, host battery status (Linux sysfs / macOS `pmset`), worker code hash (`workerVersion` as `cli-<8hex>`), and optional CPU/GPU GFLOPS micro-benchmarks.
+- Automatically runs `nvidia-smi` (2 s timeout, silent fallback if absent) to detect local NVIDIA GPUs, populating `gpuVendor: "nvidia"`, `gpuRenderer: "<GPU Name>"`, `nativeGpuBackends: ["cuda"]`, and capability tags `nvidia`, `cuda`, and `vram-<N>gb`.
+- On macOS, probes Apple Silicon via `sysctl` (`machdep.cpu.brand_string`, `hw.memsize`, with `system_profiler SPDisplaysDataType` fallback), populating `gpuVendor: "apple"`, `gpuRenderer`, `unifiedMemoryMb`, `nativeGpuBackends` (`metal`, `mps`), and tags `apple-silicon`, `metal`, `mps`.
+- Probes Python ML frameworks (`torch` / `mlx` via `python3` / `python`, 2 s timeout), populating `mlFrameworks` (`pytorch`, `pytorch-cuda`, `pytorch-mps`, `mlx`); when `mlx` is found, also adds `mlx` to `nativeGpuBackends` and `tags`.
+- Optionally loads native `webgpu` (Dawn) and `onnxruntime-node` (`coreml`, `cuda`, `tensorrt`, `directml`, `cpu`, adding `onnxruntime` to `mlFrameworks`) if installed in the environment.
 - Automatically appends `node-cli` and CPU architecture (e.g., `x64`, `arm64`) tags.
 
 > **Security Note:** On Node CLI workers, `js-module` executors run with **full host OS user privileges**. Remote `js-module` URLs are blocked by default unless you explicitly pass `--allow-remote-js-modules` on a trusted coordinator.
@@ -198,6 +209,38 @@ Example output:
     }
   ]
 }
+```
+
+---
+
+### `train`
+
+Enqueue a trusted native OS command or ML training job (`executor: "command"` with `requireCommand: true`) onto opt-in `--allow-trusted-commands` CLI workers.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--cmd "<program>"` | *(required)* | Program to execute; split into `command` + `args` using shell-like quote/escape rules when `--args` is omitted |
+| `--args "<arg1> ..."` | – | Explicit argument string (keeps `--cmd` intact as the executable path, useful for paths with spaces) |
+| `--cwd <dir>` | Worker CWD | Working directory on the executing worker |
+| `--tags <csv>` / `--tag <t>` | – | Required worker tags (repeatable or comma-separated, e.g. `--tags cuda,mlx`) |
+| `--gpu` | `false` | Set `requirements.requireNativeGpu: true` to target workers with detected native GPU backends |
+| `--timeout <sec>` | `300` (for `--wait`) | Command and task timeout in seconds (`timeoutMs = round(sec * 1000)`, task timeout capped at `86400s`), plus `--wait` deadline |
+| `--name <name>` | `train:<basename>` | Custom job display name |
+| `--wait` | `false` | Block until terminal status, print `lastMetrics` / `stdoutTail` / `stderrTail`, and exit with the remote command's exit code |
+| `--poll <ms>` | `1000` | Poll interval in milliseconds when `--wait` is set (`>= 10`) |
+| `--json` | `false` | Emit structured JSON output |
+
+```bash
+tabgrid train \
+  --cmd python \
+  --args "train.py --epochs 10 --batch-size 64" \
+  --cwd /srv/models/run1 \
+  --tags cuda \
+  --gpu \
+  --timeout 3600 \
+  --name "resnet-finetune" \
+  --wait \
+  --json
 ```
 
 ---
@@ -295,7 +338,7 @@ tabgrid prune --older-than 7d --json
 
 ### `nodes`
 
-List all registered/connected worker nodes, reported capabilities, live telemetry (`RTT`, `RATE` in tasks/min with active/max lanes), and current `GOAL` progress/stage.
+List all registered/connected worker nodes, worker versions (`VERSION` column from `capabilities.workerVersion`), reported capabilities, live telemetry (`RTT`, `RATE` in tasks/min with active/max lanes), and current `GOAL` progress/stage.
 
 ```bash
 tabgrid nodes

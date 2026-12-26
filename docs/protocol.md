@@ -14,6 +14,8 @@ Authorization: Bearer <secret>
 
 For browser `EventSource` clients on `GET /api/events`, the token may alternatively be supplied via the `?token=<secret>` query parameter. Token verification hashes both the provided and expected secrets with **SHA-256** before `crypto.timingSafeEqual` so the expected token length is not leaked via timing. Missing or mismatched bearer tokens return `401 Unauthorized` with `{ "error": "Unauthorized" }`. Liveness probes (`GET /api/health`, `GET /api/version`) remain accessible for container and reverse-proxy health checks.
 
+When connecting through Cloudflare Access, CLI workers and `/join.*` wrappers also forward `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers from `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`.
+
 - **Security Headers:** All `/api/*` routes (including `/api/events` SSE) and `/join.*` endpoints (`/join.mjs`, `/join.sh`, `/join.ps1`) set `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`.
 
 - **Lease Security:** Public responses (`GET /api/snapshot`, `GET /api/workers`, `GET /api/jobs/:id`, and SSE events) strip internal `leaseToken` and `activeLeaseToken` fields. Only `POST /api/workers/:id/claim` returns a `leaseToken` to the claiming worker.
@@ -78,13 +80,13 @@ Returns a full sanitized `ClusterSnapshot` (`timestamp`, `buildVersion`, optiona
 - **Response `200`:** `ClusterSnapshot`
 
 ### `GET /api/metrics`
-Returns historical cluster execution metrics, per-device leaderboard, executor breakdown, timeline buckets, and recent execution ledger.
+Returns historical cluster execution metrics, per-device leaderboard, executor breakdown, timeline buckets, recent execution ledger, and UI/worker boot-failure summary.
 
 - **Query parameters (all optional):**
   - `since` (epoch ms), `until` (epoch ms)
   - `workerId` (string), `jobId` (string)
   - `bucketMs` (number > 0), `limit` (integer >= 0)
-- **Response `200`:** `MetricsSnapshot` (`generatedAt`, `summary`, `devices`, `executors`, `timeline`, `recent`).
+- **Response `200`:** `MetricsSnapshot` (`generatedAt`, `since?`, `until?`, `summary`, `devices`, `executors`, `timeline`, `recent`, `bootFailures?: { count, lastFailureAt?, lastBuildVersion? }`). `bootFailures` aggregates `diagnostic_events` with `category = 'boot_failure'` within the requested `[since, until]` window.
 
 ### `POST /api/diagnostics`
 Record a structured diagnostic or error event from a browser UI, engine, executor, or CLI runner.
@@ -150,10 +152,21 @@ Register a new worker or re-register an existing worker ID with its `DeviceCapab
     "diskAvailableBytes": 48318382080,
     "cpuGflops": 18.4,
     "gpuGflops": 3120.5,
+    "nativeGpuBackends": ["metal", "mps", "mlx"],
+    "mlFrameworks": ["pytorch", "pytorch-mps", "mlx"],
+    "unifiedMemoryMb": 32768,
+    "commandExec": false,
+    "workerVersion": "cli-a1b2c3d4",
     "tags": ["gpu-eval"]
   }
 }
 ```
+  - Optional native/runtime `DeviceCapabilities` fields:
+    - `nativeGpuBackends?: ("cuda" | "metal" | "mps" | "mlx" | "rocm" | "directml")[]`
+    - `mlFrameworks?: ("pytorch" | "pytorch-cuda" | "pytorch-mps" | "mlx" | "onnxruntime")[]`
+    - `unifiedMemoryMb?: number` (non-negative finite integer/number in MiB)
+    - `commandExec?: boolean` (`true` only when CLI worker opts in via `--allow-trusted-commands`)
+    - `workerVersion?: string` (`<= 64` chars, e.g. `"cli-a1b2c3d4"`)
 - **Response `200`:** `WorkerRecord` (sanitized). Emits SSE `worker.registered`.
 - **Errors:** `400` on invalid capabilities.
 
@@ -384,6 +397,26 @@ Create a new job and enqueue all of its tasks atomically.
 - **Response `201`:** `{ "job": JobRecord, "tasks": TaskRecord[] }`
 - **Errors:** `400` on invalid `JobSpec`.
 - **SSE emitted:** `job.created`.
+
+#### `ExecutorKind`, `TaskRequirements`, & `command` Executor Schemas
+
+- **`ExecutorKind`:** `"js-module" | "wasm-kernel" | "webgpu-compute" | "onnx-runtime" | "builtin-demo" | "command"`
+- **`TaskRequirements`:** `webgpu?`, `shaderF16?`, `wasmSimd?`, `npu?`, `requireCommand?: boolean`, `requireNativeGpu?: boolean`, `minCores?`, `minMemoryGb?`, `minBufferBytes?`, `minDiskBytes?`, `minCpuGflops?`, `minGpuGflops?`, `tags?`
+- **`CommandTaskPayload` (`executor: "command"`):**
+```json
+{
+  "command": "python",
+  "args": ["train.py", "--epochs", "10"],
+  "cwd": "/workspace/run1",
+  "env": { "WANDB_MODE": "offline" },
+  "timeoutMs": 3600000,
+  "metricPattern": "loss=(?<loss>[0-9.]+)",
+  "verifyOutputs": ["checkpoints/final.pt"],
+  "requestedBackend": "cuda"
+}
+```
+- **`CommandExecutionResult` / `CommandProvenance`:** Returned in `task.result` for completed `command` tasks (`{ exitCode, stdoutTail, stderrTail, durationMs, lastMetrics, provenance }`), where `provenance` contains:
+  `command`, `args`, `cwd`, `hostname`, `platform`, `arch`, `exitCode`, `signal`, `timedOut`, `aborted`, `durationMs`, `stdoutSha256`, `stderrSha256`, `gpuBackends`, `gpuRenderer`, `requestedBackend`, `gitCommit`, `gitDirty`, and `outputFileHashes` (`Array<{ path, resolvedPath, sha256, sizeBytes }>`).
 
 ### `GET /api/jobs/:id`
 Inspect a single job and all of its tasks.

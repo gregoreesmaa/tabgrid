@@ -39,8 +39,8 @@ services:
     environment:
       TABGRID_AUTH_TOKEN: "${TABGRID_AUTH_TOKEN}"
       TABGRID_HTTPS_PORT: "8443"
-      TABGRID_TLS_CERT: "/certs/lan.pem"
-      TABGRID_TLS_KEY: "/certs/lan-key.pem"
+      TABGRID_TLS_CERT: "/certs/cert.pem"
+      TABGRID_TLS_KEY: "/certs/key.pem"
     volumes:
       - tabgrid_data:/data
       - ./certs:/certs:ro
@@ -87,7 +87,7 @@ Replace `coordinator.local` and `192.0.2.10` with your host's actual mDNS name a
 
 ```bash
 mkdir -p certs
-mkcert -cert-file certs/lan.pem -key-file certs/lan-key.pem \
+mkcert -cert-file certs/cert.pem -key-file certs/key.pem \
   localhost 127.0.0.1 ::1 coordinator.local 192.0.2.10
 ```
 
@@ -104,7 +104,7 @@ Find the root CA file with `mkcert -CAROOT` (`rootCA.pem`):
 ```bash
 node packages/coordinator/dist/cli.js serve \
   --host 0.0.0.0 --port 8765 \
-  --tls-cert ./certs/lan.pem --tls-key ./certs/lan-key.pem --https-port 8443 \
+  --tls-cert ./certs/cert.pem --tls-key ./certs/key.pem --https-port 8443 \
   --assets ./assets --db ./tabgrid.db
 ```
 
@@ -140,8 +140,8 @@ server {
     listen 443 ssl http2;
     server_name tabgrid.example.internal;
 
-    ssl_certificate     /etc/nginx/certs/lan.pem;
-    ssl_certificate_key /etc/nginx/certs/lan-key.pem;
+    ssl_certificate     /etc/nginx/certs/cert.pem;
+    ssl_certificate_key /etc/nginx/certs/key.pem;
 
     # Allow larger job specs / task results (matches default 16 MiB limit)
     client_max_body_size 16m;
@@ -184,6 +184,16 @@ tailscale serve --bg http://127.0.0.1:8765
 ```
 
 Every device on your tailnet can open `https://<machine>.<tailnet>.ts.net/` with full WebGPU, OPFS, and Wake Lock support.
+
+### Cloudflare Access (Service Tokens for CLI Workers)
+
+If you place TabGrid behind Cloudflare Zero Trust Access, create a Service Token and export `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` on headless worker hosts. `/join.sh`, `/join.ps1`, `tabgrid join`, and CLI diagnostics automatically attach `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers on same-origin requests:
+
+```bash
+export CF_ACCESS_CLIENT_ID="your-access-client-id"
+export CF_ACCESS_CLIENT_SECRET="your-access-client-secret"
+curl -fsSL https://tabgrid.example.com/join.sh | sh
+```
 
 ---
 

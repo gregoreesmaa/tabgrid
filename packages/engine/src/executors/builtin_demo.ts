@@ -1,3 +1,4 @@
+import { isBrowserPaintEnvironment, yieldToPaint } from '../paint_yield.js';
 import {
   bytesToBase64,
   clampProgress,
@@ -49,10 +50,27 @@ const DEFAULT_STORAGE = 0x0080;
 const DEFAULT_UNIFORM = 0x0040;
 const MAX_PRIME_SIEVE_END = 50_000_000;
 const MAX_PRIME_SIEVE_CHUNK_SIZE = 5_000_000;
-const MAX_MATMUL_SIZE = 4096;
+const MAX_MATMUL_SIZE = 1024;
 const MAX_MANDELBROT_DIM = 4096;
 const MAX_MANDELBROT_PIXELS = 4096 * 4096;
-const MAX_MANDELBROT_ITER = 100_000;
+const MAX_MANDELBROT_ITER = 20_000;
+const DEMO_YIELD_STRIDE = 16;
+const DEMO_YIELD_INTERVAL_MS = 10;
+
+async function yieldDemoLoop(signal: AbortSignal, lastYieldMs: number): Promise<number> {
+  await yieldToPaint(signal);
+  const elapsed = nowMs() - lastYieldMs;
+  if (!isBrowserPaintEnvironment() && !signal.aborted && elapsed >= DEMO_YIELD_INTERVAL_MS) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 0);
+      if (typeof (timer as { unref?: () => void }).unref === 'function') {
+        (timer as { unref: () => void }).unref();
+      }
+    });
+    return nowMs();
+  }
+  return isBrowserPaintEnvironment() ? nowMs() : lastYieldMs;
+}
 
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
@@ -649,6 +667,7 @@ async function runMatmul(
   ctx.reportProgress(clampProgress(0.15), 'Running matmul on CPU');
   const rowOut = new Float32Array(size);
   const startMs = nowMs();
+  let lastYieldMs = startMs;
   const reportEvery = Math.max(1, Math.floor(size / 20));
 
   for (let i = startRow; i < size; i += 1) {
@@ -699,6 +718,15 @@ async function runMatmul(
         },
       );
     }
+
+    if (
+      rowDone < size &&
+      ((rowDone - startRow) % DEMO_YIELD_STRIDE === 0 ||
+        nowMs() - lastYieldMs >= DEMO_YIELD_INTERVAL_MS)
+    ) {
+      lastYieldMs = await yieldDemoLoop(ctx.signal, lastYieldMs);
+      throwIfAborted(ctx.signal);
+    }
   }
 
   const remainingRows = Math.max(0, size - startRow);
@@ -726,10 +754,10 @@ function colorForIteration(iter: number, maxIter: number): [number, number, numb
   return [r, g, b];
 }
 
-function runMandelbrotTile(
+async function runMandelbrotTile(
   payload: Record<string, unknown>,
   ctx: ExecutorContext,
-): MandelbrotTileResult {
+): Promise<MandelbrotTileResult> {
   const width = payload.width === undefined ? 64 : Number(payload.width);
   const height = payload.height === undefined ? 64 : Number(payload.height);
   const tileX = payload.tileX === undefined ? 0 : Number(payload.tileX);
@@ -806,12 +834,16 @@ function runMandelbrotTile(
   const binCount = maxIter <= 1024 ? maxIter + 1 : 256;
   const histogram = new Array<number>(binCount).fill(0);
   const reportEvery = Math.max(1, Math.floor(height / 16));
+  let lastYieldMs = nowMs();
 
   for (let py = 0; py < height; py += 1) {
     throwIfAborted(ctx.signal);
     const cy = yMin + (yOffset + py + 0.5) * dy;
 
     for (let px = 0; px < width; px += 1) {
+      if ((px & 255) === 0 && ctx.signal.aborted) {
+        throwIfAborted(ctx.signal);
+      }
       const cx = xMin + (xOffset + px + 0.5) * dx;
       let zx = 0;
       let zy = 0;
@@ -838,8 +870,8 @@ function runMandelbrotTile(
       rgba[outIdx + 3] = 255;
     }
 
-    if ((py + 1) % reportEvery === 0 || py + 1 === height) {
-      const rowDone = py + 1;
+    const rowDone = py + 1;
+    if (rowDone % reportEvery === 0 || rowDone === height) {
       const progress = clampProgress(rowDone / height);
       const message = `Rendered tile (${tileX},${tileY}) row ${rowDone}/${height}`;
       ctx.reportProgress(progress, message);
@@ -851,6 +883,15 @@ function runMandelbrotTile(
         progress,
         message,
       });
+    }
+
+    if (
+      rowDone < height &&
+      (rowDone % DEMO_YIELD_STRIDE === 0 ||
+        nowMs() - lastYieldMs >= DEMO_YIELD_INTERVAL_MS)
+    ) {
+      lastYieldMs = await yieldDemoLoop(ctx.signal, lastYieldMs);
+      throwIfAborted(ctx.signal);
     }
   }
 

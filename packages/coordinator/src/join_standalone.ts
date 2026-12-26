@@ -37,7 +37,8 @@ Options:
   --no-benchmark                   Skip startup CPU/GPU GFLOPS micro-benchmark
   --allow-remote-js-modules        Allow loading js-module entrypoints from non-coordinator origins
   --allow-trusted-commands         Opt in to executing trusted native 'command' tasks (env TABGRID_ALLOW_TRUSTED_COMMANDS=1)
-  --allowed-command-prefixes <p>   Optional comma-separated basename allowlist for 'command' tasks
+  --allow-cmd <p>                  Optional comma-separated basename allowlist for 'command' tasks
+  --allowed-command-prefixes <p>   Alias for --allow-cmd
   --insecure                       Disable TLS certificate verification for self-signed HTTPS
   --json                           Emit NDJSON lifecycle and activity events
   -h, --help                       Show this help message
@@ -143,6 +144,7 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
         }
         break;
       }
+      case 'allow-cmd':
       case 'allowed-command-prefix':
       case 'allowed-command-prefixes': {
         const [value, nextIdx] = takeValue(key, explicit, i);
@@ -150,7 +152,7 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
         hasAllowedCommandPrefixes = true;
         for (const part of value.split(',')) {
           const trimmed = part.trim();
-          if (trimmed.length > 0) {
+          if (trimmed.length > 0 && !allowedCommandPrefixesList.includes(trimmed)) {
             allowedCommandPrefixesList.push(trimmed);
           }
         }
@@ -385,6 +387,7 @@ async function main(): Promise<void> {
             '--no-benchmark',
             '--allow-remote-js-modules',
             '--allow-trusted-commands',
+            '--allow-cmd',
             '--allowed-command-prefixes',
             '--insecure',
             '--json',

@@ -38,7 +38,7 @@ capability routing, WebAssembly portability, and resumable checkpointing.
    ```bash
    node packages/coordinator/dist/cli.js serve --assets ./assets --db ./tabgrid.db
    ```
-4. **Subscribe a worker** – open `http://127.0.0.1:8765/` in a browser and click **Subscribe** (required for `webgpu-vector-add`), or join a headless terminal worker:
+4. **Subscribe a worker** – open `http://127.0.0.1:8765/` in a browser and click **Subscribe to Tasks** (required for `webgpu-vector-add`), or join a headless terminal worker:
    ```bash
    node packages/coordinator/dist/cli.js join --url http://127.0.0.1:8765 --name local-cli
    ```

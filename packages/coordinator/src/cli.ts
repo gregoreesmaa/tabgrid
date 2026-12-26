@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, realpathSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -82,7 +83,9 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'no-benchmark',
     'allow-remote-js-modules',
     'allow-trusted-commands',
-    'allow-cmd'
+    'allow-cmd',
+    'allowed-command-prefixes',
+    'allowed-command-prefix'
   ]),
   subscribe: new Set([
     'name',
@@ -92,7 +95,9 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'no-benchmark',
     'allow-remote-js-modules',
     'allow-trusted-commands',
-    'allow-cmd'
+    'allow-cmd',
+    'allowed-command-prefixes',
+    'allowed-command-prefix'
   ]),
   nodes: new Set([]),
   telemetry: new Set(['since', 'limit']),
@@ -195,7 +200,13 @@ function readPackageVersion(): string {
   return cachedPackageVersion;
 }
 
-const REPEATABLE_FLAGS = new Set(['tag', 'tags', 'allow-cmd']);
+const REPEATABLE_FLAGS = new Set([
+  'tag',
+  'tags',
+  'allow-cmd',
+  'allowed-command-prefixes',
+  'allowed-command-prefix'
+]);
 
 /**
  * Parses CLI arguments into command, positional arguments, and flags.
@@ -1168,7 +1179,7 @@ Commands:
                      [--url http://127.0.0.1:8765] [--auth-token <token>] [--name <host>]
                      [--concurrency 1] [--gpu-concurrency <n>] [--tag <t>]
                      [--no-benchmark] [--allow-remote-js-modules]
-                     [--allow-trusted-commands] [--allow-cmd <csv>] [--insecure] [--json]
+                     [--allow-trusted-commands] [--allow-cmd <csv>] [--allowed-command-prefixes <csv>] [--insecure] [--json]
   nodes              List connected/registered worker nodes and capabilities
   telemetry <id>     Show recent runner performance & goal telemetry for a worker
                      [--since 1h|24h|7d|<ms>] [--limit 50] [--json]
@@ -1698,12 +1709,42 @@ export async function runCli(
           throw err;
         }
         const httpsUrl = coord.httpsUrl;
+        const isWildcardBind = host === '0.0.0.0' || host === '::' || host === '[::]';
+        const lanIpv4Addresses: string[] = [];
+        if (isWildcardBind) {
+          const seenIps = new Set<string>();
+          for (const entries of Object.values(os.networkInterfaces())) {
+            if (!entries) {
+              continue;
+            }
+            for (const entry of entries) {
+              if (
+                (entry.family === 'IPv4' || (entry.family as unknown) === 4) &&
+                !entry.internal &&
+                entry.address &&
+                !seenIps.has(entry.address)
+              ) {
+                seenIps.add(entry.address);
+                lanIpv4Addresses.push(entry.address);
+              }
+            }
+          }
+        }
+        const boundHttpPort = new URL(url).port;
+        const lanUrls = lanIpv4Addresses.map((ip) => `http://${ip}:${boundHttpPort}`);
+        const boundHttpsPort = httpsUrl ? new URL(httpsUrl).port : undefined;
+        const lanHttpsUrls =
+          boundHttpsPort !== undefined
+            ? lanIpv4Addresses.map((ip) => `https://${ip}:${boundHttpsPort}`)
+            : [];
         if (jsonMode) {
           io.stdout(
             JSON.stringify({
               ok: true,
               url,
               ...(httpsUrl ? { httpsUrl } : {}),
+              ...(lanUrls.length > 0 ? { lanUrls } : {}),
+              ...(lanHttpsUrls.length > 0 ? { lanHttpsUrls } : {}),
               host,
               port,
               ...(httpsUrl && httpsPortFlag !== undefined ? { httpsPort: httpsPortFlag } : {}),
@@ -1716,8 +1757,14 @@ export async function runCli(
           io.stdout(
             `TabGrid coordinator listening on ${url} and ${httpsUrl} (db: ${path.resolve(dbPath)})`
           );
+          if (lanUrls.length > 0) {
+            io.stdout(`LAN URLs: ${[...lanUrls, ...lanHttpsUrls].join(', ')}`);
+          }
         } else {
           io.stdout(`TabGrid coordinator listening on ${url} (db: ${path.resolve(dbPath)})`);
+          if (lanUrls.length > 0) {
+            io.stdout(`LAN URLs: ${lanUrls.join(', ')}`);
+          }
         }
 
         await new Promise<void>((resolve) => {
@@ -1772,7 +1819,21 @@ export async function runCli(
           parsed.flags['allow-trusted-commands'] !== undefined
             ? getBoolFlag(parsed.flags, 'allow-trusted-commands')
             : rawEnvAllowTrusted === '1' || rawEnvAllowTrusted === 'true';
-        const allowedCommandPrefixes = getCsvFlag(parsed.flags, 'allow-cmd');
+        const rawEnvPrefixes = env.TABGRID_ALLOWED_COMMAND_PREFIXES?.trim();
+        const envCommandPrefixes = rawEnvPrefixes
+          ? rawEnvPrefixes.split(',').map((s) => s.trim()).filter((s) => s.length > 0)
+          : [];
+        const hasExplicitCommandPrefixes =
+          parsed.flags['allow-cmd'] !== undefined ||
+          parsed.flags['allowed-command-prefixes'] !== undefined ||
+          parsed.flags['allowed-command-prefix'] !== undefined ||
+          Boolean(rawEnvPrefixes);
+        const allowedCommandPrefixes = mergeUniqueStrings([
+          ...envCommandPrefixes,
+          ...getCsvFlag(parsed.flags, 'allowed-command-prefixes'),
+          ...getCsvFlag(parsed.flags, 'allowed-command-prefix'),
+          ...getCsvFlag(parsed.flags, 'allow-cmd')
+        ]);
         const workerOpts: TerminalWorkerOptions & {
           allowTrustedCommands?: boolean;
           allowedCommandPrefixes?: string[];
@@ -1786,11 +1847,14 @@ export async function runCli(
           runBenchmark,
           allowRemoteJsModules,
           ...(hasExplicitAllowTrusted ? { allowTrustedCommands } : {}),
-          ...(allowedCommandPrefixes.length > 0 ? { allowedCommandPrefixes } : {}),
+          ...(hasExplicitCommandPrefixes ? { allowedCommandPrefixes } : {}),
           json: jsonMode,
           stdout: io.stdout
         };
         const workerResult: unknown = await runTerminalWorker(workerOpts);
+        if (typeof workerResult === 'number') {
+          return workerResult;
+        }
         if (
           typeof workerResult === 'object' &&
           workerResult !== null &&

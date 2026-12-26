@@ -1209,15 +1209,47 @@ export function createGridStore(options: GridStoreOptions = {}) {
     message: string,
     opts: { title?: string; durationMs?: number } = {}
   ): string {
-    toastSeq += 1;
     const timestamp = Date.now();
+    const defaultDurationMs = level === 'error' ? 6500 : 4500;
+
+    if (level === 'error' || level === 'warn') {
+      const existing = toasts().find(
+        (t) =>
+          t.level === level &&
+          t.message === message &&
+          (t.title ?? undefined) === (opts.title ?? undefined)
+      );
+      if (existing) {
+        const prevTimer = toastTimers.get(existing.id);
+        if (prevTimer !== undefined) {
+          clearTimeout(prevTimer);
+          toastTimers.delete(existing.id);
+        }
+        const durationMs =
+          opts.durationMs !== undefined
+            ? opts.durationMs
+            : existing.durationMs !== undefined
+              ? existing.durationMs
+              : defaultDurationMs;
+        setToasts((prev) =>
+          prev.map((t) =>
+            t.id === existing.id ? { ...t, timestamp, durationMs } : t
+          )
+        );
+        if (durationMs > 0 && !disposed) {
+          const timer = setTimeout(() => {
+            dismissToast(existing.id);
+          }, durationMs);
+          toastTimers.set(existing.id, timer);
+        }
+        return existing.id;
+      }
+    }
+
+    toastSeq += 1;
     const id = `toast-${timestamp}-${toastSeq}`;
     const durationMs =
-      opts.durationMs !== undefined
-        ? opts.durationMs
-        : level === 'error'
-          ? 6500
-          : 4500;
+      opts.durationMs !== undefined ? opts.durationMs : defaultDurationMs;
     const item: ToastItem = {
       id,
       level,
