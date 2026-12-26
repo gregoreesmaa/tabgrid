@@ -4,6 +4,7 @@ interface ParsedJoinArgs {
   url: string;
   name?: string;
   concurrency?: number;
+  gpuConcurrency?: number;
   tags: string[];
   runBenchmark: boolean;
   insecure: boolean;
@@ -25,6 +26,7 @@ Options:
   --url <url>           Coordinator base URL (default: ${DEFAULT_URL})
   --name <name>         Worker display name (default: hostname)
   --concurrency <N>     Maximum concurrent tasks (default: 1)
+  --gpu-concurrency <N> Maximum concurrent GPU tasks (default: 1 when GPU detected)
   --tag <t>             Worker tag (repeatable or comma-separated)
   --no-benchmark        Skip startup CPU/GPU GFLOPS micro-benchmark
   --insecure            Disable TLS certificate verification for self-signed HTTPS
@@ -49,6 +51,7 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
   let url = DEFAULT_URL;
   let name: string | undefined;
   let concurrency: number | undefined;
+  let gpuConcurrency: number | undefined;
   const tags: string[] = [];
   let runBenchmark = true;
   const envInsecure = process.env.TABGRID_INSECURE?.trim().toLowerCase();
@@ -111,6 +114,16 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
         concurrency = parsed;
         break;
       }
+      case 'gpu-concurrency': {
+        const [value, nextIdx] = takeValue(key, explicit, i);
+        i = nextIdx;
+        const parsed = Number(value);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          throw new Error(`--gpu-concurrency must be an integer >= 0 (got "${value}")`);
+        }
+        gpuConcurrency = parsed;
+        break;
+      }
       case 'tag': {
         const [value, nextIdx] = takeValue(key, explicit, i);
         i = nextIdx;
@@ -159,7 +172,7 @@ function parseJoinArgs(argv: string[]): ParsedJoinArgs {
     }
   }
 
-  return { url, name, concurrency, tags, runBenchmark, insecure, json, help };
+  return { url, name, concurrency, gpuConcurrency, tags, runBenchmark, insecure, json, help };
 }
 
 function extractUrlFromArgv(argv: string[]): string {
@@ -262,7 +275,7 @@ async function main(): Promise<void> {
       process.stdout.write(
         JSON.stringify({
           defaultUrl: DEFAULT_URL,
-          flags: ['--url', '--name', '--concurrency', '--tag', '--no-benchmark', '--insecure', '--json', '--help']
+          flags: ['--url', '--name', '--concurrency', '--gpu-concurrency', '--tag', '--no-benchmark', '--insecure', '--json', '--help']
         }) + '\n'
       );
     } else {
@@ -279,6 +292,7 @@ async function main(): Promise<void> {
     url: args.url,
     name: args.name,
     concurrency: args.concurrency,
+    gpuConcurrency: args.gpuConcurrency,
     tags: args.tags,
     runBenchmark: args.runBenchmark,
     json: args.json,

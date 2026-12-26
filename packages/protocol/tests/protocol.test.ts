@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isGpuTask,
   matchesRequirements,
   scoreWorkerFit,
   validateCapabilities,
@@ -1136,5 +1137,24 @@ describe('telemetry and checkpoint protocol types', () => {
         metrics: { ...okMetrics, m64: 64 }
       }).ok
     ).toBe(false);
+  });
+});
+
+describe('isGpuTask', () => {
+  it('identifies webgpu-compute executor, webgpu/shaderF16 requirements, and GPU tags case-insensitively', () => {
+    expect(isGpuTask({ executor: 'webgpu-compute' })).toBe(true);
+    expect(isGpuTask({ executor: 'js-module', requirements: { webgpu: true } })).toBe(true);
+    expect(isGpuTask({ executor: 'js-module', requirements: { shaderF16: true } })).toBe(true);
+    expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['CUDA'] } })).toBe(true);
+    expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['local-gpu'] } })).toBe(true);
+    expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['RTX4080S'] } })).toBe(true);
+    expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['Nvidia'] } })).toBe(true);
+    expect(isGpuTask({ executor: 'js-module', requirements: { tags: ['gpu'] } })).toBe(true);
+  });
+
+  it('returns false for CPU-only tasks without GPU executor, flags, or tags', () => {
+    expect(isGpuTask({ executor: 'js-module' })).toBe(false);
+    expect(isGpuTask({ executor: 'wasm-kernel', requirements: { wasmSimd: true, tags: ['cpu-pool', 'python'] } })).toBe(false);
+    expect(isGpuTask({ executor: 'builtin-demo', requirements: { minCores: 4 } })).toBe(false);
   });
 });

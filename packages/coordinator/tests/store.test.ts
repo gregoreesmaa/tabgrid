@@ -1817,4 +1817,68 @@ describe('GridStore', () => {
       vi.useRealTimers();
     }
   });
+
+  it('skips GPU tasks when claimTask is called with allowGpu: false while still claiming CPU tasks', () => {
+    const store = new GridStore(':memory:', { defaultLeaseMs: 10_000 });
+    try {
+      const worker = store.registerWorker({
+        id: 'w-hybrid',
+        capabilities: makeCaps({
+          webgpu: true,
+          tags: ['telkutaga', 'rtx4080s', 'cuda', 'local-gpu', 'cpu-pool']
+        })
+      });
+
+      store.createJob({
+        name: 'Hybrid GPU+CPU Job',
+        tasks: [
+          {
+            id: 't-gpu-1',
+            executor: 'js-module',
+            payload: { kind: 'train' },
+            requirements: { tags: ['cuda', 'local-gpu'] },
+            priority: 100
+          },
+          {
+            id: 't-gpu-2',
+            executor: 'webgpu-compute',
+            payload: { kind: 'shader' },
+            priority: 90
+          },
+          {
+            id: 't-cpu-1',
+            executor: 'js-module',
+            payload: { kind: 'audit' },
+            requirements: { tags: ['cpu-pool'] },
+            priority: 10
+          }
+        ]
+      });
+
+      // First claim with default allowGpu=true picks highest-priority GPU task.
+      const g1 = store.claimTask(worker.id)!;
+      expect(g1.task.id).toBe('t-gpu-1');
+
+      // Second concurrent claim with allowGpu: false skips t-gpu-2 (and preferredTaskId t-gpu-2) and picks t-cpu-1.
+      const g2 = store.claimTask(worker.id, {
+        allowConcurrent: true,
+        allowGpu: false,
+        preferredTaskId: 't-gpu-2'
+      })!;
+      expect(g2.task.id).toBe('t-cpu-1');
+
+      // Third concurrent claim with allowGpu: false returns null because only t-gpu-2 remains pending.
+      const g3 = store.claimTask(worker.id, {
+        allowConcurrent: true,
+        allowGpu: false
+      });
+      expect(g3).toBeNull();
+
+      // Once allowGpu is true again, t-gpu-2 can be claimed.
+      const g4 = store.claimTask(worker.id, { allowConcurrent: true })!;
+      expect(g4.task.id).toBe('t-gpu-2');
+    } finally {
+      store.close();
+    }
+  });
 });

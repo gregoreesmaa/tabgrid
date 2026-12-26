@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  isGpuTask,
   scoreWorkerFit,
   type AssetRef,
   type BootFailuresSummary,
@@ -1552,10 +1553,11 @@ export class GridStore {
 
   claimTask(
     workerId: string,
-    opts: { allowConcurrent?: boolean; preferredTaskId?: string } = {}
+    opts: { allowConcurrent?: boolean; preferredTaskId?: string; allowGpu?: boolean } = {}
   ): LeaseGrant | null {
     const now = Date.now();
     const events: GridEvent[] = [];
+    const allowGpu = opts.allowGpu !== false;
 
     const grant = this.runInTransaction(() => {
       const workerRow = this.readWorkerRow(workerId);
@@ -1588,7 +1590,10 @@ export class GridStore {
             preferred.requirements_json !== null
               ? (JSON.parse(preferred.requirements_json) as TaskRequirements)
               : undefined;
-          if (scoreWorkerFit(capabilities, requirements, workerTagsSet) >= 0) {
+          if (
+            (allowGpu || !isGpuTask({ executor: preferred.executor, requirements })) &&
+            scoreWorkerFit(capabilities, requirements, workerTagsSet) >= 0
+          ) {
             bestRow = preferred;
           }
         }
@@ -1596,7 +1601,7 @@ export class GridStore {
 
       if (!bestRow) {
         const candidateStmt = this.db.prepare(
-          `SELECT id, priority, requirements_json FROM tasks
+          `SELECT id, priority, executor, requirements_json FROM tasks
            WHERE status = 'pending'
            ORDER BY priority DESC, created_at ASC, seq ASC`
         );
@@ -1609,19 +1614,26 @@ export class GridStore {
         for (const row of candidateStmt.iterate() as IterableIterator<{
           id: string;
           priority: number;
+          executor: ExecutorKind;
           requirements_json: string | null;
         }>) {
           if (matchedPriority !== undefined && row.priority < matchedPriority) {
             break;
           }
-          const cacheKey = row.requirements_json ?? '';
+          const cacheKey = allowGpu
+            ? (row.requirements_json ?? '')
+            : `${row.executor}\0${row.requirements_json ?? ''}`;
           let score = scoreCache.get(cacheKey);
           if (score === undefined) {
             const requirements =
               row.requirements_json !== null
                 ? (JSON.parse(row.requirements_json) as TaskRequirements)
                 : undefined;
-            score = scoreWorkerFit(capabilities, requirements, workerTagsSet);
+            if (!allowGpu && isGpuTask({ executor: row.executor, requirements })) {
+              score = -1;
+            } else {
+              score = scoreWorkerFit(capabilities, requirements, workerTagsSet);
+            }
             scoreCache.set(cacheKey, score);
           }
           if (score >= 0) {

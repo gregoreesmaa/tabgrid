@@ -1166,6 +1166,7 @@ export function createCoordinatorServer(
         }
         const body = await readJsonBody(req, maxBodyBytes);
         const allowConcurrent = isRecord(body) && body.allowConcurrent === true;
+        const allowGpu = isRecord(body) && body.allowGpu === false ? false : true;
         const preferredTaskId =
           isRecord(body) &&
           typeof body.preferredTaskId === 'string' &&
@@ -1174,6 +1175,7 @@ export function createCoordinatorServer(
             : undefined;
         const lease = store.claimTask(workerId, {
           allowConcurrent,
+          allowGpu,
           ...(preferredTaskId !== undefined ? { preferredTaskId } : {})
         });
         if (!lease) {

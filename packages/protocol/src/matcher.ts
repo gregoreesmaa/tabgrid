@@ -1,11 +1,48 @@
 import type {
   DeviceCapabilities,
+  ExecutorKind,
   RequirementMatchResult,
   TaskRequirements
 } from './types.js';
 
+const GPU_REQUIREMENT_TAGS = new Set([
+  'cuda',
+  'local-gpu',
+  'rtx4080s',
+  'nvidia',
+  'gpu'
+]);
+
 function normalizeTag(tag: string): string {
   return tag.trim().toLowerCase();
+}
+
+/**
+ * Returns true when a task targets a GPU executor or declares GPU-specific
+ * requirements or tags (case-insensitive).
+ */
+export function isGpuTask(task: {
+  executor?: ExecutorKind;
+  requirements?: TaskRequirements;
+}): boolean {
+  if (task.executor === 'webgpu-compute') {
+    return true;
+  }
+  const req = task.requirements;
+  if (!req) {
+    return false;
+  }
+  if (req.webgpu === true || req.shaderF16 === true) {
+    return true;
+  }
+  if (req.tags && req.tags.length > 0) {
+    for (const tag of req.tags) {
+      if (GPU_REQUIREMENT_TAGS.has(normalizeTag(tag))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**

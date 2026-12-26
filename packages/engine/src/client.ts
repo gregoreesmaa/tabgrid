@@ -45,6 +45,7 @@ export interface HeartbeatResponse {
 export interface ClaimTaskOptions {
   allowConcurrent?: boolean;
   preferredTaskId?: string;
+  allowGpu?: boolean;
 }
 
 export interface HealthPingResponse {
@@ -281,6 +282,9 @@ export class GridClient {
     }
     if (opts?.preferredTaskId !== undefined) {
       wireBody.preferredTaskId = opts.preferredTaskId;
+    }
+    if (opts?.allowGpu !== undefined) {
+      wireBody.allowGpu = opts.allowGpu;
     }
 
     const res = await this.rawFetch(

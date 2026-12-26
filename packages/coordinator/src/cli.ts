@@ -793,7 +793,8 @@ Commands:
   join               Subscribe this terminal machine as a worker node
                      (alias: subscribe)
                      [--url http://127.0.0.1:8765] [--name <host>]
-                     [--concurrency 1] [--tag <t>] [--no-benchmark] [--insecure] [--json]
+                     [--concurrency 1] [--gpu-concurrency <n>] [--tag <t>]
+                     [--no-benchmark] [--insecure] [--json]
   nodes              List connected/registered worker nodes and capabilities
   telemetry <id>     Show recent runner performance & goal telemetry for a worker
                      [--since 1h|24h|7d|<ms>] [--limit 50] [--json]
@@ -1137,12 +1138,20 @@ export async function runCli(
         ) {
           throw new Error('--concurrency must be an integer >= 1');
         }
+        const gpuConcurrency = getNumberFlag(parsed.flags, 'gpu-concurrency');
+        if (
+          gpuConcurrency !== undefined &&
+          (!Number.isInteger(gpuConcurrency) || gpuConcurrency < 0)
+        ) {
+          throw new Error('--gpu-concurrency must be an integer >= 0');
+        }
         const tags = getTagsFlag(parsed.flags);
         const runBenchmark = !getBoolFlag(parsed.flags, 'no-benchmark');
         await runTerminalWorker({
           url: baseUrl,
           name,
           concurrency,
+          gpuConcurrency,
           tags: tags.length > 0 ? tags : undefined,
           runBenchmark,
           json: jsonMode,

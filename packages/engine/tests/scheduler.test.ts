@@ -2805,4 +2805,95 @@ describe('GridClient new resilience endpoints', () => {
     expect(broadcastRes.ok).toBe(true);
     expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({});
   });
+
+  it('serializes GPU tasks when gpuConcurrency is 1 while running CPU tasks concurrently', async () => {
+    const gpu1 = makeTask({
+      id: 't-gpu-1',
+      key: 'gpu-1',
+      executor: 'js-module',
+      requirements: { tags: ['cuda', 'local-gpu'] }
+    });
+    const gpu2 = makeTask({
+      id: 't-gpu-2',
+      key: 'gpu-2',
+      executor: 'js-module',
+      requirements: { tags: ['rtx4080s'] }
+    });
+    const cpu1 = makeTask({
+      id: 't-cpu-1',
+      key: 'cpu-1',
+      executor: 'js-module',
+      requirements: { tags: ['cpu-pool'] }
+    });
+
+    const queue: TaskRecord[] = [gpu1, gpu2, cpu1];
+    const deferredById = new Map<string, ReturnType<typeof createDeferred<string>>>([
+      ['t-gpu-1', createDeferred<string>()],
+      ['t-gpu-2', createDeferred<string>()],
+      ['t-cpu-1', createDeferred<string>()]
+    ]);
+    const started: string[] = [];
+
+    const mock = createMockClient([]);
+    mock.claimTask.mockImplementation(async (_workerId, opts) => {
+      const allowGpu = opts?.allowGpu !== false;
+      const idx = queue.findIndex((t) => {
+        const isGpu =
+          t.executor === 'webgpu-compute' ||
+          t.requirements?.webgpu === true ||
+          (t.requirements?.tags ?? []).some((tag) =>
+            ['cuda', 'local-gpu', 'rtx4080s', 'nvidia', 'gpu'].includes(tag.toLowerCase())
+          );
+        return allowGpu || !isGpu;
+      });
+      if (idx === -1) {
+        return null;
+      }
+      const [task] = queue.splice(idx, 1);
+      return makeLease(task!, `tok-${task!.id}`);
+    });
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      maxConcurrency: 3,
+      gpuConcurrency: 1,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities({ tags: ['cuda', 'local-gpu', 'rtx4080s', 'cpu-pool'] }),
+      registry: new ExecutorRegistry().register({
+        kind: 'js-module',
+        execute: async (ctx) => {
+          started.push(ctx.task.id);
+          return deferredById.get(ctx.task.id)!.promise;
+        }
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks();
+
+    // gpu1 and cpu1 should be running concurrently, while gpu2 remains queued!
+    expect(started).toEqual(['t-gpu-1', 't-cpu-1']);
+    expect(node.getSnapshot().gpuActiveCount).toBe(1);
+    expect(node.getSnapshot().cpuActiveCount).toBe(1);
+    expect(queue.map((t) => t.id)).toEqual(['t-gpu-2']);
+    expect(mock.claimTask).toHaveBeenCalledWith(
+      'w-1',
+      expect.objectContaining({ allowConcurrent: true, allowGpu: false })
+    );
+
+    // Completing gpu1 frees the GPU lane and immediately pulls gpu2!
+    deferredById.get('t-gpu-1')!.resolve('gpu1-done');
+    await flushMicrotasks();
+
+    expect(started).toEqual(['t-gpu-1', 't-cpu-1', 't-gpu-2']);
+    expect(node.getSnapshot().gpuActiveCount).toBe(1);
+    expect(node.getSnapshot().cpuActiveCount).toBe(1);
+
+    deferredById.get('t-cpu-1')!.resolve('cpu1-done');
+    deferredById.get('t-gpu-2')!.resolve('gpu2-done');
+    await flushMicrotasks();
+
+    expect(node.getActiveTasks()).toHaveLength(0);
+    await node.stopNow();
+  });
 });

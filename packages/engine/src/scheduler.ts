@@ -1,13 +1,14 @@
-import type {
-  AssetRef,
-  DeviceCapabilities,
-  GridEvent,
-  LeaseGrant,
-  RunnerPerformanceTelemetry,
-  TaskCheckpointSubmission,
-  TaskGoalTelemetry,
-  TaskRecord,
-  WorkerRecord
+import {
+  isGpuTask,
+  type AssetRef,
+  type DeviceCapabilities,
+  type GridEvent,
+  type LeaseGrant,
+  type RunnerPerformanceTelemetry,
+  type TaskCheckpointSubmission,
+  type TaskGoalTelemetry,
+  type TaskRecord,
+  type WorkerRecord
 } from '@tabgrid/protocol';
 import { probeCapabilities } from './capabilities.js';
 import {
@@ -99,6 +100,7 @@ export interface VolunteerNodeOptions {
   workerName?: string;
   tags?: string[];
   maxConcurrency?: number;
+  gpuConcurrency?: number;
   useWakeLock?: boolean;
   externalEvents?: boolean;
   heartbeatIntervalMs?: number;
@@ -183,14 +185,6 @@ function normalizeTags(tags: string[]): string[] {
   return result;
 }
 
-function isGpuTask(task: TaskRecord): boolean {
-  return (
-    task.executor === 'webgpu-compute' ||
-    task.requirements?.webgpu === true ||
-    task.requirements?.shaderF16 === true
-  );
-}
-
 function isNonRetryableError(err: unknown): boolean {
   if (typeof err === 'object' && err !== null && 'retryable' in err) {
     return (err as { retryable?: unknown }).retryable === false;
@@ -257,6 +251,7 @@ export class VolunteerNode {
   private initialTags: string[];
   private customTags: string[] | null = null;
   private maxConcurrency: number;
+  private gpuConcurrency: number;
   private sseConnected = false;
   private lastError: string | null = null;
   private lastGoal: TaskGoalTelemetry | undefined;
@@ -328,6 +323,10 @@ export class VolunteerNode {
     this.workerName = opts.workerName;
     this.initialTags = normalizeTags(opts.tags ?? []);
     this.maxConcurrency = Math.max(1, Math.floor(opts.maxConcurrency ?? 1));
+    this.gpuConcurrency =
+      opts.gpuConcurrency !== undefined && Number.isFinite(opts.gpuConcurrency)
+        ? Math.max(0, Math.floor(opts.gpuConcurrency))
+        : Number.POSITIVE_INFINITY;
     this.useWakeLock = opts.useWakeLock ?? true;
     this.externalEvents = opts.externalEvents ?? false;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
@@ -377,6 +376,10 @@ export class VolunteerNode {
 
   getMaxConcurrency(): number {
     return this.maxConcurrency;
+  }
+
+  getGpuConcurrency(): number {
+    return this.gpuConcurrency;
   }
 
   getTags(): string[] {
@@ -676,6 +679,30 @@ export class VolunteerNode {
     if (this.state === 'running' && this.activeLanes.size < this.maxConcurrency) {
       this.schedulePump(0);
     }
+  }
+
+  setGpuConcurrency(n: number | undefined): void {
+    const next =
+      n !== undefined && Number.isFinite(n)
+        ? Math.max(0, Math.floor(n))
+        : Number.POSITIVE_INFINITY;
+    if (next === this.gpuConcurrency) {
+      return;
+    }
+    this.gpuConcurrency = next;
+    if (this.state === 'running' && this.activeLanes.size < this.maxConcurrency) {
+      this.schedulePump(0);
+    }
+  }
+
+  private getActiveGpuCount(): number {
+    let count = 0;
+    for (const lane of this.activeLanes.values()) {
+      if (lane.isGpu) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   setTags(tags: string[]): void {
@@ -1454,9 +1481,13 @@ export class VolunteerNode {
         if (this.activeLanes.size > 0) {
           claimOpts.allowConcurrent = true;
         }
+        if (this.getActiveGpuCount() >= this.gpuConcurrency) {
+          claimOpts.allowGpu = false;
+        }
         const hasClaimOpts =
           claimOpts.preferredTaskId !== undefined ||
-          claimOpts.allowConcurrent !== undefined;
+          claimOpts.allowConcurrent !== undefined ||
+          claimOpts.allowGpu !== undefined;
 
         try {
           grant = hasClaimOpts

@@ -335,6 +335,7 @@ export interface TerminalWorkerOptions {
   url: string;
   name?: string;
   concurrency?: number;
+  gpuConcurrency?: number;
   tags?: string[];
   runBenchmark?: boolean;
   json?: boolean;
@@ -589,9 +590,14 @@ export function formatCapabilityBanner(opts: {
   workerId: string;
   workerName: string;
   concurrency: number;
+  gpuConcurrency?: number;
   caps: DeviceCapabilities;
 }): string {
-  const { url, workerId, workerName, concurrency, caps } = opts;
+  const { url, workerId, workerName, concurrency, gpuConcurrency, caps } = opts;
+  const gpuConcurrencySuffix =
+    gpuConcurrency !== undefined && Number.isFinite(gpuConcurrency)
+      ? ` (gpu: ${gpuConcurrency})`
+      : '';
   const disk = `${formatBytesHuman(caps.diskAvailableBytes)} free / ${formatBytesHuman(caps.diskQuotaBytes)} total`;
   const cpuPerf =
     caps.cpuGflops && caps.cpuGflops > 0
@@ -617,7 +623,7 @@ export function formatCapabilityBanner(opts: {
     `  GPU / NPU   : ${gpuDesc} | npu=${npuDesc}`,
     `  Disk        : ${disk}`,
     `  Features    : wasmSimd=${caps.wasmSimd} webgpu=${caps.webgpu} shaderF16=${caps.shaderF16} npu=${Boolean(caps.npu)} opfs=false wakeLock=false`,
-    `  Concurrency : ${concurrency}`,
+    `  Concurrency : ${concurrency}${gpuConcurrencySuffix}`,
     `  Tags        : ${tagsLabel}`,
     'Listening for tasks. Press Ctrl+C to drain and stop.'
   ].join('\n');
@@ -1152,6 +1158,10 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
   const normalizedUrl = opts.url.trim().replace(/\/+$/, '');
   const workerName = opts.name?.trim() || os.hostname();
   const concurrency = Math.max(1, Math.floor(opts.concurrency ?? 1));
+  const explicitGpuConcurrency =
+    opts.gpuConcurrency !== undefined && Number.isFinite(opts.gpuConcurrency)
+      ? Math.max(0, Math.floor(opts.gpuConcurrency))
+      : undefined;
 
   if (opts.signal?.aborted) {
     return;
@@ -1275,6 +1285,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     workerName,
     tags: opts.tags,
     maxConcurrency: concurrency,
+    gpuConcurrency: explicitGpuConcurrency,
     useWakeLock: false,
     runBenchmarkOnProbe: runBenchmark,
     heartbeatIntervalMs: opts.heartbeatIntervalMs,
@@ -1292,6 +1303,16 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
         loadOnnxRuntime: opts.loadOnnxRuntime
       });
       configureNativeBackends(probed);
+      const hasGpu =
+        probed.capabilities.webgpu ||
+        probed.capabilities.gpuRenderer.trim().length > 0 ||
+        probed.capabilities.tags.some((t) => {
+          const lower = t.trim().toLowerCase();
+          return lower === 'cuda' || lower === 'nvidia' || lower === 'gpu';
+        });
+      if (explicitGpuConcurrency === undefined && hasGpu) {
+        node.setGpuConcurrency(1);
+      }
       return probed.capabilities;
     },
     onActivity: (entry) => {
@@ -1728,6 +1749,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
     subscribed = true;
     subscribedWorkerId = worker.id;
     const caps = node.getCapabilities() ?? worker.capabilities;
+    const effectiveGpuConcurrency = node.getGpuConcurrency();
 
     if (jsonMode) {
       emitJson({
@@ -1740,6 +1762,9 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
           status: worker.status
         },
         concurrency,
+        ...(Number.isFinite(effectiveGpuConcurrency)
+          ? { gpuConcurrency: effectiveGpuConcurrency }
+          : {}),
         capabilities: caps
       });
     } else {
@@ -1749,6 +1774,9 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<vo
           workerId: worker.id,
           workerName: worker.name ?? workerName,
           concurrency,
+          ...(Number.isFinite(effectiveGpuConcurrency)
+            ? { gpuConcurrency: effectiveGpuConcurrency }
+            : {}),
           caps
         })
       );
