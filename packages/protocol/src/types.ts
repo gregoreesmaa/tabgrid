@@ -22,6 +22,82 @@ export type ExecutorKind =
 /** Alias for `ExecutorKind` representing supported task execution backends. */
 export type TaskKind = ExecutorKind;
 
+/** Alias for `ExecutorKind` used by auto-scheduling and task variants. */
+export type TaskExecutor = ExecutorKind;
+
+export type WorkloadProfile =
+  | 'auto'
+  | 'cpu-light'
+  | 'cpu-heavy'
+  | 'gpu-infer'
+  | 'gpu-train'
+  | 'onnx-web'
+  | 'wasm-cpu'
+  | 'python-ml';
+
+export interface ComputeClassWeights {
+  nativeGpu?: number;
+  webgpu?: number;
+  npu?: number;
+  wasmSimd?: number;
+  nativeCpu?: number;
+  browserCpu?: number;
+}
+
+export interface SchedulingHints {
+  /** High-level workload profile used to expand sensible default TaskRequirements. */
+  profile?: WorkloadProfile;
+  /** Prefer native/CLI workers over browser tabs when both are eligible. */
+  preferNative?: boolean;
+  /** Prefer hardware GPU workers over CPU-only workers even when GPU is optional. */
+  preferGpu?: boolean;
+  /** Prefer workers that advertise matching cached asset hashes (default true). */
+  preferCachedAssets?: boolean;
+  /** Optional multiplier applied to asset cache affinity bonus (default 1, >= 0). */
+  cacheAffinityWeight?: number;
+  /** Optional per-compute-class preference weights for scoring/routing. */
+  classWeights?: ComputeClassWeights;
+  /** Soft preference for workers possessing these tags (case-insensitive). */
+  preferredTags?: string[];
+  /** Soft penalty for workers possessing these tags (case-insensitive). */
+  avoidTags?: string[];
+  /** Soft preference for normalized platforms (e.g. "linux", "macos", "windows"). */
+  preferredPlatforms?: string[];
+  /** Preferred executor order when choosing among TaskVariants. */
+  preferredExecutors?: ExecutorKind[];
+  /** Whether non-preferred fallback variants/workers are permitted (default true). */
+  allowFallback?: boolean;
+  /** Whether slow workers may hold off claiming tail tasks while faster workers are active. */
+  allowStragglerHold?: boolean;
+  /** Maximum straggler hold duration in ms (finite number in [0, 3_600_000]). */
+  maxHoldMs?: number;
+  /** Estimated task execution duration in ms for scheduling/batching heuristics. */
+  estimatedDurationMs?: number;
+  /** Estimated peak memory footprint in MiB for memory-aware packing. */
+  estimatedMemoryMb?: number;
+}
+
+export interface ExpandedWorkloadProfile {
+  profile: WorkloadProfile;
+  requirements: TaskRequirements;
+  preferredExecutors: ExecutorKind[];
+  classWeights: ComputeClassWeights;
+  preferNative: boolean;
+  preferGpu: boolean;
+}
+
+export interface TaskVariant {
+  id: string;
+  label?: string;
+  executor: ExecutorKind;
+  entrypoint?: string;
+  payload?: Record<string, unknown>;
+  assets?: AssetRef[];
+  requirements?: TaskRequirements;
+  scheduling?: SchedulingHints;
+  speedMultiplier?: number;
+}
+
 export type NativeGpuBackend =
   | 'cuda'
   | 'metal'
@@ -265,6 +341,8 @@ export interface DeviceCapabilities {
     version?: string;
     packages?: Record<string, string | boolean>;
   };
+  /** SHA-256 hex prefixes (8..64 chars) of assets currently cached on this worker. */
+  cachedAssetHashes?: string[];
   /** Arbitrary user- or runtime-assigned capability tags. */
   tags: string[];
 }
@@ -340,18 +418,29 @@ export interface AssetRef {
   cacheKey?: string;
 }
 
-export interface TaskSpec {
+export interface TaskSpecBase {
   id?: string;
   key?: string;
-  executor: ExecutorKind;
   entrypoint?: string;
-  payload: Record<string, unknown>;
   assets?: AssetRef[];
   requirements?: TaskRequirements;
+  scheduling?: SchedulingHints;
   priority?: number;
   maxAttempts?: number;
   timeoutMs?: number;
 }
+
+export type TaskSpec =
+  | (TaskSpecBase & {
+      executor: ExecutorKind;
+      payload: Record<string, unknown>;
+      variants?: TaskVariant[];
+    })
+  | (TaskSpecBase & {
+      executor?: ExecutorKind;
+      payload?: Record<string, unknown>;
+      variants: [TaskVariant, ...TaskVariant[]];
+    });
 
 export interface TaskRecord {
   id: string;
@@ -362,6 +451,9 @@ export interface TaskRecord {
   payload: Record<string, unknown>;
   assets: AssetRef[];
   requirements?: TaskRequirements;
+  scheduling?: SchedulingHints;
+  variants?: TaskVariant[];
+  selectedVariantId?: string;
   status: TaskStatus;
   priority: number;
   attempts: number;
@@ -392,6 +484,8 @@ export interface JobSpec {
   metadata?: Record<string, unknown>;
   defaultRequirements?: TaskRequirements;
   defaultAssets?: AssetRef[];
+  defaultScheduling?: SchedulingHints;
+  defaultVariants?: TaskVariant[];
   priority?: number;
   dependsOn?: string[];
   tasks: TaskSpec[];
@@ -403,6 +497,8 @@ export interface JobRecord {
   owner?: string;
   description?: string;
   metadata?: Record<string, unknown>;
+  defaultScheduling?: SchedulingHints;
+  defaultVariants?: TaskVariant[];
   status: JobStatus;
   priority: number;
   dependsOn?: string[];
@@ -463,6 +559,16 @@ export interface ProgressUpdate {
   leaseToken: string;
   progress: number;
   message?: string;
+}
+
+export interface WorkerHeartbeatRequest {
+  capabilities?: DeviceCapabilities;
+  cachedAssetHashes?: string[];
+  leaseToken?: string;
+  progress?: number | (Omit<ProgressUpdate, 'workerId'> & { workerId?: string });
+  progressMessage?: string;
+  telemetry?: RunnerPerformanceTelemetry;
+  goal?: TaskGoalTelemetry;
 }
 
 export interface ClusterStats {
@@ -539,6 +645,7 @@ export interface JobResultEntry {
   key: string;
   status: TaskStatus;
   executor: ExecutorKind;
+  selectedVariantId?: string;
   workerId?: string;
   durationMs?: number;
   result?: unknown;
@@ -562,7 +669,13 @@ export type GridEvent =
   | {
       type: 'task.leased';
       timestamp: number;
-      data: { taskId: string; jobId: string; workerId: string; leaseExpiresAt: number };
+      data: {
+        taskId: string;
+        jobId: string;
+        workerId: string;
+        leaseExpiresAt: number;
+        selectedVariantId?: string;
+      };
     }
   | {
       type: 'task.progress';
@@ -662,6 +775,7 @@ export interface ExecutionRecord {
   jobId: string;
   taskKey: string;
   executor: ExecutorKind;
+  selectedVariantId?: string;
   workerId: string;
   workerName: string;
   platform: string;

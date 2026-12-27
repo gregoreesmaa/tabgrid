@@ -429,6 +429,40 @@ describe('Wave 10 blind-review fixes', () => {
       expect(cmdGrant?.task.id).toBe('tsk-cmd-no-req');
     });
 
+    it('enforces hardware WebGPU for bare executor=webgpu-compute tasks unless allowSoftwareWebGpu is true', () => {
+      const softwareGpuCaps = {
+        ...BASE_CPU_CAPS,
+        webgpu: true,
+        gpuRenderer: 'SwiftShader Device (Subzero)'
+      };
+      const hardwareGpuCaps = {
+        ...BASE_CPU_CAPS,
+        webgpu: true,
+        gpuRenderer: 'Apple M3 Max'
+      };
+
+      expect(
+        scoreCoordinatorWorkerFit(BASE_CPU_CAPS, undefined, new Set(), 'webgpu-compute')
+      ).toBe(-1);
+      expect(
+        scoreCoordinatorWorkerFit(softwareGpuCaps, undefined, new Set(), 'webgpu-compute')
+      ).toBe(-1);
+      expect(
+        scoreCoordinatorWorkerFit(
+          softwareGpuCaps,
+          { allowSoftwareWebGpu: true },
+          new Set(),
+          'webgpu-compute'
+        )
+      ).toBeGreaterThan(0);
+      expect(
+        scoreCoordinatorWorkerFit(hardwareGpuCaps, undefined, new Set(), 'webgpu-compute')
+      ).toBeGreaterThan(0);
+      expect(
+        scoreCoordinatorWorkerFit(hardwareGpuCaps, { webgpu: false }, new Set(), 'webgpu-compute')
+      ).toBe(-1);
+    });
+
     it('pruneJobs handles > 32,766 jobs without hitting SQLite bind-variable limit', () => {
       const store = new GridStore(':memory:');
       activeStores.push(store);

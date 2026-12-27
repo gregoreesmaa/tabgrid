@@ -64,9 +64,19 @@ interface DirectoryHandleLike {
 const DEFAULT_MAX_MEMORY_BYTES = 256 * 1024 * 1024;
 const DEFAULT_MAX_ASSET_BYTES = 512 * 1024 * 1024;
 const DEFAULT_OPFS_MAX_BYTES = 512 * 1024 * 1024;
+const MAX_CACHED_ASSET_HASHES = 64;
 const SHA256_HEX_RE = /^[a-f0-9]+$/i;
+const CACHED_SHA256_HASH_RE = /^[0-9a-f]{8,64}$/;
 const ASSET_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+function isNotFoundError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { name?: unknown }).name === 'NotFoundError'
+  );
+}
 
 function validateAssetUrl(rawUrl: string): string {
   if (typeof rawUrl !== 'string') {
@@ -211,6 +221,20 @@ function normalizeSha256(hash: string): string {
   return hash.trim().toLowerCase().replace(/^sha256:/, '');
 }
 
+function extractCachedSha256Hex(raw: string): string | null {
+  let candidate: string | null = null;
+  if (raw.startsWith('sha256:')) {
+    candidate = raw.slice('sha256:'.length);
+  } else if (raw.startsWith('sha256-')) {
+    candidate = raw.slice('sha256-'.length);
+  }
+  if (candidate === null) {
+    return null;
+  }
+  const normalized = candidate.trim().toLowerCase();
+  return CACHED_SHA256_HASH_RE.test(normalized) ? normalized : null;
+}
+
 async function computeSha256Hex(data: ArrayBuffer | Uint8Array): Promise<string> {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle || typeof subtle.digest !== 'function') {
@@ -339,6 +363,10 @@ export class OpfsAssetCache {
   private readonly inFlight = new Map<string, InFlightEntry>();
   private readonly opfsIndex = new Map<string, number>();
   private readonly aliasToStorage = new Map<string, { storageKey: string; fileName: string }>();
+  private readonly opfsFileToStorageKey = new Map<string, string>();
+  private readonly opfsTouchSeq = new Map<string, number>();
+  private readonly memoryTouchSeq = new Map<string, number>();
+  private touchSeq = 0;
   private memoryBytes = 0;
   private opfsTotalBytes = 0;
   private opfsIndexSynced = false;
@@ -388,6 +416,7 @@ export class OpfsAssetCache {
     }
     this.opfsIndex.set(fileName, sizeBytes);
     this.opfsTotalBytes += sizeBytes;
+    this.opfsTouchSeq.set(fileName, ++this.touchSeq);
   }
 
   private removeOpfsLru(fileName: string): void {
@@ -396,6 +425,8 @@ export class OpfsAssetCache {
       this.opfsIndex.delete(fileName);
       this.opfsTotalBytes = Math.max(0, this.opfsTotalBytes - existing);
     }
+    this.opfsTouchSeq.delete(fileName);
+    this.opfsFileToStorageKey.delete(fileName);
     for (const [alias, mapping] of this.aliasToStorage.entries()) {
       if (mapping.fileName === fileName) {
         this.aliasToStorage.delete(alias);
@@ -449,6 +480,7 @@ export class OpfsAssetCache {
       if (!this.opfsIndex.has(entry.fileName)) {
         this.opfsIndex.set(entry.fileName, entry.sizeBytes);
         this.opfsTotalBytes += entry.sizeBytes;
+        this.opfsTouchSeq.set(entry.fileName, ++this.touchSeq);
       }
     }
   }
@@ -520,6 +552,7 @@ export class OpfsAssetCache {
     const existing = this.memory.get(key);
     if (existing !== undefined) {
       this.memory.delete(key);
+      this.memoryTouchSeq.delete(key);
       this.memoryBytes -= existing.byteLength;
     }
     if (this.maxMemoryBytes <= 0 || buffer.byteLength > this.maxMemoryBytes) {
@@ -535,11 +568,13 @@ export class OpfsAssetCache {
       }
       const oldestBuf = this.memory.get(oldestKey);
       this.memory.delete(oldestKey);
+      this.memoryTouchSeq.delete(oldestKey);
       if (oldestBuf !== undefined) {
         this.memoryBytes -= oldestBuf.byteLength;
       }
     }
     this.memory.set(key, buffer);
+    this.memoryTouchSeq.set(key, ++this.touchSeq);
     this.memoryBytes += buffer.byteLength;
   }
 
@@ -547,6 +582,7 @@ export class OpfsAssetCache {
     const existing = this.memory.get(key);
     if (existing !== undefined) {
       this.memory.delete(key);
+      this.memoryTouchSeq.delete(key);
       this.memoryBytes -= existing.byteLength;
     }
   }
@@ -635,6 +671,9 @@ export class OpfsAssetCache {
           if (err instanceof AssetSizeLimitError) {
             throw err;
           }
+          if (isNotFoundError(err) && this.opfsIndex.has(fileName)) {
+            this.removeOpfsLru(fileName);
+          }
           return null;
         }
       });
@@ -663,6 +702,7 @@ export class OpfsAssetCache {
     // Refresh LRU recency.
     this.memory.delete(storageKey);
     this.memory.set(storageKey, cached);
+    this.memoryTouchSeq.set(storageKey, ++this.touchSeq);
     return cached.slice(0);
   }
 
@@ -697,6 +737,9 @@ export class OpfsAssetCache {
           await writable.write(bytes);
           await writable.close();
           closed = true;
+          if (storageKey.startsWith('sha256:') && !fileName.startsWith('sha256-')) {
+            this.opfsFileToStorageKey.set(fileName, storageKey);
+          }
           this.touchOpfsLru(fileName, bytes.byteLength);
           this.deleteMemory(storageKey);
           return true;
@@ -842,6 +885,9 @@ export class OpfsAssetCache {
           }
         }
 
+        if (expectedHash) {
+          this.aliasToStorage.set(key, { storageKey, fileName });
+        }
         await this.writeToCache(storageKey, fileName, bytes);
         return toExactArrayBuffer(bytes);
       })().finally(() => {
@@ -908,11 +954,14 @@ export class OpfsAssetCache {
 
   async evictAll(): Promise<void> {
     this.memory.clear();
+    this.memoryTouchSeq.clear();
     this.memoryBytes = 0;
     const dir = await this.getOpfsDirectory();
     if (!dir) {
       this.opfsGeneration += 1;
       this.opfsIndex.clear();
+      this.opfsTouchSeq.clear();
+      this.opfsFileToStorageKey.clear();
       this.opfsTotalBytes = 0;
       this.aliasToStorage.clear();
       return;
@@ -921,8 +970,11 @@ export class OpfsAssetCache {
     await this.withOpfsLock(async () => {
       this.opfsGeneration += 1;
       this.memory.clear();
+      this.memoryTouchSeq.clear();
       this.memoryBytes = 0;
       this.opfsIndex.clear();
+      this.opfsTouchSeq.clear();
+      this.opfsFileToStorageKey.clear();
       this.opfsTotalBytes = 0;
       this.aliasToStorage.clear();
 
@@ -1002,5 +1054,56 @@ export class OpfsAssetCache {
       totalBytes,
       backend: 'memory'
     };
+  }
+
+  /**
+   * Returns up to `maxCount` (capped at 64) most-recently-used lowercase SHA-256
+   * hex strings/prefixes from cached `sha256:` keys or `sha256-` OPFS entries,
+   * ordered newest-first and strictly deduplicated.
+   */
+  listCachedAssetHashes(maxCount = MAX_CACHED_ASSET_HASHES): string[] {
+    const limit =
+      typeof maxCount === 'number' && Number.isFinite(maxCount)
+        ? Math.max(0, Math.min(MAX_CACHED_ASSET_HASHES, Math.floor(maxCount)))
+        : MAX_CACHED_ASSET_HASHES;
+    if (limit === 0) {
+      return [];
+    }
+
+    const latestByHash = new Map<string, number>();
+    let fallbackSeq = 0;
+
+    const recordCandidate = (raw: string, seq: number): void => {
+      const hash = extractCachedSha256Hex(raw);
+      if (!hash) {
+        return;
+      }
+      const prev = latestByHash.get(hash);
+      if (prev === undefined || seq > prev) {
+        latestByHash.set(hash, seq);
+      }
+    };
+
+    for (const fileName of this.opfsIndex.keys()) {
+      fallbackSeq += 1;
+      const seq = this.opfsTouchSeq.get(fileName) ?? fallbackSeq;
+      const raw = this.opfsFileToStorageKey.get(fileName) ?? fileName;
+      recordCandidate(raw, seq);
+    }
+
+    for (const storageKey of this.memory.keys()) {
+      fallbackSeq += 1;
+      const seq = this.memoryTouchSeq.get(storageKey) ?? fallbackSeq;
+      recordCandidate(storageKey, seq);
+    }
+
+    if (latestByHash.size === 0) {
+      return [];
+    }
+
+    return Array.from(latestByHash.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit)
+      .map(([hash]) => hash);
   }
 }

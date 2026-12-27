@@ -118,7 +118,7 @@ describe('@tabgrid/mcp', () => {
       method: 'tools/list'
     });
     const listResult = listRes?.result as { tools: typeof MCP_TOOLS };
-    expect(listResult.tools).toHaveLength(8);
+    expect(listResult.tools).toHaveLength(9);
     expect(listResult.tools.map((t) => t.name)).toEqual([
       'tabgrid_fleet_status',
       'tabgrid_submit_job',
@@ -127,7 +127,8 @@ describe('@tabgrid/mcp', () => {
       'tabgrid_worker_telemetry',
       'tabgrid_cancel_task',
       'tabgrid_drain_worker',
-      'tabgrid_reload_workers'
+      'tabgrid_reload_workers',
+      'tabgrid_plan_job'
     ]);
   });
 
@@ -261,6 +262,22 @@ describe('@tabgrid/mcp', () => {
           body: { ok: true, buildVersion: 'abc123', whenIdle: true, mode: 'hard' }
         };
       }
+      if (url.endsWith('/api/scheduler/plan') && method === 'POST') {
+        return {
+          body: {
+            fifoMakespanMs: 1200,
+            predictedMakespanMs: 400,
+            speedupRatio: 3.0,
+            scheduledTaskCount: 2,
+            unschedulableTaskKeys: [],
+            workerAssignments: [
+              { taskKey: 't-0', workerId: 'w-gpu', startMs: 0, endMs: 400, durationMs: 400 }
+            ],
+            stragglerHolds: [],
+            computeTimeMs: 1.5
+          }
+        };
+      }
       return { status: 404, body: { error: `Unhandled ${method} ${url}` } };
     });
 
@@ -381,6 +398,33 @@ describe('@tabgrid/mcp', () => {
       whenIdle: true,
       mode: 'hard',
       reason: 'update'
+    });
+
+    // 9. tabgrid_plan_job
+    const planRes = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 18,
+      method: 'tools/call',
+      params: {
+        name: 'tabgrid_plan_job',
+        arguments: {
+          profile: 'gpu-infer',
+          tasks: [{ key: 't-0', executor: 'onnx-runtime', payload: {} }]
+        }
+      }
+    });
+    const planPayload = parseToolText(planRes);
+    expect(planPayload.predictedMakespanMs).toBe(400);
+    expect(planPayload.fifoMakespanMs).toBe(1200);
+    expect(planPayload.speedupRatio).toBe(3.0);
+    expect(planPayload.unschedulableTaskKeys).toEqual([]);
+    const planReq = requests.find((r) => r.url.endsWith('/api/scheduler/plan'));
+    expect(planReq?.body).toEqual({
+      job: {
+        name: 'dry-run-plan',
+        defaultScheduling: { profile: 'gpu-infer' },
+        tasks: [{ key: 't-0', executor: 'onnx-runtime', payload: {} }]
+      }
     });
   });
 
@@ -555,7 +599,7 @@ describe('@tabgrid/mcp', () => {
     expect(badDependsRes?.error?.code).toBe(JSON_RPC_ERROR.INVALID_PARAMS);
   });
 
-  it('rejects unknown argument keys across all 8 tools and invalid status enum in tabgrid_fleet_status', async () => {
+  it('rejects unknown argument keys across all 9 tools and invalid status enum in tabgrid_fleet_status', async () => {
     const { fetchFn } = createMockFetch(() => ({ body: { workers: [] } }));
     const server = new TabGridMcpServer({
       client: new TabGridHttpClient({ fetchFn })
@@ -572,7 +616,11 @@ describe('@tabgrid/mcp', () => {
       { name: 'tabgrid_worker_telemetry', args: { workerId: 'w1', unknownFlag: true } },
       { name: 'tabgrid_cancel_task', args: { taskId: 't1', force: true } },
       { name: 'tabgrid_drain_worker', args: { workerId: 'w1', extra: 'x' } },
-      { name: 'tabgrid_reload_workers', args: { unknownOpt: 123 } }
+      { name: 'tabgrid_reload_workers', args: { unknownOpt: 123 } },
+      {
+        name: 'tabgrid_plan_job',
+        args: { tasks: [{ executor: 'builtin-demo', payload: {} }], bogusPlan: true }
+      }
     ];
 
     for (const entry of toolArgsWithUnknown) {
@@ -789,5 +837,283 @@ describe('@tabgrid/mcp', () => {
     expect(lines[0]?.id).toBe(1);
     expect(lines[0]?.error).toBeUndefined();
     expect(lines[1]).toEqual({ jsonrpc: '2.0', id: 2, result: {} });
+  });
+
+  it('supports profile, defaultScheduling, and defaultVariants in tabgrid_submit_job', async () => {
+    const submitTool = MCP_TOOLS.find((t) => t.name === 'tabgrid_submit_job');
+    const props = submitTool?.inputSchema.properties as Record<string, unknown>;
+    expect(props.profile).toBeDefined();
+    expect(props.defaultScheduling).toBeDefined();
+    expect(props.defaultVariants).toBeDefined();
+
+    const { fetchFn, requests } = createMockFetch(() => ({
+      status: 201,
+      body: { job: { id: 'job-sched', status: 'pending' }, tasks: [] }
+    }));
+    const server = new TabGridMcpServer({
+      client: new TabGridHttpClient({ fetchFn })
+    });
+
+    // Shorthand profile maps to defaultScheduling.profile and merges with defaultScheduling
+    const res1 = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 40,
+      method: 'tools/call',
+      params: {
+        name: 'tabgrid_submit_job',
+        arguments: {
+          name: 'auto-sched-job',
+          profile: '  gpu-infer  ',
+          defaultScheduling: { preferGpu: true, cacheAffinityWeight: 1.5 },
+          defaultVariants: [
+            { id: 'cuda-v1', executor: 'command', payload: { command: 'python' } },
+            { id: 'webgpu-v1', executor: 'webgpu-compute', payload: { shader: 'wgsl' } }
+          ],
+          tasks: [{ key: 'shard-0' }]
+        }
+      }
+    });
+    expect(parseToolText(res1).job).toEqual({ id: 'job-sched', status: 'pending' });
+    expect(requests[0]?.body).toEqual({
+      name: 'auto-sched-job',
+      defaultScheduling: {
+        preferGpu: true,
+        cacheAffinityWeight: 1.5,
+        profile: 'gpu-infer'
+      },
+      defaultVariants: [
+        { id: 'cuda-v1', executor: 'command', payload: { command: 'python' } },
+        { id: 'webgpu-v1', executor: 'webgpu-compute', payload: { shader: 'wgsl' } }
+      ],
+      tasks: [{ key: 'shard-0' }]
+    });
+
+    // Invalid profile, defaultScheduling, and defaultVariants return -32602
+    for (const badArgs of [
+      { name: 'bad', profile: '   ', tasks: [{ key: 'a' }] },
+      { name: 'bad', profile: 42, tasks: [{ key: 'a' }] },
+      { name: 'bad', defaultScheduling: 'nope', tasks: [{ key: 'a' }] },
+      { name: 'bad', defaultVariants: [], tasks: [{ key: 'a' }] },
+      { name: 'bad', defaultVariants: ['not-an-object'], tasks: [{ key: 'a' }] }
+    ]) {
+      const badRes = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 41,
+        method: 'tools/call',
+        params: { name: 'tabgrid_submit_job', arguments: badArgs }
+      });
+      expect(badRes?.error?.code).toBe(JSON_RPC_ERROR.INVALID_PARAMS);
+    }
+  });
+
+  it('supports tabgrid_plan_job via top-level spec, shorthand profile+tasks, and nested job object', async () => {
+    const { fetchFn, requests } = createMockFetch(() => ({
+      body: {
+        fifoMakespanMs: 2400,
+        predictedMakespanMs: 600,
+        speedupRatio: 4.0,
+        scheduledTaskCount: 3,
+        unschedulableTaskKeys: ['shard-heavy'],
+        workerAssignments: [
+          { taskKey: 'shard-0', workerId: 'w-1', startMs: 0, endMs: 300, durationMs: 300 }
+        ],
+        stragglerHolds: [],
+        computeTimeMs: 2.1
+      }
+    }));
+    const client = new TabGridHttpClient({ fetchFn });
+    const server = new TabGridMcpServer({ client });
+
+    // Direct client.planJob
+    const directPlan = await client.planJob({
+      name: 'direct-plan',
+      defaultScheduling: { profile: 'onnx-web' },
+      tasks: [{ key: 'k0' }]
+    });
+    expect(directPlan.speedupRatio).toBe(4.0);
+    expect(requests[0]?.url).toBe('http://127.0.0.1:8765/api/scheduler/plan');
+    expect(requests[0]?.method).toBe('POST');
+    expect(requests[0]?.body).toEqual({
+      job: {
+        name: 'direct-plan',
+        defaultScheduling: { profile: 'onnx-web' },
+        tasks: [{ key: 'k0' }]
+      }
+    });
+
+    // Nested job object via MCP tool
+    const nestedRes = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 50,
+      method: 'tools/call',
+      params: {
+        name: 'tabgrid_plan_job',
+        arguments: {
+          job: {
+            name: 'nested-plan',
+            defaultScheduling: { profile: 'python-ml', preferNative: true },
+            defaultVariants: [{ id: 'py', executor: 'command', payload: { command: 'python3' } }],
+            tasks: [{ key: 'shard-0' }, { key: 'shard-heavy' }]
+          }
+        }
+      }
+    });
+    const parsedNested = parseToolText(nestedRes);
+    expect(parsedNested.predictedMakespanMs).toBe(600);
+    expect(parsedNested.fifoMakespanMs).toBe(2400);
+    expect(parsedNested.unschedulableTaskKeys).toEqual(['shard-heavy']);
+    expect(requests[1]?.body).toEqual({
+      job: {
+        name: 'nested-plan',
+        defaultScheduling: { profile: 'python-ml', preferNative: true },
+        defaultVariants: [{ id: 'py', executor: 'command', payload: { command: 'python3' } }],
+        tasks: [{ key: 'shard-0' }, { key: 'shard-heavy' }]
+      }
+    });
+
+    // Rejects missing tasks / mixed job+tasks / unknown nested job fields
+    for (const badArgs of [
+      {},
+      { job: { name: 'x', tasks: [{ key: 'k' }] }, tasks: [{ key: 'k' }] },
+      { job: { name: 'x', tasks: [{ key: 'k' }], unknownField: true } },
+      { job: 'not-an-object' }
+    ]) {
+      const badRes = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 51,
+        method: 'tools/call',
+        params: { name: 'tabgrid_plan_job', arguments: badArgs }
+      });
+      expect(badRes?.error?.code).toBe(JSON_RPC_ERROR.INVALID_PARAMS);
+    }
+  });
+
+  it('enforces profile enum, rejects conflicting profiles, and validates defaultAssets items', async () => {
+    const expectedProfiles = [
+      'auto',
+      'cpu-light',
+      'cpu-heavy',
+      'gpu-infer',
+      'gpu-train',
+      'onnx-web',
+      'wasm-cpu',
+      'python-ml'
+    ];
+    for (const toolName of ['tabgrid_submit_job', 'tabgrid_plan_job']) {
+      const tool = MCP_TOOLS.find((t) => t.name === toolName);
+      const profileSchema = (
+        tool?.inputSchema.properties as Record<string, Record<string, unknown>>
+      ).profile;
+      expect(profileSchema?.enum).toEqual(expectedProfiles);
+    }
+
+    const { fetchFn, requests } = createMockFetch(() => ({
+      status: 201,
+      body: { job: { id: 'job-valid', status: 'pending' }, tasks: [] }
+    }));
+    const server = new TabGridMcpServer({
+      client: new TabGridHttpClient({ fetchFn })
+    });
+
+    // Trims defaultScheduling.profile and tasks[i].scheduling.profile
+    const okRes = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 60,
+      method: 'tools/call',
+      params: {
+        name: 'tabgrid_submit_job',
+        arguments: {
+          name: 'trimmed-profiles',
+          profile: '  onnx-web  ',
+          defaultScheduling: { profile: 'onnx-web' },
+          defaultAssets: [{ id: 'model', url: 'https://example.com/m.onnx' }],
+          tasks: [{ key: 't-0', scheduling: { profile: '  cpu-heavy  ' } }]
+        }
+      }
+    });
+    expect(okRes?.error).toBeUndefined();
+    expect(requests[0]?.body).toEqual({
+      name: 'trimmed-profiles',
+      defaultScheduling: { profile: 'onnx-web' },
+      defaultAssets: [{ id: 'model', url: 'https://example.com/m.onnx' }],
+      tasks: [{ key: 't-0', scheduling: { profile: 'cpu-heavy' } }]
+    });
+
+    // Invalid profile enum across profile, defaultScheduling.profile, and tasks[i].scheduling.profile -> -32602
+    for (const badSubmit of [
+      { name: 'j', profile: 'not-a-profile', tasks: [{ key: 't' }] },
+      {
+        name: 'j',
+        defaultScheduling: { profile: 'not-a-profile' },
+        tasks: [{ key: 't' }]
+      },
+      {
+        name: 'j',
+        tasks: [{ key: 't', scheduling: { profile: 'not-a-profile' } }]
+      },
+      {
+        name: 'j',
+        tasks: [{ key: 't', scheduling: 'not-an-object' }]
+      },
+      // Conflicting raw.profile vs defaultScheduling.profile -> -32602
+      {
+        name: 'j',
+        profile: 'gpu-infer',
+        defaultScheduling: { profile: 'cpu-light' },
+        tasks: [{ key: 't' }]
+      },
+      // Non-object defaultAssets elements -> -32602
+      {
+        name: 'j',
+        defaultAssets: ['https://example.com/a.bin'],
+        tasks: [{ key: 't' }]
+      },
+      {
+        name: 'j',
+        defaultAssets: [null],
+        tasks: [{ key: 't' }]
+      },
+      {
+        name: 'j',
+        defaultAssets: [123],
+        tasks: [{ key: 't' }]
+      }
+    ]) {
+      const res = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 61,
+        method: 'tools/call',
+        params: { name: 'tabgrid_submit_job', arguments: badSubmit }
+      });
+      expect(res?.error?.code).toBe(JSON_RPC_ERROR.INVALID_PARAMS);
+    }
+
+    // Conflicting args.job + args.profile in tabgrid_plan_job -> -32602
+    for (const badPlan of [
+      {
+        profile: 'gpu-infer',
+        job: { name: 'p', profile: 'cpu-light', tasks: [{ key: 't' }] }
+      },
+      {
+        profile: 'gpu-infer',
+        job: {
+          name: 'p',
+          defaultScheduling: { profile: 'wasm-cpu' },
+          tasks: [{ key: 't' }]
+        }
+      },
+      {
+        profile: 'bad-profile',
+        tasks: [{ key: 't' }]
+      }
+    ]) {
+      const res = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 62,
+        method: 'tools/call',
+        params: { name: 'tabgrid_plan_job', arguments: badPlan }
+      });
+      expect(res?.error?.code).toBe(JSON_RPC_ERROR.INVALID_PARAMS);
+    }
   });
 });

@@ -1,0 +1,187 @@
+{
+  "name": "auto-scheduled-multi-backend-experiment",
+  "description": "Heterogeneous 8-shard experiment with defaultScheduling (auto + straggler hold) and multi-backend defaultVariants so Python CLI, Desktop WebGPU, iOS Safari, and Linux WASM-SIMD all contribute without manual pinning.",
+  "metadata": {
+    "example": "auto-scheduled-experiment"
+  },
+  "defaultScheduling": {
+    "profile": "auto",
+    "allowStragglerHold": true
+  },
+  "defaultVariants": [
+    {
+      "id": "python-ml",
+      "label": "Python CLI Worker",
+      "executor": "command",
+      "payload": {
+        "command": "python",
+        "args": [
+          "examples/auto-scheduled-experiment/worker_cpu.py"
+        ]
+      },
+      "requirements": {
+        "requireCommand": true
+      },
+      "scheduling": {
+        "profile": "python-ml"
+      },
+      "speedMultiplier": 2.0
+    },
+    {
+      "id": "browser-webgpu",
+      "label": "Browser WebGPU JS Module",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/auto-scheduled-experiment/worker_browser.mjs",
+      "payload": {
+        "backend": "webgpu"
+      },
+      "scheduling": {
+        "profile": "gpu-infer"
+      },
+      "speedMultiplier": 1.5
+    },
+    {
+      "id": "browser-wasm",
+      "label": "Browser WASM-SIMD JS Module",
+      "executor": "js-module",
+      "entrypoint": "/assets/examples/auto-scheduled-experiment/worker_browser.mjs",
+      "payload": {
+        "backend": "wasm-simd"
+      },
+      "scheduling": {
+        "profile": "wasm-cpu"
+      },
+      "speedMultiplier": 0.6
+    }
+  ],
+  "tasks": [
+    {
+      "key": "shard-0",
+      "payload": {
+        "shard": 0,
+        "totalShards": 8,
+        "seed": 4201,
+        "samples": 250000,
+        "batchSize": 25000,
+        "env": {
+          "TABGRID_SHARD_INDEX": "0",
+          "TABGRID_SHARD_COUNT": "8",
+          "TABGRID_SEED": "4201",
+          "TABGRID_SAMPLES": "250000"
+        }
+      }
+    },
+    {
+      "key": "shard-1",
+      "payload": {
+        "shard": 1,
+        "totalShards": 8,
+        "seed": 4202,
+        "samples": 250000,
+        "batchSize": 25000,
+        "env": {
+          "TABGRID_SHARD_INDEX": "1",
+          "TABGRID_SHARD_COUNT": "8",
+          "TABGRID_SEED": "4202",
+          "TABGRID_SAMPLES": "250000"
+        }
+      }
+    },
+    {
+      "key": "shard-2",
+      "payload": {
+        "shard": 2,
+        "totalShards": 8,
+        "seed": 4203,
+        "samples": 250000,
+        "batchSize": 25000,
+        "env": {
+          "TABGRID_SHARD_INDEX": "2",
+          "TABGRID_SHARD_COUNT": "8",
+          "TABGRID_SEED": "4203",
+          "TABGRID_SAMPLES": "250000"
+        }
+      }
+    },
+    {
+      "key": "shard-3",
+      "payload": {
+        "shard": 3,
+        "totalShards": 8,
+        "seed": 4204,
+        "samples": 250000,
+        "batchSize": 25000,
+        "env": {
+          "TABGRID_SHARD_INDEX": "3",
+          "TABGRID_SHARD_COUNT": "8",
+          "TABGRID_SEED": "4204",
+          "TABGRID_SAMPLES": "250000"
+        }
+      }
+    },
+    {
+      "key": "shard-4",
+      "payload": {
+        "shard": 4,
+        "totalShards": 8,
+        "seed": 4205,
+        "samples": 250000,
+        "batchSize": 25000,
+        "env": {
+          "TABGRID_SHARD_INDEX": "4",
+          "TABGRID_SHARD_COUNT": "8",
+          "TABGRID_SEED": "4205",
+          "TABGRID_SAMPLES": "250000"
+        }
+      }
+    },
+    {
+      "key": "shard-5",
+      "payload": {
+        "shard": 5,
+        "totalShards": 8,
+        "seed": 4206,
+        "samples": 250000,
+        "batchSize": 25000,
+        "env": {
+          "TABGRID_SHARD_INDEX": "5",
+          "TABGRID_SHARD_COUNT": "8",
+          "TABGRID_SEED": "4206",
+          "TABGRID_SAMPLES": "250000"
+        }
+      }
+    },
+    {
+      "key": "shard-6",
+      "payload": {
+        "shard": 6,
+        "totalShards": 8,
+        "seed": 4207,
+        "samples": 250000,
+        "batchSize": 25000,
+        "env": {
+          "TABGRID_SHARD_INDEX": "6",
+          "TABGRID_SHARD_COUNT": "8",
+          "TABGRID_SEED": "4207",
+          "TABGRID_SAMPLES": "250000"
+        }
+      }
+    },
+    {
+      "key": "shard-7",
+      "payload": {
+        "shard": 7,
+        "totalShards": 8,
+        "seed": 4208,
+        "samples": 250000,
+        "batchSize": 25000,
+        "env": {
+          "TABGRID_SHARD_INDEX": "7",
+          "TABGRID_SHARD_COUNT": "8",
+          "TABGRID_SEED": "4208",
+          "TABGRID_SAMPLES": "250000"
+        }
+      }
+    }
+  ]
+}

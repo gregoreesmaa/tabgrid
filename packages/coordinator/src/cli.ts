@@ -1,22 +1,30 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  expandWorkloadProfile,
+  isEligibleOnlineWorker,
   TABGRID_RESTART_EXIT_CODE,
+  VALID_WORKLOAD_PROFILES,
   validateJobSpec,
+  type AssetRef,
   type ClusterSnapshot,
   type ExecutorKind,
   type JobRecord,
   type JobSpec,
+  type MakespanPlanResult,
   type TaskLiveLogsResponse,
   type TaskRecord,
   type TaskRequirements,
+  type TaskSpec,
   type WorkerRecord,
   type WorkerReloadResponse,
-  type WorkerTelemetryRecord
+  type WorkerTelemetryRecord,
+  type WorkloadProfile
 } from '@tabgrid/protocol';
 import {
   runTerminalWorker,
@@ -32,6 +40,7 @@ export interface ParsedCliArgs {
   command: string;
   positionals: string[];
   flags: Record<string, string | boolean | string[]>;
+  passthroughArgs?: string[];
 }
 
 const BOOLEAN_FLAGS = new Set([
@@ -39,6 +48,7 @@ const BOOLEAN_FLAGS = new Set([
   'help',
   'version',
   'wait',
+  'dry-run-plan',
   'force',
   'require-webgpu',
   'require-f16',
@@ -155,6 +165,24 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'wait',
     'poll'
   ]),
+  run: new Set([
+    'shards',
+    'profile',
+    'asset',
+    'name',
+    'cwd',
+    'env',
+    'tag',
+    'tags',
+    'owner',
+    'priority',
+    'max-attempts',
+    'timeout',
+    'poll',
+    'wait',
+    'dry-run-plan'
+  ]),
+  plan: new Set([]),
   jobs: new Set([]),
   status: new Set(['logs']),
   logs: new Set(['tail', 'task']),
@@ -223,6 +251,8 @@ const REPEATABLE_FLAGS = new Set([
   'allowed-command-prefix'
 ]);
 
+const APPEND_FLAGS = new Set(['asset', 'env']);
+
 /**
  * Parses CLI arguments into command, positional arguments, and flags.
  */
@@ -234,12 +264,17 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--') {
+      const passthroughArgs: string[] = [];
       for (let j = i + 1; j < argv.length; j++) {
         if (!command) {
           command = argv[j];
         } else {
           positionals.push(argv[j]);
+          passthroughArgs.push(argv[j]);
         }
+      }
+      if (passthroughArgs.length > 0) {
+        return { command, positionals, flags, passthroughArgs };
       }
       break;
     }
@@ -289,6 +324,13 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
           throw new Error(
             `Flag --${key} must be a valid boolean ("true", "false", "1", or "0") (got "${value}")`
           );
+        }
+      } else if (APPEND_FLAGS.has(key)) {
+        const existing = flags[key];
+        if (Array.isArray(existing)) {
+          existing.push(value);
+        } else {
+          flags[key] = [value];
         }
       } else if (REPEATABLE_FLAGS.has(key)) {
         const existing = flags[key];
@@ -1178,6 +1220,319 @@ export function buildTrainJobSpec(flags: ParsedCliArgs['flags']): {
   return { spec: attachOwnerToJobSpec(validated.value, owner), timeoutSec };
 }
 
+const FORBIDDEN_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function getMultiStringFlag(
+  flags: ParsedCliArgs['flags'],
+  key: string
+): string[] {
+  const val = flags[key];
+  if (Array.isArray(val)) {
+    return val;
+  }
+  if (typeof val === 'string') {
+    return [val];
+  }
+  return [];
+}
+
+function parseRunEnvEntries(rawEntries: string[]): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const raw of rawEntries) {
+    const eqIdx = raw.indexOf('=');
+    if (eqIdx <= 0) {
+      throw new Error(`--env must be in KEY=VALUE format (got "${raw}")`);
+    }
+    const key = raw.slice(0, eqIdx).trim();
+    const value = raw.slice(eqIdx + 1);
+    if (key.length === 0 || /\s/.test(key)) {
+      throw new Error(`Invalid environment variable name "${key}" in --env`);
+    }
+    if (FORBIDDEN_ENV_KEYS.has(key)) {
+      throw new Error(`Forbidden environment variable name "${key}" in --env`);
+    }
+    env[key] = value;
+  }
+  return env;
+}
+
+type ParsedRunAsset =
+  | { kind: 'url'; id: string; url: string; isWasm: boolean }
+  | { kind: 'file'; id: string; filePath: string; isWasm: boolean };
+
+function stripUrlQueryAndHash(rawUrl: string): string {
+  const qIdx = rawUrl.indexOf('?');
+  const hIdx = rawUrl.indexOf('#');
+  let end = rawUrl.length;
+  if (qIdx !== -1 && qIdx < end) end = qIdx;
+  if (hIdx !== -1 && hIdx < end) end = hIdx;
+  return rawUrl.slice(0, end);
+}
+
+function deriveAssetIdFromUrl(rawUrl: string): string {
+  const clean = stripUrlQueryAndHash(rawUrl);
+  const base = path.posix.basename(clean);
+  return base && base !== '/' && base !== '.' ? base : 'asset';
+}
+
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
+function validateRunAssetId(id: string, rawSpec: string): string {
+  if (
+    id.length === 0 ||
+    CONTROL_CHARS_RE.test(id) ||
+    id.includes('/') ||
+    id.includes('\\') ||
+    id.includes('..') ||
+    id === '.'
+  ) {
+    throw new Error(
+      `Invalid --asset "${rawSpec}": asset id "${id}" must not contain "/", "\\", "..", control characters, or "."`
+    );
+  }
+  return id;
+}
+
+function isCoordinatorOrRemoteAssetUrl(
+  target: string,
+  existsFn: (filePath: string) => boolean
+): boolean {
+  if (/^https?:\/\//i.test(target)) {
+    return true;
+  }
+  if (!target.startsWith('/')) {
+    return false;
+  }
+  if (existsFn(path.resolve(target))) {
+    return false;
+  }
+  return target.startsWith('/api/') || target.startsWith('/assets/');
+}
+
+export function parseRunAssetSpec(
+  raw: string,
+  existsFn: (filePath: string) => boolean = existsSync
+): ParsedRunAsset {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error('--asset value must not be empty');
+  }
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('/')) {
+    if (isCoordinatorOrRemoteAssetUrl(trimmed, existsFn)) {
+      const id = validateRunAssetId(deriveAssetIdFromUrl(trimmed), raw);
+      const isWasm =
+        stripUrlQueryAndHash(trimmed).toLowerCase().endsWith('.wasm') ||
+        id.toLowerCase().endsWith('.wasm');
+      return { kind: 'url', id, url: trimmed, isWasm };
+    }
+    const id = validateRunAssetId(path.basename(trimmed) || 'asset', raw);
+    return {
+      kind: 'file',
+      id,
+      filePath: trimmed,
+      isWasm:
+        trimmed.toLowerCase().endsWith('.wasm') || id.toLowerCase().endsWith('.wasm')
+    };
+  }
+
+  const eqIdx = trimmed.indexOf('=');
+  if (eqIdx === 0) {
+    throw new Error(`Invalid --asset "${raw}": asset id before "=" must not be empty`);
+  }
+  if (eqIdx > 0) {
+    const id = validateRunAssetId(trimmed.slice(0, eqIdx).trim(), raw);
+    const target = trimmed.slice(eqIdx + 1).trim();
+    if (!target) {
+      throw new Error(`Invalid --asset "${raw}": path or URL after "=" must not be empty`);
+    }
+    if (isCoordinatorOrRemoteAssetUrl(target, existsFn)) {
+      const isWasm =
+        stripUrlQueryAndHash(target).toLowerCase().endsWith('.wasm') ||
+        id.toLowerCase().endsWith('.wasm');
+      return { kind: 'url', id, url: target, isWasm };
+    }
+    return {
+      kind: 'file',
+      id,
+      filePath: target,
+      isWasm:
+        target.toLowerCase().endsWith('.wasm') || id.toLowerCase().endsWith('.wasm')
+    };
+  }
+
+  const id = validateRunAssetId(path.basename(trimmed) || 'asset', raw);
+  return {
+    kind: 'file',
+    id,
+    filePath: trimmed,
+    isWasm:
+      trimmed.toLowerCase().endsWith('.wasm') || id.toLowerCase().endsWith('.wasm')
+  };
+}
+
+interface LocalFileMeta {
+  resolvedPath: string;
+  sha256: string;
+  sizeBytes: number;
+  basename: string;
+}
+
+async function inspectLocalFileMeta(
+  filePath: string,
+  label: string
+): Promise<LocalFileMeta> {
+  const resolvedPath = path.resolve(filePath);
+  let st: Awaited<ReturnType<typeof stat>>;
+  try {
+    st = await stat(resolvedPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      throw new Error(`${label} file not found: ${filePath}`);
+    }
+    throw err;
+  }
+  if (!st.isFile()) {
+    throw new Error(`${label} path is not a regular file: ${filePath}`);
+  }
+  const sha256 = await new Promise<string>((resolve, reject) => {
+    const hash = createHash('sha256');
+    const stream = createReadStream(resolvedPath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+  return {
+    resolvedPath,
+    sha256,
+    sizeBytes: st.size,
+    basename: path.basename(resolvedPath)
+  };
+}
+
+async function uploadCasAssetFile(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  meta: LocalFileMeta,
+  authToken?: string,
+  cfAccess?: CloudflareAccessCredentials
+): Promise<{ sha256: string; sizeBytes: number; url: string }> {
+  const buf = await readFile(meta.resolvedPath);
+  const uploaded = await fetchJson<{
+    sha256?: string;
+    bytes?: number;
+    url?: string;
+  }>(
+    fetchFn,
+    `${baseUrl}/api/assets?filename=${encodeURIComponent(meta.basename)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    },
+    authToken,
+    cfAccess
+  );
+  const sha256 = uploaded.sha256?.trim() || meta.sha256;
+  const sizeBytes =
+    typeof uploaded.bytes === 'number' && Number.isFinite(uploaded.bytes)
+      ? uploaded.bytes
+      : meta.sizeBytes;
+  const url = uploaded.url?.trim() || `/api/assets/cas/${sha256}`;
+  return { sha256, sizeBytes, url };
+}
+
+async function requestSchedulerPlan(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  spec: JobSpec,
+  authToken?: string,
+  cfAccess?: CloudflareAccessCredentials
+): Promise<MakespanPlanResult> {
+  let rawPlan: MakespanPlanResult | { ok?: boolean; plan?: MakespanPlanResult };
+  try {
+    rawPlan = await fetchJson<
+      MakespanPlanResult | { ok?: boolean; plan?: MakespanPlanResult }
+    >(
+      fetchFn,
+      `${baseUrl}/api/scheduler/plan`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job: spec })
+      },
+      authToken,
+      cfAccess
+    );
+  } catch (err) {
+    if (err instanceof HttpStatusError && err.status === 404) {
+      throw new HttpStatusError(
+        404,
+        `Coordinator at ${baseUrl} does not support /api/scheduler/plan (HTTP 404)`
+      );
+    }
+    throw err;
+  }
+  if (
+    typeof rawPlan === 'object' &&
+    rawPlan !== null &&
+    'plan' in rawPlan &&
+    rawPlan.plan
+  ) {
+    return rawPlan.plan;
+  }
+  return rawPlan as MakespanPlanResult;
+}
+
+/**
+ * Formats a `MakespanPlanResult` from `/api/scheduler/plan` into a readable report.
+ */
+export function formatMakespanPlanReport(plan: MakespanPlanResult): string {
+  const lines: string[] = [];
+  const speedup = Number.isFinite(plan.speedupRatio)
+    ? `${plan.speedupRatio.toFixed(2)}x`
+    : '-';
+  lines.push(
+    `Makespan Plan: predicted=${formatDurationMs(plan.predictedMakespanMs)} (${Math.round(plan.predictedMakespanMs)}ms)  FIFO=${formatDurationMs(plan.fifoMakespanMs)} (${Math.round(plan.fifoMakespanMs)}ms)  speedup=${speedup}  scheduled=${plan.scheduledTaskCount}  compute=${plan.computeTimeMs.toFixed(1)}ms`
+  );
+
+  if (plan.workerAssignments.length > 0) {
+    lines.push('');
+    lines.push(
+      formatTable(
+        ['WORKER', 'TASK', 'START', 'END', 'DURATION'],
+        plan.workerAssignments.map((a) => [
+          a.workerId,
+          a.taskKey,
+          formatDurationMs(a.startMs),
+          formatDurationMs(a.endMs),
+          formatDurationMs(a.durationMs)
+        ])
+      )
+    );
+  } else if (plan.unschedulableTaskKeys.length === 0) {
+    lines.push('No tasks scheduled.');
+  }
+
+  if (plan.stragglerHolds.length > 0) {
+    lines.push('');
+    lines.push(
+      `Straggler holds (${plan.stragglerHolds.length}): ${plan.stragglerHolds
+        .map((h) => `${h.taskKey}@${h.workerId} (${h.reason})`)
+        .join(', ')}`
+    );
+  }
+
+  if (plan.unschedulableTaskKeys.length > 0) {
+    lines.push('');
+    lines.push(
+      `WARNING: ${plan.unschedulableTaskKeys.length} unschedulable task(s): ${plan.unschedulableTaskKeys.join(', ')}`
+    );
+  }
+
+  return lines.join('\n');
+}
+
 const CLI_COMMANDS = [
   'serve',
   'join',
@@ -1193,6 +1548,8 @@ const CLI_COMMANDS = [
   'reload',
   'enqueue',
   'train',
+  'run',
+  'plan',
   'jobs',
   'status',
   'logs',
@@ -1263,6 +1620,14 @@ Commands:
                      --cmd "<program>" [--args "<arg1> ..."] [--cwd <dir>]
                      [--tags cuda,mlx] [--gpu] [--timeout <sec>]
                      [--name <name>] [--owner <agentId>] [--wait] [--poll 1000] [--json]
+  run <entrypoint>   Zero-ceremony 1-command run for .py, .mjs/.js, .onnx, or .wasm
+                     [--shards auto|N] [--profile auto|cpu-light|cpu-heavy|gpu-infer|gpu-train|onnx-web|wasm-cpu|python-ml]
+                     [--asset <path|id=path|url>] [--name <str>] [--cwd <dir>]
+                     [--env KEY=VAL] [--tag <t>] [--tags <csv>] [--owner <agentId>]
+                     [--priority N] [--max-attempts N] [--timeout <sec>] [--poll 1000]
+                     [--wait] [--dry-run-plan] [--json] [-- <script-args...>]
+  plan <file|->      Dry-run fleet makespan planner for a JobSpec JSON (or stdin '-')
+                     [--json]
   jobs               List all jobs
   status <jobId>     Inspect job status and tasks [--logs]
   logs <id>          Fetch live or completed stdout/stderr/logs for a taskId or jobId
@@ -2786,6 +3151,510 @@ export async function runCli(
           );
         }
         return 0;
+      }
+
+      case 'run': {
+        const passthroughCount = parsed.passthroughArgs?.length ?? 0;
+        const preDashCount = parsed.positionals.length - passthroughCount;
+        if (preDashCount < 1 || !parsed.positionals[0]?.trim()) {
+          throw new Error('run requires <entrypoint>');
+        }
+        const entrypointPath = parsed.positionals[0].trim();
+        const scriptArgs = parsed.positionals.slice(1);
+
+        const ext = path.extname(entrypointPath).toLowerCase();
+        let executor: ExecutorKind;
+        if (ext === '.py') {
+          executor = 'command';
+        } else if (ext === '.mjs' || ext === '.js') {
+          executor = 'js-module';
+        } else if (ext === '.onnx') {
+          executor = 'onnx-runtime';
+        } else if (ext === '.wasm') {
+          executor = 'wasm-kernel';
+        } else {
+          throw new Error(
+            `Unsupported entrypoint extension "${ext || '(none)'}" for "${entrypointPath}". Supported: .py, .mjs, .js, .onnx, .wasm`
+          );
+        }
+
+        const dryRunPlan = getBoolFlag(parsed.flags, 'dry-run-plan');
+        const shouldWait = getBoolFlag(parsed.flags, 'wait');
+        const pollMs = getNumberFlag(parsed.flags, 'poll') ?? 1000;
+        const timeoutSec = getNumberFlag(parsed.flags, 'timeout');
+        if (timeoutSec !== undefined && timeoutSec <= 0) {
+          throw new Error('--timeout must be a finite number > 0');
+        }
+        if (shouldWait && (!Number.isFinite(pollMs) || pollMs < 10)) {
+          throw new Error('--poll must be a finite number >= 10');
+        }
+        const waitTimeoutSec = timeoutSec ?? 300;
+        const taskTimeoutMs =
+          timeoutSec !== undefined
+            ? Math.min(Math.round(timeoutSec * 1000), 86_400_000)
+            : undefined;
+        if (taskTimeoutMs !== undefined && taskTimeoutMs <= 0) {
+          throw new Error('--timeout must be a finite number > 0');
+        }
+
+        const explicitName = getStringFlag(parsed.flags, 'name');
+        if (explicitName !== undefined && explicitName.trim().length === 0) {
+          throw new Error('--name must be a non-empty string');
+        }
+        const cwd = getStringFlag(parsed.flags, 'cwd');
+        if (cwd !== undefined && cwd.trim().length === 0) {
+          throw new Error('--cwd must be a non-empty string');
+        }
+        const owner = getOwnerFlag(parsed.flags);
+        const priority = getNumberFlag(parsed.flags, 'priority');
+        const maxAttempts = getNumberFlag(parsed.flags, 'max-attempts');
+        if (
+          maxAttempts !== undefined &&
+          (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100)
+        ) {
+          throw new Error('--max-attempts must be an integer between 1 and 100');
+        }
+
+        const userEnv = parseRunEnvEntries(getMultiStringFlag(parsed.flags, 'env'));
+        const parsedAssets = getMultiStringFlag(parsed.flags, 'asset').map((raw) =>
+          parseRunAssetSpec(raw)
+        );
+        const hasWasmAsset = parsedAssets.some((a) => a.isWasm);
+
+        const rawProfile = (getStringFlag(parsed.flags, 'profile') ?? 'auto').trim();
+        if (!VALID_WORKLOAD_PROFILES.has(rawProfile)) {
+          throw new Error(
+            `Unknown --profile "${rawProfile}". Valid profiles: ${Array.from(VALID_WORKLOAD_PROFILES).join(', ')}`
+          );
+        }
+        let resolvedProfile: WorkloadProfile = rawProfile as WorkloadProfile;
+        if (resolvedProfile === 'auto') {
+          if (ext === '.py') {
+            resolvedProfile = 'python-ml';
+          } else if (ext === '.onnx') {
+            resolvedProfile = 'onnx-web';
+          } else if (ext === '.wasm') {
+            resolvedProfile = 'wasm-cpu';
+          } else {
+            resolvedProfile = hasWasmAsset ? 'wasm-cpu' : 'cpu-light';
+          }
+        }
+
+        const rawShards = getStringFlag(parsed.flags, 'shards');
+        const shardsModeRaw =
+          rawShards !== undefined
+            ? rawShards.trim()
+            : executor === 'command'
+              ? '1'
+              : 'auto';
+        const isAutoShards = shardsModeRaw.toLowerCase() === 'auto';
+        let fixedShardCount = 1;
+        if (!isAutoShards) {
+          const n = Number(shardsModeRaw);
+          if (!Number.isSafeInteger(n) || n < 1 || n > 10_000) {
+            throw new Error(
+              `--shards must be "auto" or an integer between 1 and 10000 (got "${shardsModeRaw}")`
+            );
+          }
+          fixedShardCount = n;
+        }
+
+        const tags = mergeUniqueStrings([
+          ...getCsvFlag(parsed.flags, 'tags'),
+          ...getCsvFlag(parsed.flags, 'tag')
+        ]);
+
+        // Stream-hash all local files + verify regular files up front so missing
+        // files/directories fail before any network mutation and dry-run skips buffering/uploads.
+        const entryMeta = await inspectLocalFileMeta(entrypointPath, 'Entrypoint');
+        const localAssetMetas = new Map<ParsedRunAsset, LocalFileMeta>();
+        for (const asset of parsedAssets) {
+          if (asset.kind === 'file') {
+            localAssetMetas.set(
+              asset,
+              await inspectLocalFileMeta(asset.filePath, 'Asset')
+            );
+          }
+        }
+
+        const reservedEntryAssetId =
+          ext === '.py'
+            ? entryMeta.basename
+            : ext === '.onnx'
+              ? 'model'
+              : ext === '.wasm'
+                ? 'kernel-wasm'
+                : undefined;
+
+        const previewDefaultAssets: AssetRef[] = [];
+        const previewById = new Map<string, AssetRef>();
+        if (reservedEntryAssetId) {
+          const previewEntryRef: AssetRef = {
+            id: reservedEntryAssetId,
+            url: `/api/assets/cas/${entryMeta.sha256}`,
+            sha256: entryMeta.sha256,
+            sizeBytes: entryMeta.sizeBytes
+          };
+          previewDefaultAssets.push(previewEntryRef);
+          previewById.set(reservedEntryAssetId, previewEntryRef);
+        }
+
+        for (const asset of parsedAssets) {
+          if (
+            (ext === '.onnx' && asset.id === 'model') ||
+            (ext === '.wasm' && asset.id === 'kernel-wasm')
+          ) {
+            throw new Error(
+              `Asset id "${asset.id}" is reserved for the ${ext} entrypoint`
+            );
+          }
+          const previewRef: AssetRef =
+            asset.kind === 'file'
+              ? (() => {
+                  const meta = localAssetMetas.get(asset)!;
+                  return {
+                    id: asset.id,
+                    url: `/api/assets/cas/${meta.sha256}`,
+                    sha256: meta.sha256,
+                    sizeBytes: meta.sizeBytes
+                  };
+                })()
+              : { id: asset.id, url: asset.url };
+          const existing = previewById.get(asset.id);
+          if (existing) {
+            const sameTarget =
+              (existing.sha256 && previewRef.sha256 && existing.sha256 === previewRef.sha256) ||
+              existing.url === previewRef.url;
+            if (!sameTarget) {
+              throw new Error(`Duplicate asset id "${asset.id}"`);
+            }
+            continue;
+          }
+          previewById.set(asset.id, previewRef);
+          previewDefaultAssets.push(previewRef);
+        }
+
+        const explicitRequirements: TaskRequirements = {};
+        if (tags.length > 0) {
+          explicitRequirements.tags = tags;
+        }
+        if (executor === 'command') {
+          explicitRequirements.requireCommand = true;
+        }
+        const expandedProfile = expandWorkloadProfile(
+          resolvedProfile,
+          previewDefaultAssets.length > 0 ? previewDefaultAssets : undefined,
+          Object.keys(explicitRequirements).length > 0
+            ? explicitRequirements
+            : undefined
+        );
+
+        let shardCount = fixedShardCount;
+        if (isAutoShards) {
+          const workersRes = await fetchJson<{ workers: WorkerRecord[] }>(
+            fetchFn,
+            `${baseUrl}/api/workers`,
+            undefined,
+            authToken,
+            cfAccess
+          );
+          const nowMs = Date.now();
+          let eligibleCount = 0;
+          for (const w of workersRes.workers) {
+            if (
+              isEligibleOnlineWorker(
+                {
+                  id: w.id,
+                  name: w.name,
+                  status: w.status,
+                  capabilities: w.capabilities,
+                  lastHeartbeatAt: w.lastHeartbeatAt,
+                  telemetry: w.telemetry,
+                  goal: w.goal
+                },
+                {
+                  executor,
+                  requirements: expandedProfile.requirements,
+                  assets: previewDefaultAssets
+                },
+                nowMs
+              )
+            ) {
+              eligibleCount += 1;
+            }
+          }
+          shardCount = Math.max(1, Math.min(64, eligibleCount * 2));
+        }
+
+        // Upload entrypoint + local assets when not in --dry-run-plan mode,
+        // deduplicating uploads by both asset.id and SHA-256.
+        let entryUrl = `/api/assets/cas/${entryMeta.sha256}`;
+        let finalDefaultAssets: AssetRef[] = previewDefaultAssets;
+        if (!dryRunPlan) {
+          const uploadedBySha256 = new Map<
+            string,
+            { sha256: string; sizeBytes: number; url: string }
+          >();
+          const uploadedEntry = await uploadCasAssetFile(
+            fetchFn,
+            baseUrl,
+            entryMeta,
+            authToken,
+            cfAccess
+          );
+          uploadedBySha256.set(entryMeta.sha256, uploadedEntry);
+          entryUrl = uploadedEntry.url;
+          const uploadedMap = new Map<string, AssetRef>();
+          finalDefaultAssets = [];
+
+          if (reservedEntryAssetId) {
+            const entryRef: AssetRef = {
+              id: reservedEntryAssetId,
+              url: uploadedEntry.url,
+              sha256: uploadedEntry.sha256,
+              sizeBytes: uploadedEntry.sizeBytes
+            };
+            uploadedMap.set(reservedEntryAssetId, entryRef);
+            finalDefaultAssets.push(entryRef);
+          }
+
+          for (const asset of parsedAssets) {
+            if (uploadedMap.has(asset.id)) {
+              continue;
+            }
+            let finalRef: AssetRef;
+            if (asset.kind === 'file') {
+              const meta = localAssetMetas.get(asset)!;
+              let uploaded = uploadedBySha256.get(meta.sha256);
+              if (!uploaded) {
+                uploaded = await uploadCasAssetFile(
+                  fetchFn,
+                  baseUrl,
+                  meta,
+                  authToken,
+                  cfAccess
+                );
+                uploadedBySha256.set(meta.sha256, uploaded);
+              }
+              finalRef = {
+                id: asset.id,
+                url: uploaded.url,
+                sha256: uploaded.sha256,
+                sizeBytes: uploaded.sizeBytes
+              };
+            } else {
+              finalRef = { id: asset.id, url: asset.url };
+            }
+            uploadedMap.set(asset.id, finalRef);
+            finalDefaultAssets.push(finalRef);
+          }
+        }
+
+        const tasks: TaskSpec[] = [];
+        for (let i = 0; i < shardCount; i++) {
+          let payload: Record<string, unknown>;
+          let taskEntrypoint: string | undefined;
+
+          if (executor === 'command') {
+            payload = {
+              command: 'python',
+              args: [entryMeta.basename, ...scriptArgs],
+              scriptAsset: entryMeta.basename,
+              ...(cwd !== undefined ? { cwd: cwd.trim() } : {}),
+              ...(taskTimeoutMs !== undefined ? { timeoutMs: taskTimeoutMs } : {}),
+              env: {
+                ...userEnv,
+                TABGRID_SHARD_INDEX: String(i),
+                TABGRID_SHARD_COUNT: String(shardCount)
+              },
+              shard: i,
+              totalShards: shardCount
+            };
+          } else if (executor === 'js-module') {
+            taskEntrypoint = entryUrl;
+            payload = {
+              ...(scriptArgs.length > 0 ? { args: scriptArgs } : {}),
+              ...(Object.keys(userEnv).length > 0 ? { env: userEnv } : {}),
+              shard: i,
+              totalShards: shardCount
+            };
+          } else if (executor === 'onnx-runtime') {
+            payload = {
+              modelAssetId: 'model',
+              modelUrl: entryUrl,
+              ...(scriptArgs.length > 0 ? { args: scriptArgs } : {}),
+              ...(Object.keys(userEnv).length > 0 ? { env: userEnv } : {}),
+              shard: i,
+              totalShards: shardCount
+            };
+          } else {
+            taskEntrypoint = 'kernel-wasm';
+            payload = {
+              ...(scriptArgs.length > 0 ? { args: scriptArgs } : {}),
+              ...(Object.keys(userEnv).length > 0 ? { env: userEnv } : {}),
+              shard: i,
+              totalShards: shardCount
+            };
+          }
+
+          tasks.push({
+            key: `shard-${i}`,
+            executor,
+            ...(taskEntrypoint !== undefined ? { entrypoint: taskEntrypoint } : {}),
+            payload,
+            ...(priority !== undefined ? { priority } : {}),
+            ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+            ...(taskTimeoutMs !== undefined ? { timeoutMs: taskTimeoutMs } : {})
+          });
+        }
+
+        const jobName = explicitName?.trim() || `run:${entryMeta.basename}`;
+        const rawSpec: JobSpec = {
+          name: jobName,
+          ...(priority !== undefined ? { priority } : {}),
+          ...(owner ? { metadata: { owner } } : {}),
+          ...(finalDefaultAssets.length > 0
+            ? { defaultAssets: finalDefaultAssets }
+            : {}),
+          ...(Object.keys(expandedProfile.requirements).length > 0
+            ? { defaultRequirements: expandedProfile.requirements }
+            : {}),
+          defaultScheduling: { profile: resolvedProfile },
+          tasks
+        };
+
+        const validatedSpec = validateJobSpec(rawSpec);
+        if (!validatedSpec.ok) {
+          throw new Error(validatedSpec.error);
+        }
+        const spec = attachOwnerToJobSpec(validatedSpec.value, owner);
+
+        if (dryRunPlan) {
+          const plan = await requestSchedulerPlan(
+            fetchFn,
+            baseUrl,
+            spec,
+            authToken,
+            cfAccess
+          );
+          if (jsonMode) {
+            io.stdout(JSON.stringify(plan));
+          } else {
+            io.stdout(formatMakespanPlanReport(plan));
+          }
+          return plan.unschedulableTaskKeys.length > 0 ? 1 : 0;
+        }
+
+        const created = await fetchJson<{ job: JobRecord; tasks: TaskRecord[] }>(
+          fetchFn,
+          `${baseUrl}/api/jobs`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(spec)
+          },
+          authToken,
+          cfAccess
+        );
+
+        if (shouldWait) {
+          if (!jsonMode) {
+            io.stdout(
+              `Enqueued job ${created.job.id} (${created.job.name}) [${resolvedProfile}] with ${created.tasks.length} task(s).`
+            );
+          }
+          if (executor === 'command' && created.tasks.length === 1) {
+            return await waitForTrainJob(
+              fetchFn,
+              baseUrl,
+              created.job.id,
+              waitTimeoutSec,
+              pollMs,
+              jsonMode,
+              io,
+              authToken,
+              cfAccess
+            );
+          }
+          const { data, timedOut } = await pollJobUntilTerminal(
+            fetchFn,
+            baseUrl,
+            created.job.id,
+            waitTimeoutSec,
+            pollMs,
+            authToken,
+            { cfAccess }
+          );
+          if (timedOut) {
+            if (jsonMode) {
+              io.stdout(JSON.stringify({ ...data, timedOut: true }));
+            } else {
+              io.stderr(
+                `Timed out after ${waitTimeoutSec}s waiting for job ${created.job.id} (status: ${data.job.status}).`
+              );
+            }
+            return 1;
+          }
+          if (jsonMode) {
+            io.stdout(JSON.stringify(data));
+          } else {
+            io.stdout(
+              `Job ${data.job.id} finished with status "${data.job.status}" (done=${data.job.completedTasks}/${data.job.totalTasks}, failed=${data.job.failedTasks}).`
+            );
+            for (const t of data.tasks) {
+              if (t.result !== undefined) {
+                io.stdout(`  ${t.key} [${t.status}]: ${JSON.stringify(t.result)}`);
+              } else if (t.error) {
+                io.stderr(`  ${t.key} [${t.status}] error: ${t.error}`);
+              }
+            }
+          }
+          return data.job.status === 'completed' ? 0 : 1;
+        }
+
+        if (jsonMode) {
+          io.stdout(JSON.stringify(created));
+        } else {
+          io.stdout(
+            `Enqueued job ${created.job.id} (${created.job.name}) [${resolvedProfile}] with ${created.tasks.length} task(s).`
+          );
+        }
+        return 0;
+      }
+
+      case 'plan': {
+        const target = parsed.positionals[0];
+        if (!target) {
+          throw new Error('plan requires <file.json | ->');
+        }
+        const raw =
+          target === '-'
+            ? await io.readStdin()
+            : await readFile(path.resolve(target), 'utf8');
+        let json: unknown;
+        try {
+          json = JSON.parse(raw);
+        } catch {
+          throw new Error(`Invalid JSON in ${target === '-' ? 'stdin' : target}`);
+        }
+        const validated = validateJobSpec(json);
+        if (!validated.ok) {
+          throw new Error(validated.error);
+        }
+
+        const plan = await requestSchedulerPlan(
+          fetchFn,
+          baseUrl,
+          validated.value,
+          authToken,
+          cfAccess
+        );
+        if (jsonMode) {
+          io.stdout(JSON.stringify(plan));
+        } else {
+          io.stdout(formatMakespanPlanReport(plan));
+        }
+        return plan.unschedulableTaskKeys.length > 0 ? 1 : 0;
       }
 
       case 'jobs': {

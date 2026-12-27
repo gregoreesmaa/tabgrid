@@ -525,6 +525,7 @@ export class VolunteerNode {
   private pausedIntent = false;
   private drainingDisconnect = false;
   private lastCustomBattery: BrowserBatterySnapshot | null = null;
+  private lastReportedAssetHashesKey = '';
 
   private readonly handleBeforeUnload = (): void => {
     this.sendOfflineBeacon();
@@ -1047,8 +1048,15 @@ export class VolunteerNode {
       this.state !== 'idle' &&
       this.state !== 'reconnecting'
     ) {
+      const workerId = this.worker.id;
+      const { payload, reportedKey } = this.prepareHeartbeatAffinity({
+        capabilities: this.capabilities
+      });
       void this.client
-        .heartbeat(this.worker.id, { capabilities: this.capabilities })
+        .heartbeat(workerId, payload)
+        .then(() => {
+          this.ackAssetHashesKey(workerId, reportedKey);
+        })
         .catch((err: unknown) => {
           this.recordActivity(
             'warn',
@@ -1076,6 +1084,9 @@ export class VolunteerNode {
     const nextCaps = this.webgpuQuarantined
       ? applyWebgpuQuarantine(rawNextCaps)
       : rawNextCaps;
+    if ('cachedAssetHashes' in nextCaps) {
+      delete (nextCaps as { cachedAssetHashes?: string[] }).cachedAssetHashes;
+    }
     if (
       startWorkerId !== undefined &&
       (this.stopRequested ||
@@ -1099,9 +1110,11 @@ export class VolunteerNode {
     if (this.worker && this.state !== 'idle' && this.state !== 'reconnecting') {
       const workerId = this.worker.id;
       try {
-        const res = await this.client.heartbeat(workerId, {
+        const { payload, reportedKey } = this.prepareHeartbeatAffinity({
           capabilities: nextCaps
         });
+        const res = await this.client.heartbeat(workerId, payload);
+        this.ackAssetHashesKey(workerId, reportedKey);
         const postState = this.getState();
         if (
           this.stopRequested ||
@@ -1176,17 +1189,27 @@ export class VolunteerNode {
     const capabilities = this.webgpuQuarantined
       ? applyWebgpuQuarantine(rawCapabilities)
       : rawCapabilities;
+    if ('cachedAssetHashes' in capabilities) {
+      delete (capabilities as { cachedAssetHashes?: string[] }).cachedAssetHashes;
+    }
     this.capabilities = capabilities;
     if (!this.explicitMaxConcurrency && isConstrainedBrowser(capabilities)) {
       this.maxConcurrency = 1;
     }
+
+    const cachedHashes = this.getCachedAssetHashes();
+    const registerCapabilities: DeviceCapabilities =
+      cachedHashes && cachedHashes.length > 0
+        ? { ...capabilities, cachedAssetHashes: cachedHashes }
+        : capabilities;
+    const registerHashesKey = this.computeAssetHashesSetKey(cachedHashes);
 
     let worker: WorkerRecord;
     try {
       worker = await this.client.register({
         id: this.workerId,
         name: this.workerName,
-        capabilities
+        capabilities: registerCapabilities
       });
     } catch (err) {
       if (!isStale()) {
@@ -1217,6 +1240,7 @@ export class VolunteerNode {
 
     this.worker = worker;
     this.workerId = worker.id;
+    this.lastReportedAssetHashesKey = registerHashesKey;
 
     this.attachWindowListeners();
     this.attachBatteryListener();
@@ -1629,10 +1653,12 @@ export class VolunteerNode {
         if (this.capabilities) {
           body.capabilities = this.capabilities;
         }
-        const res = await this.client.heartbeat(workerId, body);
+        const { payload, reportedKey } = this.prepareHeartbeatAffinity(body);
+        const res = await this.client.heartbeat(workerId, payload);
         if (this.shouldAbortInFlight(workerId)) {
           return;
         }
+        this.ackAssetHashesKey(workerId, reportedKey);
         this.worker = res.worker;
         this.recordHeartbeatRtt(res.rttMs);
         this.consecutiveNetworkFailures = 0;
@@ -1673,10 +1699,12 @@ export class VolunteerNode {
         }
 
         try {
-          const res = await this.client.heartbeat(workerId, body);
+          const { payload, reportedKey } = this.prepareHeartbeatAffinity(body);
+          const res = await this.client.heartbeat(workerId, payload);
           if (this.shouldAbortInFlight(workerId)) {
             return;
           }
+          this.ackAssetHashesKey(workerId, reportedKey);
           this.worker = res.worker;
           this.recordHeartbeatRtt(res.rttMs);
           this.consecutiveNetworkFailures = 0;
@@ -1994,16 +2022,26 @@ export class VolunteerNode {
         (await this.probeFn({ runBenchmark: this.runBenchmarkOnProbe }));
       const capabilities = this.webgpuQuarantined
         ? applyWebgpuQuarantine(probedCaps)
-        : probedCaps;
+        : { ...probedCaps };
+      if ('cachedAssetHashes' in capabilities) {
+        delete (capabilities as { cachedAssetHashes?: string[] }).cachedAssetHashes;
+      }
       this.capabilities = capabilities;
       if (!this.explicitMaxConcurrency && isConstrainedBrowser(capabilities)) {
         this.maxConcurrency = 1;
       }
 
+      const cachedHashes = this.getCachedAssetHashes();
+      const registerCapabilities: DeviceCapabilities =
+        cachedHashes && cachedHashes.length > 0
+          ? { ...capabilities, cachedAssetHashes: cachedHashes }
+          : capabilities;
+      const registerHashesKey = this.computeAssetHashesSetKey(cachedHashes);
+
       const worker = await this.client.register({
         id: this.workerId,
         name: this.workerName,
-        capabilities
+        capabilities: registerCapabilities
       });
 
       if (isStaleAttempt()) {
@@ -2035,6 +2073,7 @@ export class VolunteerNode {
       this.clearCommandGraceTimer();
       this.worker = worker;
       this.workerId = worker.id;
+      this.lastReportedAssetHashesKey = registerHashesKey;
       this.consecutiveNetworkFailures = 0;
       this.connectionState = 'connected';
       this.reconnectAttempts = 0;
@@ -2556,6 +2595,7 @@ export class VolunteerNode {
         }
 
         this.telemetry.recordBytesFetched(buf.byteLength);
+        this.reportCachedAssetHashesIfChanged(workerId);
         return buf;
       };
 
@@ -3105,9 +3145,14 @@ export class VolunteerNode {
     );
     this.emitState();
     if (this.worker && this.connectionState === 'connected' && !this.stopRequested) {
+      const workerId = this.worker.id;
+      const { payload, reportedKey } = this.prepareHeartbeatAffinity({
+        ...(this.capabilities ? { capabilities: this.capabilities } : {})
+      });
       void this.client
-        .heartbeat(this.worker.id, {
-          ...(this.capabilities ? { capabilities: this.capabilities } : {})
+        .heartbeat(workerId, payload)
+        .then(() => {
+          this.ackAssetHashesKey(workerId, reportedKey);
         })
         .catch(() => {});
     }
@@ -3215,6 +3260,7 @@ export class VolunteerNode {
     this.pausedIntent = false;
     this.drainingDisconnect = false;
     this.lastCustomBattery = null;
+    this.lastReportedAssetHashesKey = '';
     this.setState('idle');
 
     if (this.resolveDrain) {
@@ -3310,6 +3356,94 @@ export class VolunteerNode {
       ...(extra.taskId ? { taskId: extra.taskId } : {})
     });
     this.onActivityCallback?.(entry);
+  }
+
+  private getCachedAssetHashes(): string[] | undefined {
+    const cache = this.cache as
+      | { listCachedAssetHashes?: (maxCount?: number) => string[] }
+      | undefined;
+    const hashes = cache?.listCachedAssetHashes?.(64);
+    if (!Array.isArray(hashes) || hashes.length === 0) {
+      return undefined;
+    }
+    return hashes;
+  }
+
+  private computeAssetHashesSetKey(hashes: string[] | undefined): string {
+    if (!hashes || hashes.length === 0) {
+      return '';
+    }
+    return [...hashes].sort().join(',');
+  }
+
+  private prepareHeartbeatAffinity<T extends HeartbeatBody>(body: T): {
+    payload: HeartbeatBody;
+    reportedKey: string | undefined;
+  } {
+    const hashes = this.getCachedAssetHashes();
+    const nextKey = this.computeAssetHashesSetKey(hashes);
+    if (nextKey === this.lastReportedAssetHashesKey) {
+      return { payload: body, reportedKey: undefined };
+    }
+    if (!hashes || hashes.length === 0) {
+      return {
+        payload: {
+          ...body,
+          cachedAssetHashes: []
+        },
+        reportedKey: ''
+      };
+    }
+    return {
+      payload: {
+        ...body,
+        cachedAssetHashes: hashes
+      },
+      reportedKey: nextKey
+    };
+  }
+
+  private ackAssetHashesKey(workerId: string, reportedKey: string | undefined): void {
+    if (reportedKey === undefined) {
+      return;
+    }
+    if (
+      this.stopRequested ||
+      this.state === 'idle' ||
+      this.state === 'reconnecting' ||
+      this.worker?.id !== workerId
+    ) {
+      return;
+    }
+    this.lastReportedAssetHashesKey = reportedKey;
+  }
+
+  private reportCachedAssetHashesIfChanged(workerId: string): void {
+    const hashes = this.getCachedAssetHashes();
+    const setKey = this.computeAssetHashesSetKey(hashes);
+    if (setKey === this.lastReportedAssetHashesKey) {
+      return;
+    }
+    if (
+      !this.worker ||
+      this.worker.id !== workerId ||
+      this.connectionState !== 'connected' ||
+      this.stopRequested ||
+      this.forceStopping ||
+      this.drainingDisconnect ||
+      this.state === 'idle' ||
+      this.state === 'reconnecting'
+    ) {
+      return;
+    }
+    const { payload, reportedKey } = this.prepareHeartbeatAffinity({
+      ...(this.capabilities ? { capabilities: this.capabilities } : {})
+    });
+    void Promise.resolve(this.client.heartbeat(workerId, payload))
+      .then(() => {
+        this.ackAssetHashesKey(workerId, reportedKey);
+      })
+      .catch(() => {});
   }
 }
 

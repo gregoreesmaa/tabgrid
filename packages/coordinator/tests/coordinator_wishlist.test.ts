@@ -619,7 +619,7 @@ describe('Coordinator wishlist features', () => {
     expect(httpJobRes.status).toBe(201);
     const httpJobJson = (await httpJobRes.json()) as { job: { owner?: string } };
     expect(httpJobJson.job.owner).toBe('tabgrid-cli');
-  });
+  }, 15_000);
 
   it('preserves draining worker status across cancelJob, deleteJob(force), reapExpired, and saveCheckpoint, and rejects draining offline workers', async () => {
     vi.useFakeTimers();

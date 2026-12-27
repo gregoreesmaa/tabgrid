@@ -1,5 +1,6 @@
 import type {
   AssetRef,
+  ComputeClassWeights,
   DeviceCapabilities,
   DiagnosticCategory,
   ExecutorKind,
@@ -11,19 +12,23 @@ import type {
   NativeGpuBackend,
   ProgressUpdate,
   RunnerPerformanceTelemetry,
+  SchedulingHints,
   TaskCheckpointSubmission,
   TaskFailureSubmission,
   TaskGoalTelemetry,
   TaskRequirements,
   TaskResultSubmission,
   TaskSpec,
+  TaskSpecBase,
+  TaskVariant,
   TelemetryPullResponse,
   ValidationResult,
   WorkerLiveTelemetrySnapshot,
   WorkerLogEntry,
   WorkerLogLevel,
   WorkerLogStream,
-  WorkerReloadRequest
+  WorkerReloadRequest,
+  WorkloadProfile
 } from './types.js';
 
 export const VALID_DIAGNOSTIC_CATEGORIES: ReadonlySet<string> = new Set<DiagnosticCategory>([
@@ -36,6 +41,70 @@ export const VALID_DIAGNOSTIC_CATEGORIES: ReadonlySet<string> = new Set<Diagnost
   'uncaught_exception',
   'http_5xx'
 ]);
+
+export const VALID_WORKLOAD_PROFILES: ReadonlySet<string> = new Set<WorkloadProfile>([
+  'auto',
+  'cpu-light',
+  'cpu-heavy',
+  'gpu-infer',
+  'gpu-train',
+  'onnx-web',
+  'wasm-cpu',
+  'python-ml'
+]);
+
+const VALID_SCHEDULING_HINT_KEYS: ReadonlySet<string> = new Set([
+  'profile',
+  'preferNative',
+  'preferGpu',
+  'preferCachedAssets',
+  'cacheAffinityWeight',
+  'classWeights',
+  'preferredTags',
+  'avoidTags',
+  'preferredPlatforms',
+  'preferredExecutors',
+  'allowFallback',
+  'allowStragglerHold',
+  'maxHoldMs',
+  'estimatedDurationMs',
+  'estimatedMemoryMb'
+]);
+
+const VALID_TASK_VARIANT_KEYS: ReadonlySet<string> = new Set([
+  'id',
+  'label',
+  'executor',
+  'entrypoint',
+  'payload',
+  'assets',
+  'requirements',
+  'scheduling',
+  'speedMultiplier'
+]);
+
+const MAX_HOLD_MS = 3_600_000;
+const MAX_SPEED_MULTIPLIER = 1000;
+const MAX_CACHE_AFFINITY_WEIGHT = 1000;
+const MAX_CLASS_WEIGHT = 1000;
+const MAX_COMMAND_ARGS = 512;
+const MAX_COMMAND_ARG_LEN = 32_768;
+const MAX_VERIFY_OUTPUTS = 64;
+const MAX_VERIFY_OUTPUT_LEN = 4096;
+
+const VALID_COMPUTE_CLASS_WEIGHT_KEYS: ReadonlySet<string> = new Set([
+  'nativeGpu',
+  'webgpu',
+  'npu',
+  'wasmSimd',
+  'nativeCpu',
+  'browserCpu'
+]);
+
+const MAX_CACHED_ASSET_HASHES = 64;
+const MAX_TASK_VARIANTS = 16;
+const MAX_VARIANT_ID_LEN = 128;
+const HEX_HASH_PREFIX_RE = /^[0-9a-f]{8,64}$/i;
 
 const MAX_RELOAD_WORKER_ID_LEN = 128;
 const MAX_RELOAD_REASON_LEN = 500;
@@ -250,6 +319,357 @@ export function validateRequirements(
   return ok(out);
 }
 
+/**
+ * Validates and normalizes an array of `8..64`-char hexadecimal cached asset
+ * SHA-256 prefixes (capped at 64 entries, normalized lowercase, deduplicated).
+ */
+export function validateCachedAssetHashes(
+  value: unknown,
+  field = 'cachedAssetHashes'
+): ValidationResult<string[]> {
+  if (!Array.isArray(value)) {
+    return err(`${field} must be an array of hex hash strings`);
+  }
+  if (value.length > MAX_CACHED_ASSET_HASHES) {
+    return err(`${field} must not exceed ${MAX_CACHED_ASSET_HASHES} entries`);
+  }
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < value.length; i++) {
+    const raw = value[i];
+    if (typeof raw !== 'string') {
+      return err(`${field}[${i}] must be a string`);
+    }
+    const trimmed = raw.trim();
+    if (!HEX_HASH_PREFIX_RE.test(trimmed)) {
+      return err(
+        `${field}[${i}] must be an 8..64 character hexadecimal SHA-256 prefix`
+      );
+    }
+    const normalized = trimmed.toLowerCase();
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+
+  return ok(out);
+}
+
+function validateComputeClassWeights(
+  value: unknown,
+  field: string
+): ValidationResult<ComputeClassWeights> {
+  if (!isRecord(value)) {
+    return err(`${field} must be an object`);
+  }
+  const unknownKeys = Object.keys(value).filter(
+    (k) => !VALID_COMPUTE_CLASS_WEIGHT_KEYS.has(k)
+  );
+  if (unknownKeys.length > 0) {
+    return err(
+      `${field} contains unknown key(s): ${unknownKeys.join(', ')}. Valid keys: ${Array.from(VALID_COMPUTE_CLASS_WEIGHT_KEYS).join(', ')}`
+    );
+  }
+
+  const out: ComputeClassWeights = {};
+  for (const key of [
+    'nativeGpu',
+    'webgpu',
+    'npu',
+    'wasmSimd',
+    'nativeCpu',
+    'browserCpu'
+  ] as const) {
+    if (value[key] !== undefined) {
+      if (
+        !isFiniteNumber(value[key]) ||
+        (value[key] as number) < 0 ||
+        (value[key] as number) > MAX_CLASS_WEIGHT
+      ) {
+        return err(
+          `${field}.${key} must be a finite number between 0 and ${MAX_CLASS_WEIGHT}`
+        );
+      }
+      out[key] = value[key] as number;
+    }
+  }
+
+  return ok(out);
+}
+
+/**
+ * Validates a `SchedulingHints` object against a strict allowlist of keys.
+ */
+export function validateSchedulingHints(
+  value: unknown,
+  field = 'scheduling'
+): ValidationResult<SchedulingHints> {
+  if (!isRecord(value)) {
+    return err(`${field} must be an object`);
+  }
+
+  const unknownKeys = Object.keys(value).filter(
+    (k) => !VALID_SCHEDULING_HINT_KEYS.has(k)
+  );
+  if (unknownKeys.length > 0) {
+    return err(
+      `${field} contains unknown key(s): ${unknownKeys.join(', ')}. Valid keys: ${Array.from(VALID_SCHEDULING_HINT_KEYS).join(', ')}`
+    );
+  }
+
+  const out: SchedulingHints = {};
+
+  if (value.profile !== undefined) {
+    if (typeof value.profile !== 'string' || !VALID_WORKLOAD_PROFILES.has(value.profile)) {
+      return err(
+        `${field}.profile must be one of: ${Array.from(VALID_WORKLOAD_PROFILES).join(', ')}`
+      );
+    }
+    out.profile = value.profile as WorkloadProfile;
+  }
+
+  for (const boolKey of [
+    'preferNative',
+    'preferGpu',
+    'preferCachedAssets',
+    'allowFallback',
+    'allowStragglerHold'
+  ] as const) {
+    if (value[boolKey] !== undefined) {
+      if (typeof value[boolKey] !== 'boolean') {
+        return err(`${field}.${boolKey} must be a boolean`);
+      }
+      out[boolKey] = value[boolKey];
+    }
+  }
+
+  if (value.maxHoldMs !== undefined) {
+    if (
+      !isFiniteNumber(value.maxHoldMs) ||
+      value.maxHoldMs < 0 ||
+      value.maxHoldMs > MAX_HOLD_MS
+    ) {
+      return err(
+        `${field}.maxHoldMs must be a finite number between 0 and ${MAX_HOLD_MS}`
+      );
+    }
+    out.maxHoldMs = value.maxHoldMs;
+  }
+
+  if (value.cacheAffinityWeight !== undefined) {
+    if (
+      !isFiniteNumber(value.cacheAffinityWeight) ||
+      value.cacheAffinityWeight < 0 ||
+      value.cacheAffinityWeight > MAX_CACHE_AFFINITY_WEIGHT
+    ) {
+      return err(
+        `${field}.cacheAffinityWeight must be a finite number between 0 and ${MAX_CACHE_AFFINITY_WEIGHT}`
+      );
+    }
+    out.cacheAffinityWeight = value.cacheAffinityWeight;
+  }
+
+  for (const numKey of [
+    'estimatedDurationMs',
+    'estimatedMemoryMb'
+  ] as const) {
+    if (value[numKey] !== undefined) {
+      if (!isFiniteNumber(value[numKey]) || (value[numKey] as number) < 0) {
+        return err(`${field}.${numKey} must be a non-negative finite number`);
+      }
+      out[numKey] = value[numKey] as number;
+    }
+  }
+
+  if (value.classWeights !== undefined) {
+    const weightsRes = validateComputeClassWeights(
+      value.classWeights,
+      `${field}.classWeights`
+    );
+    if (!weightsRes.ok) {
+      return weightsRes;
+    }
+    out.classWeights = weightsRes.value;
+  }
+
+  for (const tagField of ['preferredTags', 'avoidTags'] as const) {
+    if (value[tagField] !== undefined) {
+      const tagsRes = validateStringArray(value[tagField], `${field}.${tagField}`);
+      if (!tagsRes.ok) {
+        return tagsRes;
+      }
+      out[tagField] = tagsRes.value;
+    }
+  }
+
+  if (value.preferredPlatforms !== undefined) {
+    const platRes = validateStringArray(
+      value.preferredPlatforms,
+      `${field}.preferredPlatforms`
+    );
+    if (!platRes.ok) {
+      return platRes;
+    }
+    out.preferredPlatforms = platRes.value.map((p) => p.toLowerCase());
+  }
+
+  if (value.preferredExecutors !== undefined) {
+    const execRes = validateEnumArray<ExecutorKind>(
+      value.preferredExecutors,
+      VALID_EXECUTORS,
+      `${field}.preferredExecutors`
+    );
+    if (!execRes.ok) {
+      return execRes;
+    }
+    out.preferredExecutors = execRes.value;
+  }
+
+  return ok(out);
+}
+
+/**
+ * Validates a single `TaskVariant` definition.
+ */
+export function validateTaskVariant(
+  value: unknown,
+  field = 'variant'
+): ValidationResult<TaskVariant> {
+  if (!isRecord(value)) {
+    return err(`${field} must be an object`);
+  }
+  const unknownKeys = Object.keys(value).filter(
+    (k) => !VALID_TASK_VARIANT_KEYS.has(k)
+  );
+  if (unknownKeys.length > 0) {
+    return err(
+      `${field} contains unknown key(s): ${unknownKeys.join(', ')}. Valid keys: ${Array.from(VALID_TASK_VARIANT_KEYS).join(', ')}`
+    );
+  }
+  if (!isNonEmptyString(value.id)) {
+    return err(`${field}.id must be a non-empty string`);
+  }
+  const trimmedId = value.id.trim();
+  if (trimmedId.length > MAX_VARIANT_ID_LEN) {
+    return err(`${field}.id must not exceed ${MAX_VARIANT_ID_LEN} characters`);
+  }
+  if (typeof value.executor !== 'string' || !VALID_EXECUTORS.has(value.executor)) {
+    return err(
+      `${field}.executor must be one of: ${Array.from(VALID_EXECUTORS).join(', ')}`
+    );
+  }
+
+  const variant: TaskVariant = {
+    id: trimmedId,
+    executor: value.executor as ExecutorKind
+  };
+
+  if (value.label !== undefined) {
+    if (!isNonEmptyString(value.label)) {
+      return err(`${field}.label must be a non-empty string`);
+    }
+    variant.label = value.label.trim();
+  }
+
+  if (value.entrypoint !== undefined) {
+    if (!isNonEmptyString(value.entrypoint)) {
+      return err(`${field}.entrypoint must be a non-empty string`);
+    }
+    variant.entrypoint = value.entrypoint.trim();
+  }
+
+  if (value.payload !== undefined) {
+    if (!isRecord(value.payload)) {
+      return err(`${field}.payload must be an object`);
+    }
+    if (variant.executor === 'command') {
+      const cmdRes = validateCommandPayload(value.payload, `${field}.payload`);
+      if (!cmdRes.ok) {
+        return cmdRes;
+      }
+    }
+    variant.payload = value.payload;
+  } else if (variant.executor === 'command') {
+    return err(`${field}.payload.command must be a non-empty string`);
+  }
+
+  if (value.assets !== undefined) {
+    const assetsRes = validateAssets(value.assets, `${field}.assets`);
+    if (!assetsRes.ok) {
+      return assetsRes;
+    }
+    variant.assets = assetsRes.value;
+  }
+
+  if (value.requirements !== undefined) {
+    const reqRes = validateRequirements(value.requirements, `${field}.requirements`);
+    if (!reqRes.ok) {
+      return reqRes;
+    }
+    variant.requirements = reqRes.value;
+  }
+
+  if (value.scheduling !== undefined) {
+    const schedRes = validateSchedulingHints(value.scheduling, `${field}.scheduling`);
+    if (!schedRes.ok) {
+      return schedRes;
+    }
+    variant.scheduling = schedRes.value;
+  }
+
+  if (value.speedMultiplier !== undefined) {
+    if (
+      !isFiniteNumber(value.speedMultiplier) ||
+      value.speedMultiplier <= 0 ||
+      value.speedMultiplier > MAX_SPEED_MULTIPLIER
+    ) {
+      return err(
+        `${field}.speedMultiplier must be a positive finite number <= ${MAX_SPEED_MULTIPLIER}`
+      );
+    }
+    variant.speedMultiplier = value.speedMultiplier;
+  }
+
+  return ok(variant);
+}
+
+/**
+ * Validates an array of 1..16 `TaskVariant` entries with unique IDs.
+ */
+export function validateTaskVariants(
+  value: unknown,
+  field = 'variants'
+): ValidationResult<TaskVariant[]> {
+  if (!Array.isArray(value)) {
+    return err(`${field} must be an array`);
+  }
+  if (value.length === 0 || value.length > MAX_TASK_VARIANTS) {
+    return err(
+      `${field} must contain between 1 and ${MAX_TASK_VARIANTS} variants`
+    );
+  }
+
+  const out: TaskVariant[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < value.length; i++) {
+    const res = validateTaskVariant(value[i], `${field}[${i}]`);
+    if (!res.ok) {
+      return res;
+    }
+    if (seenIds.has(res.value.id)) {
+      return err(
+        `${field}[${i}].id duplicates an earlier variant id "${res.value.id}"`
+      );
+    }
+    seenIds.add(res.value.id);
+    out.push(res.value);
+  }
+
+  return ok(out);
+}
+
 function validateAssetUrl(raw: string, field: string): ValidationResult<string> {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
@@ -354,9 +774,18 @@ function validateCommandPayload(
     if (!Array.isArray(value.args)) {
       return err(`${field}.args must be an array of strings`);
     }
+    if (value.args.length > MAX_COMMAND_ARGS) {
+      return err(`${field}.args must not exceed ${MAX_COMMAND_ARGS} entries`);
+    }
     for (let i = 0; i < value.args.length; i++) {
-      if (typeof value.args[i] !== 'string') {
+      const arg = value.args[i];
+      if (typeof arg !== 'string') {
         return err(`${field}.args[${i}] must be a string`);
+      }
+      if (arg.length > MAX_COMMAND_ARG_LEN) {
+        return err(
+          `${field}.args[${i}] must not exceed ${MAX_COMMAND_ARG_LEN} characters`
+        );
       }
     }
   }
@@ -378,15 +807,46 @@ function validateCommandPayload(
   }
   if (
     value.timeoutMs !== undefined &&
-    (!isFiniteNumber(value.timeoutMs) || value.timeoutMs <= 0)
+    (!isFiniteNumber(value.timeoutMs) ||
+      value.timeoutMs <= 0 ||
+      value.timeoutMs > MAX_TIMEOUT_MS)
   ) {
-    return err(`${field}.timeoutMs must be a positive finite number`);
+    return err(
+      `${field}.timeoutMs must be a positive finite number <= ${MAX_TIMEOUT_MS}`
+    );
   }
   if (
     value.metricPattern !== undefined &&
     !isNonEmptyString(value.metricPattern)
   ) {
     return err(`${field}.metricPattern must be a non-empty string`);
+  }
+  if (value.verifyOutputs !== undefined) {
+    if (!Array.isArray(value.verifyOutputs)) {
+      return err(`${field}.verifyOutputs must be an array of non-empty strings`);
+    }
+    if (value.verifyOutputs.length > MAX_VERIFY_OUTPUTS) {
+      return err(
+        `${field}.verifyOutputs must not exceed ${MAX_VERIFY_OUTPUTS} entries`
+      );
+    }
+    for (let i = 0; i < value.verifyOutputs.length; i++) {
+      const outputPath = value.verifyOutputs[i];
+      if (!isNonEmptyString(outputPath)) {
+        return err(`${field}.verifyOutputs[${i}] must be a non-empty string`);
+      }
+      if (outputPath.length > MAX_VERIFY_OUTPUT_LEN) {
+        return err(
+          `${field}.verifyOutputs[${i}] must not exceed ${MAX_VERIFY_OUTPUT_LEN} characters`
+        );
+      }
+    }
+  }
+  if (
+    value.requestedBackend !== undefined &&
+    !isNonEmptyString(value.requestedBackend)
+  ) {
+    return err(`${field}.requestedBackend must be a non-empty string`);
   }
   if (
     value.scriptAsset !== undefined &&
@@ -397,29 +857,85 @@ function validateCommandPayload(
   return ok(value);
 }
 
-function validateTaskSpec(value: unknown, field: string): ValidationResult<TaskSpec> {
+export function validateTaskSpec(
+  value: unknown,
+  field = 'task',
+  hasJobDefaultVariants = false
+): ValidationResult<TaskSpec> {
   if (!isRecord(value)) {
     return err(`${field} must be an object`);
   }
-  if (typeof value.executor !== 'string' || !VALID_EXECUTORS.has(value.executor)) {
+
+  let validatedVariants: TaskVariant[] | undefined;
+  if (value.variants !== undefined) {
+    const variantsRes = validateTaskVariants(value.variants, `${field}.variants`);
+    if (!variantsRes.ok) {
+      return variantsRes;
+    }
+    validatedVariants = variantsRes.value;
+  }
+
+  const hasVariants = validatedVariants !== undefined && validatedVariants.length > 0;
+
+  let resolvedExecutor: ExecutorKind | undefined;
+  if (value.executor === undefined) {
+    if (hasVariants) {
+      resolvedExecutor = validatedVariants![0]!.executor;
+    } else if (!hasJobDefaultVariants) {
+      return err(
+        `${field}.executor must be one of: ${Array.from(VALID_EXECUTORS).join(', ')}`
+      );
+    }
+  } else if (typeof value.executor !== 'string' || !VALID_EXECUTORS.has(value.executor)) {
     return err(
       `${field}.executor must be one of: ${Array.from(VALID_EXECUTORS).join(', ')}`
     );
+  } else {
+    resolvedExecutor = value.executor as ExecutorKind;
   }
-  if (!isRecord(value.payload)) {
+
+  let resolvedPayload: Record<string, unknown> | undefined;
+  if (value.payload === undefined) {
+    if (hasVariants) {
+      resolvedPayload = validatedVariants![0]!.payload ?? {};
+    } else if (!hasJobDefaultVariants || resolvedExecutor === 'command') {
+      return err(`${field}.payload must be an object`);
+    }
+  } else if (!isRecord(value.payload)) {
     return err(`${field}.payload must be an object`);
+  } else {
+    resolvedPayload = value.payload;
   }
-  if (value.executor === 'command') {
-    const cmdRes = validateCommandPayload(value.payload, `${field}.payload`);
+
+  if (resolvedExecutor === 'command' && resolvedPayload !== undefined) {
+    const cmdRes = validateCommandPayload(resolvedPayload, `${field}.payload`);
     if (!cmdRes.ok) {
       return cmdRes;
     }
   }
 
-  const task: TaskSpec = {
-    executor: value.executor as ExecutorKind,
-    payload: value.payload
-  };
+  const task: TaskSpecBase & {
+    executor?: ExecutorKind;
+    payload?: Record<string, unknown>;
+    variants?: TaskVariant[];
+  } = {};
+  if (resolvedExecutor !== undefined) {
+    task.executor = resolvedExecutor;
+  }
+  if (resolvedPayload !== undefined) {
+    task.payload = resolvedPayload;
+  }
+
+  if (validatedVariants !== undefined) {
+    task.variants = validatedVariants;
+  }
+  if (value.scheduling !== undefined) {
+    const schedRes = validateSchedulingHints(value.scheduling, `${field}.scheduling`);
+    if (!schedRes.ok) {
+      return schedRes;
+    }
+    task.scheduling = schedRes.value;
+  }
 
   if (value.id !== undefined) {
     if (!isNonEmptyString(value.id)) {
@@ -481,7 +997,7 @@ function validateTaskSpec(value: unknown, field: string): ValidationResult<TaskS
     task.timeoutMs = value.timeoutMs;
   }
 
-  return ok(task);
+  return ok(task as TaskSpec);
 }
 
 /**
@@ -651,6 +1167,17 @@ export function validateCapabilities(
     out.python = py;
   }
 
+  if (input.cachedAssetHashes !== undefined) {
+    const hashesRes = validateCachedAssetHashes(
+      input.cachedAssetHashes,
+      'capabilities.cachedAssetHashes'
+    );
+    if (!hashesRes.ok) {
+      return hashesRes;
+    }
+    out.cachedAssetHashes = hashesRes.value;
+  }
+
   return ok(out);
 }
 
@@ -724,6 +1251,26 @@ export function validateJobSpec(input: unknown): ValidationResult<JobSpec> {
     }
     job.defaultAssets = assetsRes.value;
   }
+  if (input.defaultScheduling !== undefined) {
+    const schedRes = validateSchedulingHints(
+      input.defaultScheduling,
+      'job.defaultScheduling'
+    );
+    if (!schedRes.ok) {
+      return schedRes;
+    }
+    job.defaultScheduling = schedRes.value;
+  }
+  if (input.defaultVariants !== undefined) {
+    const variantsRes = validateTaskVariants(
+      input.defaultVariants,
+      'job.defaultVariants'
+    );
+    if (!variantsRes.ok) {
+      return variantsRes;
+    }
+    job.defaultVariants = variantsRes.value;
+  }
   if (input.priority !== undefined) {
     if (!isFiniteNumber(input.priority)) {
       return err('job.priority must be a finite number');
@@ -756,9 +1303,15 @@ export function validateJobSpec(input: unknown): ValidationResult<JobSpec> {
     job.dependsOn = deps;
   }
 
+  const hasJobDefaultVariants =
+    job.defaultVariants !== undefined && job.defaultVariants.length > 0;
   const seenTaskIds = new Set<string>();
   for (let i = 0; i < input.tasks.length; i++) {
-    const taskRes = validateTaskSpec(input.tasks[i], `job.tasks[${i}]`);
+    const taskRes = validateTaskSpec(
+      input.tasks[i],
+      `job.tasks[${i}]`,
+      hasJobDefaultVariants
+    );
     if (!taskRes.ok) {
       return taskRes;
     }

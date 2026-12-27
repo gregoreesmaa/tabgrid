@@ -219,7 +219,9 @@ function getHardwareAcceleratorBadges(caps: DeviceCapabilities): string[] {
     (caps.mlFrameworks ?? []).map((f) => String(f).trim().toLowerCase())
   );
   const lowerTags = new Set(
-    (caps.tags ?? []).map((t) => t.trim().toLowerCase())
+    (Array.isArray(caps.tags) ? caps.tags : [])
+      .filter((t): t is string => typeof t === 'string')
+      .map((t) => t.trim().toLowerCase())
   );
   const detectedBackend = !caps.webgpu ? getNativeGpuBackend(caps) : null;
 
@@ -295,13 +297,51 @@ function formatGpuMemoryLabel(caps: DeviceCapabilities): string | null {
     }
     return `${Math.round(caps.unifiedMemoryMb)} MiB unified`;
   }
-  for (const tag of caps.tags ?? []) {
+  for (const tag of Array.isArray(caps.tags) ? caps.tags : []) {
+    if (typeof tag !== 'string') {
+      continue;
+    }
     const match = /^vram[-_:]?(\d+(?:\.\d+)?)\s*(gb|gib|mb|mib)$/i.exec(tag.trim());
     if (match) {
       return `${match[1]} ${match[2].toUpperCase()} VRAM`;
     }
   }
   return null;
+}
+
+const CACHED_ASSET_HASH_RE = /^[0-9a-f]{8,64}$/i;
+
+function getCachedAssetSummary(
+  caps: DeviceCapabilities
+): { count: number; label: string; title: string } | null {
+  const rawHashes = caps.cachedAssetHashes;
+  if (!Array.isArray(rawHashes)) {
+    return null;
+  }
+  const hashes: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawHashes) {
+    if (typeof entry !== 'string') {
+      continue;
+    }
+    const normalized = entry.trim().toLowerCase();
+    if (!CACHED_ASSET_HASH_RE.test(normalized) || seen.has(normalized)) {
+      continue;
+    }
+    seen.add(normalized);
+    hashes.push(normalized);
+  }
+  if (hashes.length === 0) {
+    return null;
+  }
+  const previewLimit = 8;
+  const shown = hashes.slice(0, previewLimit).map((hash) => hash.slice(0, 12));
+  const suffix = hashes.length > previewLimit ? `, +${hashes.length - previewLimit} more` : '';
+  return {
+    count: hashes.length,
+    label: `${hashes.length} cached`,
+    title: `Cached asset hashes (${hashes.length}): ${shown.join(', ')}${suffix}`
+  };
 }
 
 function initialRadarOpen(): boolean {
@@ -898,6 +938,7 @@ export function FleetPanel(props: FleetPanelProps) {
                       const batteryBadge = () => getBatteryBadge(worker());
                       const acceleratorBadges = () => getHardwareAcceleratorBadges(caps());
                       const gpuMemoryLabel = () => formatGpuMemoryLabel(caps());
+                      const cacheSummary = () => getCachedAssetSummary(caps());
 
                       return (
                         <tr
@@ -1054,6 +1095,20 @@ export function FleetPanel(props: FleetPanelProps) {
                                       : 'OPFS'}
                                   </span>
                                 </Show>
+                                <Show when={cacheSummary()}>
+                                  {(cache) => (
+                                    <>
+                                      <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
+                                      <span
+                                        data-testid="worker-cache-badge"
+                                        class="inline-flex items-center rounded border border-emerald-500/25 bg-emerald-500/[0.08] px-1.5 py-px font-mono text-[10px] font-medium tabular-nums text-emerald-300 light:text-emerald-700"
+                                        title={cache().title}
+                                      >
+                                        {cache().label}
+                                      </span>
+                                    </>
+                                  )}
+                                </Show>
                                 <span class="text-dim" aria-hidden="true">{'\u00b7'}</span>
                                 <span data-testid="worker-cpu-flops">
                                   {typeof caps().cpuGflops === 'number' && Number.isFinite(caps().cpuGflops) && caps().cpuGflops! > 0
@@ -1076,7 +1131,7 @@ export function FleetPanel(props: FleetPanelProps) {
                                 </span>
                               </div>
 
-                              <Show when={caps().tags.length > 0}>
+                              <Show when={Array.isArray(caps().tags) && caps().tags.length > 0}>
                                 <div class="mt-0.5 flex flex-wrap items-center gap-1">
                                   <For each={caps().tags}>
                                     {(tag) => (

@@ -11,7 +11,14 @@ const TASKS_BODY_SQL = `(
   entrypoint TEXT,
   payload_json TEXT NOT NULL,
   assets_json TEXT NOT NULL,
+  base_executor TEXT,
+  base_entrypoint TEXT,
+  base_payload_json TEXT,
+  base_assets_json TEXT,
   requirements_json TEXT,
+  scheduling_json TEXT,
+  variants_json TEXT,
+  selected_variant_id TEXT,
   status TEXT NOT NULL CHECK (status IN ('pending', 'leased', 'completed', 'failed', 'cancelled')),
   priority REAL NOT NULL DEFAULT 0,
   attempts INTEGER NOT NULL DEFAULT 0,
@@ -111,6 +118,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'failed', 'cancelled')),
   priority REAL NOT NULL DEFAULT 0,
   depends_on_json TEXT,
+  default_scheduling_json TEXT,
+  default_variants_json TEXT,
   total_tasks INTEGER NOT NULL,
   pending_tasks INTEGER NOT NULL,
   leased_tasks INTEGER NOT NULL,
@@ -151,6 +160,17 @@ CREATE TABLE IF NOT EXISTS diagnostic_events (
   context_json TEXT
 );
 
+CREATE TABLE IF NOT EXISTS worker_throughput_stats (
+  worker_id TEXT NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
+  executor TEXT NOT NULL,
+  profile TEXT NOT NULL DEFAULT '',
+  ewma_duration_ms REAL NOT NULL,
+  sample_count INTEGER NOT NULL DEFAULT 0,
+  fail_ewma REAL NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (worker_id, executor, profile)
+);
+
 CREATE INDEX IF NOT EXISTS idx_jobs_status_priority
   ON jobs (status, priority DESC, created_at ASC);
 
@@ -176,13 +196,22 @@ CREATE INDEX IF NOT EXISTS idx_diagnostic_events_cat_time
 
 const JOB_MIGRATIONS: ReadonlyArray<{ name: string; definition: string }> = [
   { name: 'owner', definition: 'TEXT' },
-  { name: 'depends_on_json', definition: 'TEXT' }
+  { name: 'depends_on_json', definition: 'TEXT' },
+  { name: 'default_scheduling_json', definition: 'TEXT' },
+  { name: 'default_variants_json', definition: 'TEXT' }
 ];
 
 const TASK_MIGRATIONS: ReadonlyArray<{ name: string; definition: string }> = [
   { name: 'checkpoint_json', definition: 'TEXT' },
   { name: 'goal_json', definition: 'TEXT' },
-  { name: 'resumed_from_checkpoint', definition: 'INTEGER NOT NULL DEFAULT 0' }
+  { name: 'resumed_from_checkpoint', definition: 'INTEGER NOT NULL DEFAULT 0' },
+  { name: 'scheduling_json', definition: 'TEXT' },
+  { name: 'variants_json', definition: 'TEXT' },
+  { name: 'selected_variant_id', definition: 'TEXT' },
+  { name: 'base_executor', definition: 'TEXT' },
+  { name: 'base_entrypoint', definition: 'TEXT' },
+  { name: 'base_payload_json', definition: 'TEXT' },
+  { name: 'base_assets_json', definition: 'TEXT' }
 ];
 
 const WORKER_MIGRATIONS: ReadonlyArray<{ name: string; definition: string }> = [

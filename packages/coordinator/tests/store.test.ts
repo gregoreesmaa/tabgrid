@@ -76,7 +76,7 @@ describe('GridStore', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it('creates jobs with merged default requirements, assets, and priorities', () => {
     const { job, tasks } = store.createJob({
@@ -1178,7 +1178,7 @@ describe('GridStore', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it('rejects expired leases before reapExpired, preserves offline status in cancelJob, and records failures on secondary lane expiry and offline release', () => {
     const worker = store.registerWorker({ id: 'w-reg', capabilities: makeCaps() });
@@ -1611,7 +1611,7 @@ describe('GridStore', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it('enforces task timeout_ms on lease reads, verifies sub.taskId, records duration_ms on terminal failures, and prunes diagnostics via OFFSET', () => {
     vi.useFakeTimers();

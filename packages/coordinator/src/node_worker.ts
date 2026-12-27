@@ -2819,11 +2819,57 @@ export function terminateProcessTree(
 }
 
 const DEFAULT_ASSET_CACHE_MAX_MB = 2048;
+const MAX_DISK_CACHE_AFFINITY_HASHES = 64;
+const MAX_MRU_HASH_ENTRIES = 256;
 const DEFAULT_MAX_STRUCTURED_RESULT_BYTES = 2 * 1024 * 1024;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const SHA256_HEX_64_RE = /^[a-f0-9]{64}$/i;
+
+function extractDiskCacheSha256Hex(fileName: string): string | null {
+  if (!fileName || fileName.startsWith('.') || fileName.endsWith('.tmp')) {
+    return null;
+  }
+  const lower = fileName.toLowerCase();
+  if (!lower.startsWith('sha256-')) {
+    return null;
+  }
+  const candidate = lower.slice('sha256-'.length);
+  return /^[a-f0-9]{64}$/.test(candidate) ? candidate : null;
+}
+
+function mergeCachedAssetHashes(
+  primary: readonly string[],
+  secondary: readonly string[] = [],
+  maxCount = MAX_DISK_CACHE_AFFINITY_HASHES
+): string[] {
+  const limit =
+    typeof maxCount === 'number' && Number.isFinite(maxCount)
+      ? Math.max(0, Math.min(MAX_DISK_CACHE_AFFINITY_HASHES, Math.floor(maxCount)))
+      : MAX_DISK_CACHE_AFFINITY_HASHES;
+  if (limit === 0) {
+    return [];
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const list of [primary, secondary]) {
+    for (const raw of list) {
+      if (typeof raw !== 'string') {
+        continue;
+      }
+      const norm = raw.trim().toLowerCase();
+      if (!/^[a-f0-9]{8,64}$/.test(norm) || seen.has(norm)) {
+        continue;
+      }
+      seen.add(norm);
+      out.push(norm);
+      if (out.length >= limit) {
+        return out;
+      }
+    }
+  }
+  return out;
+}
 const INLINE_EXEC_FLAGS = new Set(['-c', '-e', '-m', '--eval', '-p', '--print']);
-const EXPLICIT_SCRIPT_EXT_RE = /\.(py|mjs|cjs|js|ts|mts|cts|sh|bash|zsh|ps1|rb|pl|lua|r)$/i;
 
 /**
  * Validates a cache or materialized asset filename, rejecting empty values,
@@ -2932,6 +2978,7 @@ export class AssetDiskCache {
   private readonly baseUrl?: string;
   private readonly inFlight = new Map<string, Promise<AssetDiskCacheResult>>();
   private readonly activeLeases = new Map<string, number>();
+  private readonly mruHashes = new Map<string, string>();
   private lruQueue: Promise<void> = Promise.resolve();
 
   constructor(opts: AssetDiskCacheOptions = {}) {
@@ -2954,6 +3001,89 @@ export class AssetDiskCache {
 
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.baseUrl = opts.baseUrl?.trim() ? opts.baseUrl.trim() : undefined;
+    this.scanCacheDirOnStartup();
+  }
+
+  private touchMruHash(sha256: string, fileName?: string): void {
+    const normalized = sha256.trim().toLowerCase();
+    if (!SHA256_HEX_64_RE.test(normalized)) {
+      return;
+    }
+    const storedName = fileName ?? this.mruHashes.get(normalized) ?? `sha256-${normalized}`;
+    this.mruHashes.delete(normalized);
+    this.mruHashes.set(normalized, storedName);
+    while (this.mruHashes.size > MAX_MRU_HASH_ENTRIES) {
+      const oldestKey = this.mruHashes.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.mruHashes.delete(oldestKey);
+    }
+  }
+
+  private removeMruHash(sha256: string): void {
+    const normalized = sha256.trim().toLowerCase();
+    this.mruHashes.delete(normalized);
+  }
+
+  private scanCacheDirOnStartup(): void {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(this.cacheDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const found: Array<{ hash: string; fileName: string; mtimeMs: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) {
+        continue;
+      }
+      const hash = extractDiskCacheSha256Hex(entry.name);
+      if (!hash) {
+        continue;
+      }
+      try {
+        const st = fs.lstatSync(path.join(this.cacheDir, entry.name));
+        if (st.isSymbolicLink() || !st.isFile()) {
+          continue;
+        }
+        found.push({ hash, fileName: entry.name, mtimeMs: st.mtimeMs });
+      } catch {
+        // Ignore entries removed concurrently during startup scan.
+      }
+    }
+    found.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const item of found) {
+      this.touchMruHash(item.hash, item.fileName);
+    }
+  }
+
+  /**
+   * Returns up to `Math.min(64, maxCount)` most-recently-used lowercase
+   * 64-character SHA-256 hex hashes of cached files in `cacheDir`.
+   */
+  listCachedAssetHashes(maxCount = MAX_DISK_CACHE_AFFINITY_HASHES): string[] {
+    const limit =
+      typeof maxCount === 'number' && Number.isFinite(maxCount)
+        ? Math.max(0, Math.min(MAX_DISK_CACHE_AFFINITY_HASHES, Math.floor(maxCount)))
+        : MAX_DISK_CACHE_AFFINITY_HASHES;
+    if (limit === 0 || this.mruHashes.size === 0) {
+      return [];
+    }
+    const ordered = Array.from(this.mruHashes.keys());
+    const out: string[] = [];
+    for (let i = ordered.length - 1; i >= 0; i--) {
+      const hash = ordered[i]!;
+      const fileName = this.mruHashes.get(hash) ?? `sha256-${hash}`;
+      if (!fs.existsSync(path.join(this.cacheDir, fileName))) {
+        this.mruHashes.delete(hash);
+        continue;
+      }
+      if (out.length < limit) {
+        out.push(hash);
+      }
+    }
+    return out;
   }
 
   acquirePath(filePath: string): void {
@@ -3006,12 +3136,18 @@ export class AssetDiskCache {
     if (existingStat !== null) {
       if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
         await fs.promises.unlink(targetPath).catch(() => {});
+        if (expectedSha256) {
+          this.removeMruHash(expectedSha256);
+        }
         throw new Error(
           `Refusing unsafe cache entry "${cacheKey}": target is not a regular file`
         );
       }
       const now = new Date();
       await fs.promises.utimes(targetPath, now, now).catch(() => {});
+      if (expectedSha256) {
+        this.touchMruHash(expectedSha256);
+      }
       await this.enforceLruBudget(targetPath);
       return {
         filePath: targetPath,
@@ -3140,6 +3276,9 @@ export class AssetDiskCache {
       await fs.promises.rename(tmpPath, targetPath);
       const now = new Date();
       await fs.promises.utimes(targetPath, now, now).catch(() => {});
+      if (expectedSha256) {
+        this.touchMruHash(actualSha256);
+      }
       await this.enforceLruBudget(targetPath);
 
       return {
@@ -3217,6 +3356,10 @@ export class AssetDiskCache {
       try {
         await fs.promises.unlink(item.filePath);
         totalBytes -= item.size;
+        const evictedHash = extractDiskCacheSha256Hex(itemCacheKey);
+        if (evictedHash) {
+          this.removeMruHash(evictedHash);
+        }
       } catch {
         // Ignore removal errors.
       }
@@ -3277,31 +3420,29 @@ function resolveAssetEntryFilename(asset: AssetRef & { filename?: unknown }): st
   return validateCacheFilename(deriveSafeAssetFilenameFromUrl(asset.url));
 }
 
-function hasExplicitScriptArg(
+export function resolveEffectiveScriptArgs(
   args: readonly string[],
   scriptDestPath: string,
   scriptFilename: string,
   scriptAssetRaw: string | undefined
-): boolean {
-  if (args.length === 0) {
-    return false;
+): string[] {
+  const nextArgs = [...args];
+  if (nextArgs.includes(scriptDestPath)) {
+    return nextArgs;
   }
-  for (const arg of args) {
-    if (INLINE_EXEC_FLAGS.has(arg)) {
-      return true;
-    }
-    if (
-      arg === scriptDestPath ||
+  const matchIdx = nextArgs.findIndex(
+    (arg) =>
       arg === scriptFilename ||
       (scriptAssetRaw !== undefined && arg === scriptAssetRaw)
-    ) {
-      return true;
-    }
-    if (!arg.startsWith('-') && EXPLICIT_SCRIPT_EXT_RE.test(arg)) {
-      return true;
-    }
+  );
+  if (matchIdx !== -1) {
+    nextArgs[matchIdx] = scriptDestPath;
+    return nextArgs;
   }
-  return false;
+  if (nextArgs.some((arg) => INLINE_EXEC_FLAGS.has(arg))) {
+    return nextArgs;
+  }
+  return [scriptDestPath, ...nextArgs];
 }
 
 async function readStructuredResultFile(
@@ -3608,16 +3749,12 @@ export class CommandExecutor implements TaskExecutor {
         env.TABGRID_ASSETS_DIR = assetsDir;
         if (scriptDestPath && scriptFilename) {
           env.TABGRID_SCRIPT_PATH = scriptDestPath;
-          if (
-            !hasExplicitScriptArg(
-              effectiveArgs,
-              scriptDestPath,
-              scriptFilename,
-              scriptAssetRaw
-            )
-          ) {
-            effectiveArgs = [scriptDestPath, ...effectiveArgs];
-          }
+          effectiveArgs = resolveEffectiveScriptArgs(
+            effectiveArgs,
+            scriptDestPath,
+            scriptFilename,
+            scriptAssetRaw
+          );
         }
       }
 
@@ -4989,6 +5126,24 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
     clientOptions.fetchImpl = sameOriginAuthFetch;
   }
   const client = new GridClient(normalizedUrl, clientOptions);
+  const diskAssetCache = new AssetDiskCache({
+    cacheDir: opts.assetCacheDir,
+    maxBytes: opts.assetCacheMaxBytes,
+    baseUrl: normalizedUrl,
+    ...(sameOriginAuthFetch ? { fetchImpl: sameOriginAuthFetch } : {})
+  });
+  const cacheOptions: OpfsAssetCacheOptions = {
+    baseUrl: normalizedUrl,
+    ...(sameOriginAuthFetch ? { fetchImpl: sameOriginAuthFetch } : {})
+  };
+  const cache = new OpfsAssetCache(cacheOptions);
+  const origOpfsListCachedAssetHashes = cache.listCachedAssetHashes.bind(cache);
+  cache.listCachedAssetHashes = (maxCount = MAX_DISK_CACHE_AFFINITY_HASHES): string[] =>
+    mergeCachedAssetHashes(
+      diskAssetCache.listCachedAssetHashes(maxCount),
+      origOpfsListCachedAssetHashes(maxCount),
+      maxCount
+    );
   const batteryReader = opts.readBattery ?? readHostBattery;
   const gpuCacheState = createPeriodicGpuTelemetryCache();
   const gpuTelemetryReader =
@@ -4998,41 +5153,76 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
         capabilities: node.getCapabilities(),
         cacheState: gpuCacheState
       }));
+  const origRegister = client.register.bind(client);
+  let lastAckedAssetHashesKey: string | null = null;
+  const computeHashesKey = (hashes: readonly string[] | undefined): string =>
+    hashes && hashes.length > 0 ? hashes.join(',') : '';
+
+  client.register = async (payload) => {
+    const res = await origRegister(payload);
+    lastAckedAssetHashesKey = computeHashesKey(
+      payload.capabilities?.cachedAssetHashes
+    );
+    return res;
+  };
+
   const origHeartbeat = client.heartbeat.bind(client);
   client.heartbeat = async (workerId, body = {}) => {
-    if (body.telemetry) {
+    const bodyWithAffinity = body as typeof body & { cachedAssetHashes?: string[] };
+    const cachedHashes = cache.listCachedAssetHashes(MAX_DISK_CACHE_AFFINITY_HASHES);
+    const nextHashesKey = computeHashesKey(cachedHashes);
+    let nextBody: typeof body & { cachedAssetHashes?: string[] } = {
+      ...bodyWithAffinity
+    };
+    if (nextBody.capabilities?.cachedAssetHashes !== undefined) {
+      const { cachedAssetHashes: _ignored, ...restCaps } = nextBody.capabilities;
+      nextBody.capabilities = restCaps;
+    }
+    delete nextBody.cachedAssetHashes;
+
+    const hasChanged = nextHashesKey !== lastAckedAssetHashesKey;
+    if (hasChanged) {
+      if (cachedHashes.length > 0) {
+        nextBody.cachedAssetHashes = cachedHashes;
+      } else if (lastAckedAssetHashesKey !== null && lastAckedAssetHashesKey !== '') {
+        nextBody.cachedAssetHashes = [];
+      }
+    }
+
+    if (nextBody.telemetry) {
       const [battery, gpu] = await Promise.all([
-        body.telemetry.batteryLevel === undefined
+        nextBody.telemetry.batteryLevel === undefined
           ? batteryReader().catch(() => undefined)
           : Promise.resolve(undefined),
-        body.telemetry.gpu === undefined
+        nextBody.telemetry.gpu === undefined
           ? gpuTelemetryReader().catch(() => undefined)
           : Promise.resolve(undefined)
       ]);
       if (battery || gpu) {
         const enrichedTelemetry: RunnerPerformanceTelemetry = {
-          ...body.telemetry,
-          ...(battery && body.telemetry.batteryLevel === undefined
+          ...nextBody.telemetry,
+          ...(battery && nextBody.telemetry.batteryLevel === undefined
             ? { batteryLevel: battery.batteryLevel }
             : {}),
           ...(battery &&
-          body.telemetry.batteryCharging === undefined &&
+          nextBody.telemetry.batteryCharging === undefined &&
           battery.batteryCharging !== undefined
             ? { batteryCharging: battery.batteryCharging }
             : {}),
-          ...(gpu && body.telemetry.gpu === undefined ? { gpu } : {})
+          ...(gpu && nextBody.telemetry.gpu === undefined ? { gpu } : {})
         };
-        return origHeartbeat(workerId, { ...body, telemetry: enrichedTelemetry });
+        const res = await origHeartbeat(workerId, {
+          ...nextBody,
+          telemetry: enrichedTelemetry
+        });
+        lastAckedAssetHashesKey = nextHashesKey;
+        return res;
       }
     }
-    return origHeartbeat(workerId, body);
+    const res = await origHeartbeat(workerId, nextBody);
+    lastAckedAssetHashesKey = nextHashesKey;
+    return res;
   };
-  const diskAssetCache = new AssetDiskCache({
-    cacheDir: opts.assetCacheDir,
-    maxBytes: opts.assetCacheMaxBytes,
-    baseUrl: normalizedUrl,
-    ...(sameOriginAuthFetch ? { fetchImpl: sameOriginAuthFetch } : {})
-  });
   const registry = createDefaultRegistry({ baseUrl: normalizedUrl });
   registry.register(
     new CommandExecutor({
@@ -5059,11 +5249,6 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
       });
     }
   }
-  const cacheOptions: OpfsAssetCacheOptions = {
-    baseUrl: normalizedUrl,
-    ...(sameOriginAuthFetch ? { fetchImpl: sameOriginAuthFetch } : {})
-  };
-  const cache = new OpfsAssetCache(cacheOptions);
   let registeredNativeOrt: OnnxRuntimeNodeModule | null = null;
   let registeredNativeGpu: GpuLike | null = null;
 
@@ -5303,6 +5488,13 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
         });
       if (explicitGpuConcurrency === undefined && hasGpu) {
         node.setGpuConcurrency(1);
+      }
+      const cachedAssetHashes = cache.listCachedAssetHashes(MAX_DISK_CACHE_AFFINITY_HASHES);
+      if (cachedAssetHashes.length > 0) {
+        return {
+          ...probed.capabilities,
+          cachedAssetHashes
+        };
       }
       return probed.capabilities;
     },

@@ -1,14 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  computeAssetCacheAffinityBonus,
+  estimateTaskDurationMs,
+  ewmaStatsKey,
+  expandWorkloadProfile,
   isGpuTask,
   scoreWorkerFit,
+  selectBestTaskVariant,
+  shouldHoldForFasterWorker,
+  simulateJobMakespan,
+  taskProfileKey,
+  validateCachedAssetHashes,
   type AssetRef,
   type BootFailuresSummary,
   type ClusterSnapshot,
   type ClusterStats,
   type DeviceCapabilities,
   type DeviceMetrics,
+  type EwmaDurationStat,
+  type EwmaStatsMap,
   type ExecutionRecord,
   type ExecutionStatus,
   type ExecutorKind,
@@ -18,8 +29,12 @@ import {
   type JobSpec,
   type JobStatus,
   type LeaseGrant,
+  type MakespanPlanResult,
   type MetricsSnapshot,
   type RunnerPerformanceTelemetry,
+  type SchedulerTaskInput,
+  type SchedulerWorkerView,
+  type SchedulingHints,
   type TaskCheckpoint,
   type TaskCheckpointSubmission,
   type TaskFailureSubmission,
@@ -28,6 +43,7 @@ import {
   type TaskRequirements,
   type TaskResultSubmission,
   type TaskStatus,
+  type TaskVariant,
   type TimelineBucket,
   type WorkerRecord,
   type WorkerStatus,
@@ -137,6 +153,21 @@ export interface DiagnosticsQueryOptions {
   limit?: number;
 }
 
+export interface WorkerThroughputStatRecord {
+  workerId: string;
+  executor: ExecutorKind;
+  profile: string;
+  ewmaDurationMs: number;
+  sampleCount: number;
+  failEwma: number;
+  updatedAt: number;
+}
+
+type ExtendedSchedulingHints = SchedulingHints & {
+  allowStragglerHold?: boolean;
+  maxHoldMs?: number;
+};
+
 interface JobRow {
   id: string;
   name: string;
@@ -146,6 +177,8 @@ interface JobRow {
   status: JobStatus;
   priority: number;
   depends_on_json: string | null;
+  default_scheduling_json: string | null;
+  default_variants_json: string | null;
   total_tasks: number;
   pending_tasks: number;
   leased_tasks: number;
@@ -155,6 +188,16 @@ interface JobRow {
   created_at: number;
   updated_at: number;
   finished_at: number | null;
+}
+
+interface WorkerThroughputRow {
+  worker_id: string;
+  executor: ExecutorKind;
+  profile: string;
+  ewma_duration_ms: number;
+  sample_count: number;
+  fail_ewma: number;
+  updated_at: number;
 }
 
 interface WorkerRow {
@@ -191,7 +234,14 @@ interface TaskRow {
   entrypoint: string | null;
   payload_json: string;
   assets_json: string;
+  base_executor: ExecutorKind | null;
+  base_entrypoint: string | null;
+  base_payload_json: string | null;
+  base_assets_json: string | null;
   requirements_json: string | null;
+  scheduling_json: string | null;
+  variants_json: string | null;
+  selected_variant_id: string | null;
   status: TaskStatus;
   priority: number;
   attempts: number;
@@ -280,6 +330,9 @@ const MAX_SNAPSHOT_JOBS = 200;
 const MAX_SNAPSHOT_BLOB_BYTES = 4_096;
 const MAX_TAGS = 64;
 const MAX_ASSETS = 128;
+const MAX_CACHED_ASSET_HASHES = 64;
+const MAX_WORKER_THROUGHPUT_STATS_PER_WORKER = 128;
+const EWMA_ALPHA = 0.25;
 const DEFAULT_WORKER_TELEMETRY_LIMIT = 100;
 const MAX_WORKER_TELEMETRY_SAMPLES = 500;
 const MAX_GLOBAL_WORKER_TELEMETRY_ROWS = 25_000;
@@ -428,10 +481,74 @@ function mapJobRow(row: JobRow): JobRecord {
       record.dependsOn = deps;
     }
   }
+  if (row.default_scheduling_json != null) {
+    record.defaultScheduling = JSON.parse(
+      row.default_scheduling_json
+    ) as SchedulingHints;
+  }
+  if (row.default_variants_json != null) {
+    const variants = JSON.parse(row.default_variants_json) as TaskVariant[];
+    if (Array.isArray(variants) && variants.length > 0) {
+      record.defaultVariants = variants;
+    }
+  }
   if (row.finished_at !== null) {
     record.finishedAt = row.finished_at;
   }
   return record;
+}
+
+function mergeSchedulingHints(
+  defaults?: SchedulingHints,
+  overrides?: SchedulingHints
+): ExtendedSchedulingHints | undefined {
+  if (!defaults && !overrides) {
+    return undefined;
+  }
+  const defExt = defaults as ExtendedSchedulingHints | undefined;
+  const ovrExt = overrides as ExtendedSchedulingHints | undefined;
+  const merged: ExtendedSchedulingHints = {
+    ...(defExt ?? {}),
+    ...(ovrExt ?? {})
+  };
+  if (defExt?.classWeights || ovrExt?.classWeights) {
+    merged.classWeights = {
+      ...(defExt?.classWeights ?? {}),
+      ...(ovrExt?.classWeights ?? {})
+    };
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function mergeCachedAssetHashes(
+  existing?: readonly string[],
+  fromCaps?: readonly string[],
+  fromTopLevel?: readonly string[]
+): string[] | undefined {
+  if (fromCaps === undefined && fromTopLevel === undefined) {
+    return existing ? [...existing] : undefined;
+  }
+  let validatedCaps: string[] | undefined;
+  if (fromCaps !== undefined) {
+    const res = validateCachedAssetHashes(fromCaps, 'capabilities.cachedAssetHashes');
+    if (!res.ok) {
+      throw new ValidationError(res.error);
+    }
+    validatedCaps = res.value;
+  }
+  let validatedTopLevel: string[] | undefined;
+  if (fromTopLevel !== undefined) {
+    const res = validateCachedAssetHashes(fromTopLevel, 'cachedAssetHashes');
+    if (!res.ok) {
+      throw new ValidationError(res.error);
+    }
+    validatedTopLevel = res.value;
+  }
+
+  const authoritative = validatedTopLevel ?? validatedCaps!;
+  return authoritative.length > MAX_CACHED_ASSET_HASHES
+    ? authoritative.slice(authoritative.length - MAX_CACHED_ASSET_HASHES)
+    : [...authoritative];
 }
 
 function mapWorkerRow(row: WorkerRow): WorkerRecord {
@@ -503,6 +620,18 @@ function mapTaskRow(row: TaskRow): TaskRecord {
   }
   if (row.requirements_json !== null) {
     record.requirements = JSON.parse(row.requirements_json) as TaskRequirements;
+  }
+  if (row.scheduling_json != null) {
+    record.scheduling = JSON.parse(row.scheduling_json) as SchedulingHints;
+  }
+  if (row.variants_json != null) {
+    const variants = JSON.parse(row.variants_json) as TaskVariant[];
+    if (Array.isArray(variants) && variants.length > 0) {
+      record.variants = variants;
+    }
+  }
+  if (row.selected_variant_id != null) {
+    record.selectedVariantId = row.selected_variant_id;
   }
   if (row.worker_id !== null) {
     record.workerId = row.worker_id;
@@ -780,6 +909,7 @@ const NATIVE_GPU_TASK_TAGS = new Set([
 export function isCoordinatorGpuTask(task: {
   executor?: ExecutorKind;
   requirements?: TaskRequirements;
+  scheduling?: SchedulingHints;
 }): boolean {
   if (isGpuTask(task)) {
     return true;
@@ -811,13 +941,18 @@ export function scoreCoordinatorWorkerFit(
   if ((executor === 'command' || req?.requireCommand === true) && caps.commandExec !== true) {
     return -1;
   }
+  if (executor === 'webgpu-compute' && (req?.webgpu === false || !caps.webgpu)) {
+    return -1;
+  }
   if (
     req?.requireNativeGpu === true &&
     (caps.nativeGpuBackends?.length ?? 0) === 0
   ) {
     return -1;
   }
-  const baseScore = scoreWorkerFit(caps, req, workerTagsSet, assets);
+  const effectiveReq =
+    executor === 'webgpu-compute' ? { ...(req ?? {}), webgpu: true } : req;
+  const baseScore = scoreWorkerFit(caps, effectiveReq, workerTagsSet, assets);
   if (baseScore < 0) {
     return -1;
   }
@@ -841,6 +976,7 @@ export class GridStore {
   private readonly recentTasksLimit: number;
   readonly startupGraceUntilMs: number;
   private readonly onEvent?: (event: GridEvent) => void;
+  private readonly taskHoldStartMs = new Map<string, number>();
   private closed = false;
 
   constructor(dbPath: string = ':memory:', opts: GridStoreOptions = {}) {
@@ -1195,6 +1331,9 @@ export class GridStore {
         }
 
         const cancelledJob = this.recomputeJob(downRow.id, now, true);
+        for (const task of cancellable) {
+          this.taskHoldStartMs.delete(task.id);
+        }
         if (cancelledJob) {
           events.push({ type: 'job.updated', timestamp: now, data: cancelledJob });
         }
@@ -1284,8 +1423,19 @@ export class GridStore {
     const worker = this.runInTransaction(() => {
       const id = input.id?.trim() || `wrk_${randomUUID()}`;
       const existing = this.readWorkerRow(id);
+      const rawCapabilities = { ...input.capabilities };
+      if (rawCapabilities.cachedAssetHashes !== undefined) {
+        const hashRes = validateCachedAssetHashes(
+          rawCapabilities.cachedAssetHashes,
+          'capabilities.cachedAssetHashes'
+        );
+        if (!hashRes.ok) {
+          throw new ValidationError(hashRes.error);
+        }
+        rawCapabilities.cachedAssetHashes = hashRes.value;
+      }
       const normalizedCapabilities = inferWorkerCapabilities(
-        input.capabilities,
+        rawCapabilities,
         input.userAgent ?? existing?.user_agent ?? undefined
       );
       const capabilitiesJson = JSON.stringify(normalizedCapabilities);
@@ -1362,6 +1512,7 @@ export class GridStore {
     workerId: string,
     opts: {
       capabilities?: DeviceCapabilities;
+      cachedAssetHashes?: string[];
       leaseToken?: string;
       progress?: number;
       progressMessage?: string;
@@ -1469,15 +1620,28 @@ export class GridStore {
           : hasLiveLease
             ? 'busy'
             : 'online';
-      const nextCapsJson =
-        opts.capabilities !== undefined
-          ? JSON.stringify(
-              inferWorkerCapabilities(
+      const existingCaps = JSON.parse(
+        existing.capabilities_json
+      ) as DeviceCapabilities;
+      const mergedHashes = mergeCachedAssetHashes(
+        existingCaps.cachedAssetHashes,
+        opts.capabilities?.cachedAssetHashes,
+        opts.cachedAssetHashes
+      );
+      let nextCapsJson = existing.capabilities_json;
+      if (opts.capabilities !== undefined || opts.cachedAssetHashes !== undefined) {
+        const baseCaps =
+          opts.capabilities !== undefined
+            ? inferWorkerCapabilities(
                 opts.capabilities,
                 existing.user_agent ?? undefined
               )
-            )
-          : existing.capabilities_json;
+            : { ...existingCaps, tags: [...existingCaps.tags] };
+        if (mergedHashes !== undefined) {
+          baseCaps.cachedAssetHashes = mergedHashes;
+        }
+        nextCapsJson = JSON.stringify(baseCaps);
+      }
       const telemetryJson =
         opts.telemetry !== undefined ? JSON.stringify(opts.telemetry) : undefined;
       const nextWorkerTelemetryJson =
@@ -1637,6 +1801,11 @@ export class GridStore {
           .prepare(
             `UPDATE tasks
              SET status = 'pending',
+                 executor = COALESCE(base_executor, executor),
+                 entrypoint = CASE WHEN base_executor IS NOT NULL THEN base_entrypoint ELSE entrypoint END,
+                 payload_json = COALESCE(base_payload_json, payload_json),
+                 assets_json = CASE WHEN base_executor IS NOT NULL THEN COALESCE(base_assets_json, assets_json) ELSE assets_json END,
+                 selected_variant_id = NULL,
                  worker_id = NULL,
                  lease_token = NULL,
                  lease_expires_at = NULL,
@@ -1992,6 +2161,14 @@ export class GridStore {
 
       const dependsOnJson =
         normalizedDeps.length > 0 ? JSON.stringify(normalizedDeps) : null;
+      const defaultSchedulingJson =
+        spec.defaultScheduling !== undefined
+          ? JSON.stringify(spec.defaultScheduling)
+          : null;
+      const defaultVariantsJson =
+        spec.defaultVariants !== undefined && spec.defaultVariants.length > 0
+          ? JSON.stringify(spec.defaultVariants)
+          : null;
       const immediatelyCancelled = blockedUpstream !== undefined;
       const initialStatus: JobStatus = immediatelyCancelled
         ? 'cancelled'
@@ -2010,9 +2187,10 @@ export class GridStore {
           .prepare(
             `INSERT INTO jobs (
                id, name, owner, description, metadata_json, status, priority,
-               depends_on_json, total_tasks, pending_tasks, leased_tasks, completed_tasks,
+               depends_on_json, default_scheduling_json, default_variants_json,
+               total_tasks, pending_tasks, leased_tasks, completed_tasks,
                failed_tasks, cancelled_tasks, created_at, updated_at, finished_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`
           )
           .run(
             jobId,
@@ -2023,6 +2201,8 @@ export class GridStore {
             initialStatus,
             jobPriority,
             dependsOnJson,
+            defaultSchedulingJson,
+            defaultVariantsJson,
             totalTasks,
             pendingTasks,
             cancelledTasks,
@@ -2046,10 +2226,12 @@ export class GridStore {
       const insertTask = this.db.prepare(
         `INSERT INTO tasks (
            id, job_id, task_key, seq, executor, entrypoint,
-           payload_json, assets_json, requirements_json,
+           payload_json, assets_json,
+           base_executor, base_entrypoint, base_payload_json, base_assets_json,
+           requirements_json, scheduling_json, variants_json, selected_variant_id,
            status, priority, attempts, max_attempts, timeout_ms,
            progress, error, created_at, updated_at, finished_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?)`
       );
 
       for (let i = 0; i < spec.tasks.length; i++) {
@@ -2061,6 +2243,29 @@ export class GridStore {
           spec.defaultRequirements,
           taskSpec.requirements
         );
+        const resolvedExecutor =
+          taskSpec.executor ??
+          taskSpec.variants?.[0]?.executor ??
+          spec.defaultVariants?.[0]?.executor;
+        if (!resolvedExecutor) {
+          throw new ValidationError(`job.tasks[${i}].executor is required`);
+        }
+        const resolvedPayload =
+          taskSpec.payload ??
+          taskSpec.variants?.[0]?.payload ??
+          spec.defaultVariants?.[0]?.payload ??
+          {};
+        const baseEntrypoint = taskSpec.entrypoint ?? null;
+        const basePayloadJson = JSON.stringify(taskSpec.payload ?? {});
+        const baseAssetsJson = JSON.stringify(assets);
+        const schedulingJson =
+          taskSpec.scheduling !== undefined
+            ? JSON.stringify(taskSpec.scheduling)
+            : null;
+        const variantsJson =
+          taskSpec.variants !== undefined && taskSpec.variants.length > 0
+            ? JSON.stringify(taskSpec.variants)
+            : null;
         const priority = taskSpec.priority ?? jobPriority;
         const maxAttempts = taskSpec.maxAttempts ?? DEFAULT_TASK_MAX_ATTEMPTS;
         const timeoutMs = taskSpec.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS;
@@ -2071,11 +2276,17 @@ export class GridStore {
             jobId,
             key,
             i,
-            taskSpec.executor,
-            taskSpec.entrypoint ?? null,
-            JSON.stringify(taskSpec.payload),
-            JSON.stringify(assets),
+            resolvedExecutor,
+            baseEntrypoint,
+            JSON.stringify(resolvedPayload),
+            baseAssetsJson,
+            resolvedExecutor,
+            baseEntrypoint,
+            basePayloadJson,
+            baseAssetsJson,
             requirements !== undefined ? JSON.stringify(requirements) : null,
+            schedulingJson,
+            variantsJson,
             taskStatus,
             priority,
             maxAttempts,
@@ -2196,6 +2407,11 @@ export class GridStore {
         .prepare(
           `UPDATE tasks
            SET status = 'pending',
+               executor = COALESCE(base_executor, executor),
+               entrypoint = CASE WHEN base_executor IS NOT NULL THEN base_entrypoint ELSE entrypoint END,
+               payload_json = COALESCE(base_payload_json, payload_json),
+               assets_json = CASE WHEN base_executor IS NOT NULL THEN COALESCE(base_assets_json, assets_json) ELSE assets_json END,
+               selected_variant_id = NULL,
                worker_id = NULL,
                lease_token = NULL,
                lease_expires_at = NULL,
@@ -2334,6 +2550,7 @@ export class GridStore {
       }
 
       const updatedJob = this.recomputeJobAndEmit(existing.job_id, now, events);
+      this.taskHoldStartMs.delete(taskId);
 
       const updatedTask = mapTaskRow(this.readTaskRow(taskId)!);
       return {
@@ -2448,6 +2665,9 @@ export class GridStore {
       }
 
       const updatedJob = this.recomputeJobAndEmit(jobId, now, events, true)!;
+      for (const task of cancellable) {
+        this.taskHoldStartMs.delete(task.id);
+      }
       return updatedJob;
     });
 
@@ -2532,6 +2752,13 @@ export class GridStore {
         this.cascadeCancelDependents(existing.id, 'cancelled', now, events);
       }
 
+      const deletedTaskRows = this.db
+        .prepare('SELECT id FROM tasks WHERE job_id = ?')
+        .all(jobId) as unknown as Array<{ id: string }>;
+      for (const dt of deletedTaskRows) {
+        this.taskHoldStartMs.delete(dt.id);
+      }
+
       this.db.prepare('DELETE FROM jobs WHERE id = ?').run(jobId);
 
       for (const workerId of releasedWorkers) {
@@ -2589,7 +2816,7 @@ export class GridStore {
         ? Math.max(0, opts.olderThanMs)
         : undefined;
 
-    return this.runInTransaction(() => {
+    const outcome = this.runInTransaction(() => {
       const placeholders = uniqueStatuses.map(() => '?').join(', ');
       const params: Array<string | number> = [...uniqueStatuses];
       let whereSql = `status IN (${placeholders})`;
@@ -2605,19 +2832,783 @@ export class GridStore {
         .all(...params) as unknown as Array<{ id: string }>;
 
       if (matchingRows.length === 0) {
-        return { deletedCount: 0, deletedJobIds: [] };
+        return { deletedCount: 0, deletedJobIds: [] as string[], prunedTaskIds: [] as string[] };
       }
 
       const deletedJobIds = matchingRows.map((row) => row.id);
+      const prunedTaskRows = this.db
+        .prepare(
+          `SELECT id FROM tasks WHERE job_id IN (SELECT id FROM jobs WHERE ${whereSql})`
+        )
+        .all(...params) as unknown as Array<{ id: string }>;
+      const prunedTaskIds = prunedTaskRows.map((row) => row.id);
+
       const res = this.db
         .prepare(`DELETE FROM jobs WHERE ${whereSql}`)
         .run(...params);
 
       return {
         deletedCount: Number(res.changes),
-        deletedJobIds
+        deletedJobIds,
+        prunedTaskIds
       };
     });
+
+    for (const taskId of outcome.prunedTaskIds) {
+      this.taskHoldStartMs.delete(taskId);
+    }
+
+    return {
+      deletedCount: outcome.deletedCount,
+      deletedJobIds: outcome.deletedJobIds
+    };
+  }
+
+  private updateThroughputStatOnComplete(
+    workerId: string,
+    executor: ExecutorKind,
+    profile: string,
+    durationMs: number,
+    now: number
+  ): void {
+    const existing = this.db
+      .prepare(
+        `SELECT ewma_duration_ms, sample_count, fail_ewma
+         FROM worker_throughput_stats
+         WHERE worker_id = ? AND executor = ? AND profile = ?`
+      )
+      .get(workerId, executor, profile) as
+      | { ewma_duration_ms: number; sample_count: number; fail_ewma: number }
+      | undefined;
+
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO worker_throughput_stats (
+             worker_id, executor, profile, ewma_duration_ms, sample_count, fail_ewma, updated_at
+           ) VALUES (?, ?, ?, ?, 1, 0, ?)`
+        )
+        .run(workerId, executor, profile, durationMs, now);
+      return;
+    }
+
+    const nextEwma =
+      existing.sample_count <= 0
+        ? durationMs
+        : existing.ewma_duration_ms * (1 - EWMA_ALPHA) + durationMs * EWMA_ALPHA;
+    const nextSampleCount = existing.sample_count + 1;
+    const nextFailEwma = existing.fail_ewma * (1 - EWMA_ALPHA);
+
+    this.db
+      .prepare(
+        `UPDATE worker_throughput_stats
+         SET ewma_duration_ms = ?,
+             sample_count = ?,
+             fail_ewma = ?,
+             updated_at = ?
+         WHERE worker_id = ? AND executor = ? AND profile = ?`
+      )
+      .run(nextEwma, nextSampleCount, nextFailEwma, now, workerId, executor, profile);
+  }
+
+  private updateThroughputStatOnFail(
+    workerId: string,
+    executor: ExecutorKind,
+    profile: string,
+    now: number
+  ): void {
+    const existing = this.db
+      .prepare(
+        `SELECT ewma_duration_ms, sample_count, fail_ewma
+         FROM worker_throughput_stats
+         WHERE worker_id = ? AND executor = ? AND profile = ?`
+      )
+      .get(workerId, executor, profile) as
+      | { ewma_duration_ms: number; sample_count: number; fail_ewma: number }
+      | undefined;
+
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO worker_throughput_stats (
+             worker_id, executor, profile, ewma_duration_ms, sample_count, fail_ewma, updated_at
+           ) VALUES (?, ?, ?, 0, 0, ?, ?)`
+        )
+        .run(workerId, executor, profile, EWMA_ALPHA, now);
+      return;
+    }
+
+    const nextFailEwma = existing.fail_ewma * (1 - EWMA_ALPHA) + EWMA_ALPHA;
+    this.db
+      .prepare(
+        `UPDATE worker_throughput_stats
+         SET fail_ewma = ?,
+             updated_at = ?
+         WHERE worker_id = ? AND executor = ? AND profile = ?`
+      )
+      .run(nextFailEwma, now, workerId, executor, profile);
+  }
+
+  getEwmaStats(): EwmaStatsMap {
+    const rows = this.db
+      .prepare('SELECT * FROM worker_throughput_stats')
+      .all() as unknown as WorkerThroughputRow[];
+    const map = new Map<string, EwmaDurationStat>();
+    for (const row of rows) {
+      map.set(ewmaStatsKey(row.worker_id, row.executor, row.profile), {
+        ewmaMs: row.ewma_duration_ms,
+        sampleCount: row.sample_count,
+        lastUpdatedAt: row.updated_at
+      });
+    }
+    return map;
+  }
+
+  listWorkerThroughputStats(workerId?: string): WorkerThroughputStatRecord[] {
+    const rows = workerId
+      ? (this.db
+          .prepare(
+            'SELECT * FROM worker_throughput_stats WHERE worker_id = ? ORDER BY executor ASC, profile ASC'
+          )
+          .all(workerId) as unknown as WorkerThroughputRow[])
+      : (this.db
+          .prepare(
+            'SELECT * FROM worker_throughput_stats ORDER BY worker_id ASC, executor ASC, profile ASC'
+          )
+          .all() as unknown as WorkerThroughputRow[]);
+    return rows.map((row) => ({
+      workerId: row.worker_id,
+      executor: row.executor,
+      profile: row.profile,
+      ewmaDurationMs: row.ewma_duration_ms,
+      sampleCount: row.sample_count,
+      failEwma: row.fail_ewma,
+      updatedAt: row.updated_at
+    }));
+  }
+
+  private buildSchedulerWorkerView(
+    row: WorkerRow,
+    leasedTasks: ReadonlyArray<{
+      id: string;
+      executor: ExecutorKind;
+      entrypoint: string | null;
+      payload_json: string;
+      assets_json: string;
+      requirements_json: string | null;
+      started_at: number | null;
+      goal_json: string | null;
+    }>,
+    ewmaStats: EwmaStatsMap,
+    nowMs: number
+  ): SchedulerWorkerView {
+    const capabilities = JSON.parse(row.capabilities_json) as DeviceCapabilities;
+    const tagsSet = new Set(
+      capabilities.tags.map((t) => t.trim().toLowerCase()).filter(Boolean)
+    );
+    const telemetry =
+      row.telemetry_json !== null
+        ? (JSON.parse(row.telemetry_json) as RunnerPerformanceTelemetry)
+        : undefined;
+    const goal =
+      row.goal_json !== null
+        ? (JSON.parse(row.goal_json) as TaskGoalTelemetry)
+        : undefined;
+
+    const view: SchedulerWorkerView = {
+      id: row.id,
+      ...(row.name !== null ? { name: row.name } : {}),
+      status: row.status,
+      capabilities,
+      lastHeartbeatAt: row.last_heartbeat_at,
+      ...(capabilities.cachedAssetHashes !== undefined
+        ? { cachedAssetHashes: capabilities.cachedAssetHashes }
+        : {}),
+      ...(telemetry !== undefined ? { telemetry } : {}),
+      ...(goal !== undefined ? { goal } : {}),
+      ...(telemetry?.networkRttMs !== undefined
+        ? { networkRttMs: telemetry.networkRttMs }
+        : {}),
+      ...(telemetry?.maxLanes !== undefined ? { maxLanes: telemetry.maxLanes } : {}),
+      tagsSet
+    };
+
+    if (leasedTasks.length > 0) {
+      view.activeTaskCount = leasedTasks.length;
+      view.activeLanes = telemetry?.activeLanes ?? leasedTasks.length;
+      let anyGpuExclusive = false;
+      const laneEtas: number[] = [];
+
+      for (const lt of leasedTasks) {
+        const req =
+          lt.requirements_json !== null
+            ? (JSON.parse(lt.requirements_json) as TaskRequirements)
+            : undefined;
+        if (req?.gpuExclusive === true) {
+          anyGpuExclusive = true;
+        }
+        const taskGoal =
+          lt.goal_json !== null
+            ? (JSON.parse(lt.goal_json) as TaskGoalTelemetry)
+            : undefined;
+        if (
+          taskGoal?.etaMs !== undefined &&
+          Number.isFinite(taskGoal.etaMs) &&
+          taskGoal.etaMs >= 0
+        ) {
+          laneEtas.push(taskGoal.etaMs);
+        } else if (
+          goal?.etaMs !== undefined &&
+          Number.isFinite(goal.etaMs) &&
+          goal.etaMs >= 0 &&
+          (row.active_task_id === lt.id || leasedTasks.length === 1)
+        ) {
+          laneEtas.push(goal.etaMs);
+        } else if (lt.started_at !== null) {
+          const payload = JSON.parse(lt.payload_json) as Record<string, unknown>;
+          const assets = parseAssetsJson(lt.assets_json);
+          const estTotal = estimateTaskDurationMs(
+            view,
+            {
+              executor: lt.executor,
+              ...(lt.entrypoint !== null ? { entrypoint: lt.entrypoint } : {}),
+              payload,
+              ...(assets !== undefined ? { assets: [...assets] } : {}),
+              ...(req !== undefined ? { requirements: req } : {})
+            },
+            ewmaStats,
+            { nowMs }
+          );
+          const elapsed = Math.max(0, nowMs - lt.started_at);
+          laneEtas.push(Math.max(0, estTotal - elapsed));
+        } else if (telemetry?.avgTaskMs !== undefined && telemetry.avgTaskMs > 0) {
+          laneEtas.push(telemetry.avgTaskMs);
+        }
+      }
+
+      if (anyGpuExclusive) {
+        view.activeTaskIsGpuExclusive = true;
+      }
+      if (laneEtas.length > 0) {
+        laneEtas.sort((a, b) => a - b);
+        view.laneReadyAtMs = laneEtas;
+        view.activeTaskEtaMs = laneEtas[0]!;
+      }
+    } else if (row.status === 'busy') {
+      view.activeLanes = telemetry?.activeLanes ?? 1;
+      if (goal?.etaMs !== undefined && Number.isFinite(goal.etaMs) && goal.etaMs >= 0) {
+        view.activeTaskEtaMs = goal.etaMs;
+        view.laneReadyAtMs = [goal.etaMs];
+      }
+    } else {
+      view.activeTaskCount = 0;
+      view.activeLanes = telemetry?.activeLanes ?? 0;
+    }
+
+    return view;
+  }
+
+  listSchedulerWorkerViews(nowMs: number = Date.now()): SchedulerWorkerView[] {
+    const cutoff = nowMs - this.workerOfflineMs;
+    const workerRows = this.db
+      .prepare(
+        `SELECT * FROM workers
+         WHERE status IN ('online', 'busy') AND last_heartbeat_at >= ?
+         ORDER BY last_heartbeat_at DESC, id ASC`
+      )
+      .all(cutoff) as unknown as WorkerRow[];
+
+    if (workerRows.length === 0) {
+      return [];
+    }
+
+    const leasedRows = this.db
+      .prepare(
+        `SELECT id, worker_id, executor, entrypoint, payload_json, assets_json,
+                requirements_json, started_at, goal_json
+         FROM tasks
+         WHERE status = 'leased' AND worker_id IS NOT NULL`
+      )
+      .all() as unknown as Array<{
+        id: string;
+        worker_id: string;
+        executor: ExecutorKind;
+        entrypoint: string | null;
+        payload_json: string;
+        assets_json: string;
+        requirements_json: string | null;
+        started_at: number | null;
+        goal_json: string | null;
+      }>;
+
+    const leasedByWorker = new Map<string, typeof leasedRows>();
+    for (const lr of leasedRows) {
+      let arr = leasedByWorker.get(lr.worker_id);
+      if (!arr) {
+        arr = [];
+        leasedByWorker.set(lr.worker_id, arr);
+      }
+      arr.push(lr);
+    }
+
+    const ewmaStats = leasedRows.length > 0 ? this.getEwmaStats() : new Map();
+    return workerRows.map((row) =>
+      this.buildSchedulerWorkerView(
+        row,
+        leasedByWorker.get(row.id) ?? [],
+        ewmaStats,
+        nowMs
+      )
+    );
+  }
+
+  planJobMakespan(
+    jobSpec: JobSpec,
+    nowMs: number = Date.now()
+  ): MakespanPlanResult {
+    const activeViews = this.listSchedulerWorkerViews(nowMs);
+    const ewmaStats = this.getEwmaStats();
+    const simTasks: SchedulerTaskInput[] = [];
+
+    for (let i = 0; i < jobSpec.tasks.length; i++) {
+      const taskSpec = jobSpec.tasks[i]!;
+      const key = taskSpec.key?.trim() || `task-${i}`;
+      const id = taskSpec.id?.trim() || key;
+      const priority = taskSpec.priority ?? jobSpec.priority ?? 0;
+      const baseAssets = mergeAssets(jobSpec.defaultAssets, taskSpec.assets);
+      const baseReq = mergeRequirements(
+        jobSpec.defaultRequirements,
+        taskSpec.requirements
+      );
+      const taskVariants =
+        taskSpec.variants && taskSpec.variants.length > 0
+          ? taskSpec.variants
+          : jobSpec.defaultVariants;
+
+      if (taskVariants && taskVariants.length > 0) {
+        let bestVariant: TaskVariant | undefined;
+        let bestReqs: TaskRequirements | undefined;
+        let bestAssets: AssetRef[] = baseAssets;
+        let bestScore = -1;
+
+        for (const view of activeViews) {
+          const picked = selectBestTaskVariant(
+            view.capabilities,
+            {
+              ...(taskSpec.executor !== undefined ? { executor: taskSpec.executor } : {}),
+              ...(taskSpec.entrypoint !== undefined
+                ? { entrypoint: taskSpec.entrypoint }
+                : {}),
+              ...(taskSpec.payload !== undefined ? { payload: taskSpec.payload } : {}),
+              assets: baseAssets,
+              ...(baseReq !== undefined ? { requirements: baseReq } : {}),
+              ...(taskSpec.scheduling !== undefined
+                ? { scheduling: taskSpec.scheduling }
+                : {}),
+              variants: taskVariants
+            },
+            view.tagsSet,
+            undefined,
+            undefined,
+            jobSpec.defaultScheduling
+          );
+          if (picked && picked.score > bestScore) {
+            bestScore = picked.score;
+            bestVariant = picked.variant;
+            bestReqs = picked.expandedRequirements;
+            bestAssets = picked.assets;
+          }
+        }
+
+        const chosen = bestVariant ?? taskVariants[0]!;
+        const mergedPayload: Record<string, unknown> = {
+          ...(taskSpec.payload ?? {}),
+          ...(chosen.payload ?? {})
+        };
+        if (
+          chosen.speedMultiplier !== undefined &&
+          mergedPayload.speedMultiplier === undefined
+        ) {
+          mergedPayload.speedMultiplier = chosen.speedMultiplier;
+        }
+        const chosenScheduling = mergeSchedulingHints(
+          jobSpec.defaultScheduling,
+          mergeSchedulingHints(taskSpec.scheduling, chosen.scheduling)
+        );
+        const finalAssets =
+          bestVariant !== undefined
+            ? bestAssets
+            : mergeAssets(baseAssets, chosen.assets);
+        const finalReqs =
+          bestReqs ??
+          expandWorkloadProfile(
+            chosenScheduling?.profile ?? 'auto',
+            finalAssets,
+            mergeRequirements(baseReq, chosen.requirements)
+          ).requirements;
+        const resolvedEntrypoint = chosen.entrypoint ?? taskSpec.entrypoint;
+
+        simTasks.push({
+          id,
+          key,
+          executor: chosen.executor,
+          ...(resolvedEntrypoint !== undefined
+            ? { entrypoint: resolvedEntrypoint }
+            : {}),
+          payload: mergedPayload,
+          assets: finalAssets,
+          requirements: finalReqs,
+          priority
+        });
+      } else {
+        const mergedScheduling = mergeSchedulingHints(
+          jobSpec.defaultScheduling,
+          taskSpec.scheduling
+        );
+        const finalReqs =
+          mergedScheduling !== undefined
+            ? expandWorkloadProfile(
+                mergedScheduling.profile ?? 'auto',
+                baseAssets,
+                baseReq
+              ).requirements
+            : baseReq;
+
+        simTasks.push({
+          id,
+          key,
+          executor: taskSpec.executor!,
+          ...(taskSpec.entrypoint !== undefined
+            ? { entrypoint: taskSpec.entrypoint }
+            : {}),
+          payload: taskSpec.payload ?? {},
+          assets: baseAssets,
+          ...(finalReqs !== undefined ? { requirements: finalReqs } : {}),
+          priority
+        });
+      }
+    }
+
+    const defaultSchedExt = jobSpec.defaultScheduling as
+      | ExtendedSchedulingHints
+      | undefined;
+    return simulateJobMakespan(simTasks, activeViews, ewmaStats, {
+      nowMs,
+      staleHeartbeatMs: this.workerOfflineMs,
+      ...(defaultSchedExt?.maxHoldMs !== undefined
+        ? { maxHoldCapMs: defaultSchedExt.maxHoldMs }
+        : {})
+    });
+  }
+
+  private resolveCandidateMetaForWorker(
+    capabilities: DeviceCapabilities,
+    workerTagsSet: ReadonlySet<string>,
+    taskMeta: {
+      executor: ExecutorKind;
+      entrypoint: string | null;
+      assets_json: string;
+      requirements_json: string | null;
+      scheduling_json: string | null;
+      variants_json: string | null;
+      default_scheduling_json: string | null;
+      default_variants_json: string | null;
+    },
+    allowGpu: boolean
+  ): {
+    score: number;
+    executor: ExecutorKind;
+    entrypoint: string | null;
+    assets: AssetRef[];
+    assetsJson: string;
+    requirements: TaskRequirements | undefined;
+    selectedVariantId: string | null;
+    hasVariant: boolean;
+    variantPayload: Record<string, unknown> | undefined;
+    variantSpeedMultiplier: number | undefined;
+    mergedScheduling: ExtendedSchedulingHints | undefined;
+    isGpu: boolean;
+  } | null {
+    const taskRequirements =
+      taskMeta.requirements_json !== null
+        ? (JSON.parse(taskMeta.requirements_json) as TaskRequirements)
+        : undefined;
+    const taskAssets = JSON.parse(taskMeta.assets_json) as AssetRef[];
+    const taskScheduling =
+      taskMeta.scheduling_json != null
+        ? (JSON.parse(taskMeta.scheduling_json) as SchedulingHints)
+        : undefined;
+    const jobDefaultScheduling =
+      taskMeta.default_scheduling_json != null
+        ? (JSON.parse(taskMeta.default_scheduling_json) as SchedulingHints)
+        : undefined;
+    const taskVariants =
+      taskMeta.variants_json != null
+        ? (JSON.parse(taskMeta.variants_json) as TaskVariant[])
+        : undefined;
+    const jobDefaultVariants =
+      taskMeta.default_variants_json != null
+        ? (JSON.parse(taskMeta.default_variants_json) as TaskVariant[])
+        : undefined;
+    const candidateVariants =
+      taskVariants && taskVariants.length > 0
+        ? taskVariants
+        : jobDefaultVariants && jobDefaultVariants.length > 0
+          ? jobDefaultVariants
+          : undefined;
+
+    if (candidateVariants !== undefined) {
+      const eligibleVariants = candidateVariants.filter((v) => {
+        if (v.executor === 'command' && capabilities.commandExec !== true) {
+          return false;
+        }
+        if (v.executor === 'webgpu-compute' && !capabilities.webgpu) {
+          return false;
+        }
+        if (!allowGpu) {
+          const vReq = mergeRequirements(taskRequirements, v.requirements);
+          const vSched = mergeSchedulingHints(
+            jobDefaultScheduling,
+            mergeSchedulingHints(taskScheduling, v.scheduling)
+          );
+          if (
+            isCoordinatorGpuTask({
+              executor: v.executor,
+              requirements: vReq,
+              scheduling: vSched
+            })
+          ) {
+            return false;
+          }
+        }
+        return true;
+      });
+      if (eligibleVariants.length === 0) {
+        return null;
+      }
+
+      const selected = selectBestTaskVariant(
+        capabilities,
+        {
+          executor: taskMeta.executor,
+          ...(taskMeta.entrypoint !== null ? { entrypoint: taskMeta.entrypoint } : {}),
+          assets: taskAssets,
+          ...(taskRequirements !== undefined
+            ? { requirements: taskRequirements }
+            : {}),
+          ...(taskScheduling !== undefined ? { scheduling: taskScheduling } : {}),
+          variants: eligibleVariants
+        },
+        workerTagsSet,
+        undefined,
+        undefined,
+        jobDefaultScheduling
+      );
+      if (!selected) {
+        return null;
+      }
+
+      const v = selected.variant;
+      const mergedScheduling = mergeSchedulingHints(
+        jobDefaultScheduling,
+        mergeSchedulingHints(taskScheduling, v.scheduling)
+      );
+      const isGpu = isCoordinatorGpuTask({
+        executor: v.executor,
+        requirements: selected.expandedRequirements,
+        scheduling: mergedScheduling
+      });
+      if (!allowGpu && isGpu) {
+        return null;
+      }
+
+      const resolvedEntrypoint = v.entrypoint ?? taskMeta.entrypoint ?? null;
+
+      return {
+        score: selected.score,
+        executor: v.executor,
+        entrypoint: resolvedEntrypoint,
+        assets: selected.assets,
+        assetsJson: JSON.stringify(selected.assets),
+        requirements: selected.expandedRequirements,
+        selectedVariantId: v.id,
+        hasVariant: true,
+        variantPayload: v.payload,
+        variantSpeedMultiplier: v.speedMultiplier,
+        mergedScheduling,
+        isGpu
+      };
+    }
+
+    const mergedScheduling = mergeSchedulingHints(
+      jobDefaultScheduling,
+      taskScheduling
+    );
+    if (mergedScheduling !== undefined) {
+      if (taskMeta.executor === 'command' && capabilities.commandExec !== true) {
+        return null;
+      }
+      if (taskMeta.executor === 'webgpu-compute' && !capabilities.webgpu) {
+        return null;
+      }
+      const selected = selectBestTaskVariant(
+        capabilities,
+        {
+          executor: taskMeta.executor,
+          ...(taskMeta.entrypoint !== null ? { entrypoint: taskMeta.entrypoint } : {}),
+          assets: taskAssets,
+          ...(taskRequirements !== undefined
+            ? { requirements: taskRequirements }
+            : {}),
+          scheduling: mergedScheduling
+        },
+        workerTagsSet
+      );
+      if (!selected) {
+        return null;
+      }
+      const isGpu = isCoordinatorGpuTask({
+        executor: taskMeta.executor,
+        requirements: selected.expandedRequirements,
+        scheduling: mergedScheduling
+      });
+      if (!allowGpu && isGpu) {
+        return null;
+      }
+      return {
+        score: selected.score,
+        executor: taskMeta.executor,
+        entrypoint: taskMeta.entrypoint,
+        assets: taskAssets,
+        assetsJson: taskMeta.assets_json,
+        requirements: selected.expandedRequirements,
+        selectedVariantId: null,
+        hasVariant: false,
+        variantPayload: undefined,
+        variantSpeedMultiplier: undefined,
+        mergedScheduling,
+        isGpu
+      };
+    }
+
+    const isGpu = isCoordinatorGpuTask({
+      executor: taskMeta.executor,
+      requirements: taskRequirements
+    });
+    if (!allowGpu && isGpu) {
+      return null;
+    }
+    const baseScore = scoreCoordinatorWorkerFit(
+      capabilities,
+      taskRequirements,
+      workerTagsSet,
+      taskMeta.executor,
+      taskAssets.length > 0 ? taskAssets : undefined
+    );
+    if (baseScore < 0) {
+      return null;
+    }
+    const cacheBonus = computeAssetCacheAffinityBonus(capabilities, taskAssets);
+    return {
+      score: Math.round((baseScore + cacheBonus) * 100) / 100,
+      executor: taskMeta.executor,
+      entrypoint: taskMeta.entrypoint,
+      assets: taskAssets,
+      assetsJson: taskMeta.assets_json,
+      requirements: taskRequirements,
+      selectedVariantId: null,
+      hasVariant: false,
+      variantPayload: undefined,
+      variantSpeedMultiplier: undefined,
+      mergedScheduling: undefined,
+      isGpu
+    };
+  }
+
+  private materializeResolvedCandidate(
+    meta: NonNullable<ReturnType<GridStore['resolveCandidateMetaForWorker']>>,
+    row: {
+      id: string;
+      task_key: string;
+      priority: number;
+      payload_json: string;
+    }
+  ): {
+    score: number;
+    executor: ExecutorKind;
+    entrypoint: string | null;
+    payloadJson: string;
+    assetsJson: string;
+    selectedVariantId: string | null;
+    mergedScheduling: ExtendedSchedulingHints | undefined;
+    taskView: SchedulerTaskInput;
+    isGpu: boolean;
+  } {
+    const basePayload = JSON.parse(row.payload_json) as Record<string, unknown>;
+    const mergedPayload: Record<string, unknown> = meta.hasVariant
+      ? { ...basePayload, ...(meta.variantPayload ?? {}) }
+      : basePayload;
+    const payloadJson = meta.hasVariant
+      ? JSON.stringify(mergedPayload)
+      : row.payload_json;
+    const taskViewPayload =
+      meta.hasVariant &&
+      meta.variantSpeedMultiplier !== undefined &&
+      mergedPayload.speedMultiplier === undefined
+        ? { ...mergedPayload, speedMultiplier: meta.variantSpeedMultiplier }
+        : mergedPayload;
+
+    return {
+      score: meta.score,
+      executor: meta.executor,
+      entrypoint: meta.entrypoint,
+      payloadJson,
+      assetsJson: meta.assetsJson,
+      selectedVariantId: meta.selectedVariantId,
+      mergedScheduling: meta.mergedScheduling,
+      taskView: {
+        id: row.id,
+        key: row.task_key,
+        executor: meta.executor,
+        ...(meta.entrypoint !== null ? { entrypoint: meta.entrypoint } : {}),
+        payload: taskViewPayload,
+        assets: meta.assets,
+        ...(meta.requirements !== undefined ? { requirements: meta.requirements } : {}),
+        priority: row.priority
+      },
+      isGpu: meta.isGpu
+    };
+  }
+
+  private resolveCandidateForWorker(
+    capabilities: DeviceCapabilities,
+    workerTagsSet: ReadonlySet<string>,
+    task: {
+      id: string;
+      task_key: string;
+      priority: number;
+      executor: ExecutorKind;
+      entrypoint: string | null;
+      payload_json: string;
+      assets_json: string;
+      requirements_json: string | null;
+      scheduling_json: string | null;
+      variants_json: string | null;
+      default_scheduling_json: string | null;
+      default_variants_json: string | null;
+    },
+    allowGpu: boolean
+  ): ReturnType<GridStore['materializeResolvedCandidate']> | null {
+    const meta = this.resolveCandidateMetaForWorker(
+      capabilities,
+      workerTagsSet,
+      task,
+      allowGpu
+    );
+    if (!meta) {
+      return null;
+    }
+    return this.materializeResolvedCandidate(meta, task);
   }
 
   claimTask(
@@ -2627,6 +3618,8 @@ export class GridStore {
     const now = Date.now();
     const events: GridEvent[] = [];
     const allowGpu = opts.allowGpu !== false;
+    const stagedHoldStarts = new Map<string, number>();
+    let claimedTaskId: string | undefined;
 
     const grant = this.runInTransaction(() => {
       const workerRow = this.readWorkerRow(workerId);
@@ -2649,7 +3642,18 @@ export class GridStore {
       const workerTagsSet = new Set(
         capabilities.tags.map((tag) => tag.trim().toLowerCase())
       );
+
+      // Pre-fetch active peer SchedulerWorkerViews and EWMA stats ONCE before scanning pending tasks.
+      const activeViews = this.listSchedulerWorkerViews(now);
+      const ewmaStats = this.getEwmaStats();
+      const claimingView =
+        activeViews.find((v) => v.id === workerId) ??
+        this.buildSchedulerWorkerView(workerRow, [], ewmaStats, now);
+
       let bestRow: TaskRow | undefined;
+      let bestResolved:
+        | ReturnType<GridStore['resolveCandidateForWorker']>
+        | undefined;
 
       const preferredId = opts.preferredTaskId?.trim();
       if (preferredId) {
@@ -2659,110 +3663,233 @@ export class GridStore {
           const unblocked =
             preferredJob !== undefined &&
             this.isJobDependenciesSatisfied(preferredJob.depends_on_json);
-          if (unblocked) {
-            const requirements =
-              preferred.requirements_json !== null
-                ? (JSON.parse(preferred.requirements_json) as TaskRequirements)
-                : undefined;
-            const assets = parseAssetsJson(preferred.assets_json);
-            if (
-              (allowGpu ||
-                !isCoordinatorGpuTask({ executor: preferred.executor, requirements })) &&
-              scoreCoordinatorWorkerFit(
-                capabilities,
-                requirements,
-                workerTagsSet,
-                preferred.executor,
-                assets
-              ) >= 0
-            ) {
+          if (unblocked && preferredJob) {
+            const baseExecutor = preferred.base_executor ?? preferred.executor;
+            const baseEntrypoint =
+              preferred.base_executor !== null
+                ? preferred.base_entrypoint
+                : preferred.entrypoint;
+            const basePayloadJson =
+              preferred.base_payload_json ?? preferred.payload_json;
+            const baseAssetsJson =
+              preferred.base_executor !== null && preferred.base_assets_json !== null
+                ? preferred.base_assets_json
+                : preferred.assets_json;
+            const resolved = this.resolveCandidateForWorker(
+              capabilities,
+              workerTagsSet,
+              {
+                id: preferred.id,
+                task_key: preferred.task_key,
+                priority: preferred.priority,
+                executor: baseExecutor,
+                entrypoint: baseEntrypoint,
+                payload_json: basePayloadJson,
+                assets_json: baseAssetsJson,
+                requirements_json: preferred.requirements_json,
+                scheduling_json: preferred.scheduling_json,
+                variants_json: preferred.variants_json,
+                default_scheduling_json: preferredJob.default_scheduling_json,
+                default_variants_json: preferredJob.default_variants_json
+              },
+              allowGpu
+            );
+            if (resolved) {
               bestRow = preferred;
+              bestResolved = resolved;
             }
           }
         }
       }
 
       if (!bestRow) {
-        const candidateStmt = this.db.prepare(
-          `SELECT t.id, t.job_id, t.priority, t.executor, t.assets_json, t.requirements_json, j.depends_on_json
-           FROM tasks t
-           JOIN jobs j ON j.id = t.job_id
-           WHERE t.status = 'pending'
-           ORDER BY t.priority DESC, t.created_at ASC, t.seq ASC`
-        );
+        const upstreamWithDependents = new Set<string>();
+        const activeDepRows = this.db
+          .prepare(
+            `SELECT depends_on_json FROM jobs
+             WHERE status IN ('pending', 'running') AND depends_on_json IS NOT NULL`
+          )
+          .all() as unknown as Array<{ depends_on_json: string }>;
+        for (const dr of activeDepRows) {
+          try {
+            const deps = JSON.parse(dr.depends_on_json) as unknown;
+            if (Array.isArray(deps)) {
+              for (const dep of deps) {
+                if (typeof dep === 'string') {
+                  upstreamWithDependents.add(dep);
+                }
+              }
+            }
+          } catch {
+            // Ignore malformed depends_on_json.
+          }
+        }
+
+        const candidateRows = this.db
+          .prepare(
+            `SELECT t.id, t.job_id, t.task_key, t.priority,
+                    COALESCE(t.base_executor, t.executor) AS executor,
+                    CASE WHEN t.base_executor IS NOT NULL THEN t.base_entrypoint ELSE t.entrypoint END AS entrypoint,
+                    COALESCE(t.base_payload_json, t.payload_json) AS payload_json,
+                    CASE WHEN t.base_executor IS NOT NULL THEN COALESCE(t.base_assets_json, t.assets_json) ELSE t.assets_json END AS assets_json,
+                    t.requirements_json, t.scheduling_json, t.variants_json,
+                    j.depends_on_json, j.default_scheduling_json, j.default_variants_json
+             FROM tasks t
+             JOIN jobs j ON j.id = t.job_id
+             WHERE t.status = 'pending'
+             ORDER BY t.priority DESC, t.created_at ASC, t.seq ASC`
+          )
+          .all() as unknown as Array<{
+            id: string;
+            job_id: string;
+            task_key: string;
+            priority: number;
+            executor: ExecutorKind;
+            entrypoint: string | null;
+            payload_json: string;
+            assets_json: string;
+            requirements_json: string | null;
+            scheduling_json: string | null;
+            variants_json: string | null;
+            depends_on_json: string | null;
+            default_scheduling_json: string | null;
+            default_variants_json: string | null;
+          }>;
+
+        const unblockedJobCache = new Map<string, boolean>();
+        const isRowUnblocked = (jobId: string, dependsOnJson: string | null): boolean => {
+          if (dependsOnJson === null) {
+            return true;
+          }
+          let unblocked = unblockedJobCache.get(jobId);
+          if (unblocked === undefined) {
+            unblocked = this.isJobDependenciesSatisfied(dependsOnJson);
+            unblockedJobCache.set(jobId, unblocked);
+          }
+          return unblocked;
+        };
+
+        // Pre-compute unblocked pending task counts for accurate queue drain sizing.
+        let unblockedGpuPending = 0;
+        let unblockedCpuPending = 0;
+        for (const r of candidateRows) {
+          if (!isRowUnblocked(r.job_id, r.depends_on_json)) {
+            continue;
+          }
+          const req =
+            r.requirements_json !== null
+              ? (JSON.parse(r.requirements_json) as TaskRequirements)
+              : undefined;
+          const sched =
+            r.scheduling_json != null
+              ? (JSON.parse(r.scheduling_json) as SchedulingHints)
+              : r.default_scheduling_json != null
+                ? (JSON.parse(r.default_scheduling_json) as SchedulingHints)
+                : undefined;
+          if (isCoordinatorGpuTask({ executor: r.executor, requirements: req, scheduling: sched })) {
+            unblockedGpuPending += 1;
+          } else {
+            unblockedCpuPending += 1;
+          }
+        }
 
         let bestCandidateId: string | undefined;
+        let bestCandidateResolved:
+          | NonNullable<ReturnType<GridStore['resolveCandidateForWorker']>>
+          | undefined;
         let bestScore = -1;
         let matchedPriority: number | undefined;
-        const scoreCache = new Map<string, number>();
-        const unblockedJobCache = new Map<string, boolean>();
+        const resolveCache = new Map<
+          string,
+          ReturnType<GridStore['resolveCandidateMetaForWorker']>
+        >();
 
-        for (const row of candidateStmt.iterate() as IterableIterator<{
-          id: string;
-          job_id: string;
-          priority: number;
-          executor: ExecutorKind;
-          assets_json: string | null;
-          requirements_json: string | null;
-          depends_on_json: string | null;
-        }>) {
+        for (const row of candidateRows) {
           if (matchedPriority !== undefined && row.priority < matchedPriority) {
             break;
           }
-          if (row.depends_on_json !== null) {
-            let unblocked = unblockedJobCache.get(row.job_id);
-            if (unblocked === undefined) {
-              unblocked = this.isJobDependenciesSatisfied(row.depends_on_json);
-              unblockedJobCache.set(row.job_id, unblocked);
-            }
-            if (!unblocked) {
-              continue;
-            }
+          if (!isRowUnblocked(row.job_id, row.depends_on_json)) {
+            continue;
           }
-          const cacheKey = `${row.executor}\0${row.requirements_json ?? ''}\0${row.assets_json ?? ''}`;
-          let score = scoreCache.get(cacheKey);
-          if (score === undefined) {
-            const requirements =
-              row.requirements_json !== null
-                ? (JSON.parse(row.requirements_json) as TaskRequirements)
-                : undefined;
-            const assets = parseAssetsJson(row.assets_json);
-            if (
-              !allowGpu &&
-              isCoordinatorGpuTask({ executor: row.executor, requirements })
-            ) {
-              score = -1;
-            } else {
-              score = scoreCoordinatorWorkerFit(
-                capabilities,
-                requirements,
-                workerTagsSet,
-                row.executor,
-                assets
+
+          const cacheKey = `${row.executor}\0${row.entrypoint ?? ''}\0${row.requirements_json ?? ''}\0${row.assets_json ?? ''}\0${row.scheduling_json ?? ''}\0${row.variants_json ?? ''}\0${row.default_scheduling_json ?? ''}\0${row.default_variants_json ?? ''}`;
+          let meta = resolveCache.get(cacheKey);
+          if (meta === undefined && !resolveCache.has(cacheKey)) {
+            meta = this.resolveCandidateMetaForWorker(
+              capabilities,
+              workerTagsSet,
+              row,
+              allowGpu
+            );
+            resolveCache.set(cacheKey, meta);
+          }
+          if (!meta) {
+            continue;
+          }
+          const resolved = this.materializeResolvedCandidate(meta, row);
+
+          if (matchedPriority === undefined || resolved.score > bestScore) {
+            const allowStragglerHold =
+              resolved.mergedScheduling?.allowStragglerHold !== false &&
+              !upstreamWithDependents.has(row.job_id);
+            if (allowStragglerHold && activeViews.length > 1) {
+              const taskView = resolved.taskView;
+              const claimingEtaMs = estimateTaskDurationMs(
+                claimingView,
+                taskView,
+                ewmaStats,
+                { nowMs: now }
               );
+              if (claimingEtaMs >= 500) {
+                const pendingForClass = Math.max(
+                  1,
+                  resolved.isGpu ? unblockedGpuPending : unblockedCpuPending
+                );
+                const heldSinceMs =
+                  stagedHoldStarts.get(row.id) ?? this.taskHoldStartMs.get(row.id);
+                const holdDecision = shouldHoldForFasterWorker(
+                  claimingView,
+                  taskView,
+                  activeViews,
+                  pendingForClass,
+                  ewmaStats,
+                  {
+                    nowMs: now,
+                    staleHeartbeatMs: this.workerOfflineMs,
+                    ...(resolved.mergedScheduling?.maxHoldMs !== undefined
+                      ? { maxHoldCapMs: resolved.mergedScheduling.maxHoldMs }
+                      : {})
+                  },
+                  heldSinceMs
+                );
+                if (holdDecision.hold) {
+                  if (heldSinceMs === undefined) {
+                    stagedHoldStarts.set(row.id, now);
+                  }
+                  continue;
+                }
+              }
             }
-            scoreCache.set(cacheKey, score);
-          }
-          if (score >= 0) {
-            if (matchedPriority === undefined) {
-              matchedPriority = row.priority;
-              bestCandidateId = row.id;
-              bestScore = score;
-            } else if (score > bestScore) {
-              bestCandidateId = row.id;
-              bestScore = score;
-            }
+
+            matchedPriority = row.priority;
+            bestCandidateId = row.id;
+            bestCandidateResolved = resolved;
+            bestScore = resolved.score;
           }
         }
 
-        if (bestCandidateId !== undefined) {
+        if (bestCandidateId !== undefined && bestCandidateResolved !== undefined) {
           bestRow = this.readTaskRow(bestCandidateId);
+          bestResolved = bestCandidateResolved;
         }
       }
 
-      if (!bestRow) {
+      if (!bestRow || !bestResolved) {
         return null;
       }
+
+      stagedHoldStarts.delete(bestRow.id);
+      claimedTaskId = bestRow.id;
 
       const hasCheckpoint = bestRow.checkpoint_json !== null;
       const resumeProgress = hasCheckpoint
@@ -2777,6 +3904,11 @@ export class GridStore {
           `UPDATE tasks
            SET status = 'leased',
                attempts = attempts + 1,
+               executor = ?,
+               entrypoint = ?,
+               payload_json = ?,
+               assets_json = ?,
+               selected_variant_id = ?,
                worker_id = ?,
                lease_token = ?,
                lease_expires_at = ?,
@@ -2790,6 +3922,11 @@ export class GridStore {
            WHERE id = ? AND status = 'pending'`
         )
         .run(
+          bestResolved.executor,
+          bestResolved.entrypoint,
+          bestResolved.payloadJson,
+          bestResolved.assetsJson,
+          bestResolved.selectedVariantId,
           workerId,
           leaseToken,
           leaseExpiresAt,
@@ -2832,7 +3969,10 @@ export class GridStore {
           taskId: updatedTask.id,
           jobId: updatedTask.jobId,
           workerId,
-          leaseExpiresAt
+          leaseExpiresAt,
+          ...(updatedTask.selectedVariantId !== undefined
+            ? { selectedVariantId: updatedTask.selectedVariantId }
+            : {})
         }
       });
       events.push({ type: 'worker.updated', timestamp: now, data: updatedWorker });
@@ -2847,6 +3987,15 @@ export class GridStore {
         heartbeatIntervalMs: heartbeatIntervalFor(leaseDurationMs)
       };
     });
+
+    for (const [heldTaskId, heldAt] of stagedHoldStarts) {
+      if (!this.taskHoldStartMs.has(heldTaskId)) {
+        this.taskHoldStartMs.set(heldTaskId, heldAt);
+      }
+    }
+    if (claimedTaskId !== undefined) {
+      this.taskHoldStartMs.delete(claimedTaskId);
+    }
 
     this.emitAll(events);
     return grant;
@@ -3047,6 +4196,25 @@ export class GridStore {
         durationMs: sanitizeDurationMs(durationMs),
         error: null
       });
+      const hasRealDuration =
+        sub.durationMs !== undefined ||
+        (leased.started_at !== null && now > leased.started_at);
+      if (hasRealDuration) {
+        const leasedPayload = JSON.parse(leased.payload_json) as Record<string, unknown>;
+        const profile = taskProfileKey({
+          executor: leased.executor,
+          ...(leased.entrypoint !== null ? { entrypoint: leased.entrypoint } : {}),
+          payload: leasedPayload
+        });
+        this.updateThroughputStatOnComplete(
+          sub.workerId,
+          leased.executor,
+          profile,
+          sanitizeDurationMs(durationMs),
+          now
+        );
+      }
+      this.taskHoldStartMs.delete(leased.id);
 
       if (workerRow) {
         const clearsActive = workerRow.active_lease_token === sub.leaseToken;
@@ -3174,6 +4342,11 @@ export class GridStore {
           .prepare(
             `UPDATE tasks
              SET status = 'pending',
+                 executor = COALESCE(base_executor, executor),
+                 entrypoint = CASE WHEN base_executor IS NOT NULL THEN base_entrypoint ELSE entrypoint END,
+                 payload_json = COALESCE(base_payload_json, payload_json),
+                 assets_json = CASE WHEN base_executor IS NOT NULL THEN COALESCE(base_assets_json, assets_json) ELSE assets_json END,
+                 selected_variant_id = NULL,
                  worker_id = NULL,
                  lease_token = NULL,
                  lease_expires_at = NULL,
@@ -3214,6 +4387,14 @@ export class GridStore {
         durationMs: sanitizeDurationMs(durationMs),
         error: sub.error
       });
+      const leasedPayload = JSON.parse(leased.payload_json) as Record<string, unknown>;
+      const profile = taskProfileKey({
+        executor: leased.executor,
+        ...(leased.entrypoint !== null ? { entrypoint: leased.entrypoint } : {}),
+        payload: leasedPayload
+      });
+      this.updateThroughputStatOnFail(sub.workerId, leased.executor, profile, now);
+      this.taskHoldStartMs.delete(leased.id);
 
       if (workerRow) {
         const clearsActive = workerRow.active_lease_token === sub.leaseToken;
@@ -3404,6 +4585,11 @@ export class GridStore {
             .prepare(
               `UPDATE tasks
                SET status = 'pending',
+                   executor = COALESCE(base_executor, executor),
+                   entrypoint = CASE WHEN base_executor IS NOT NULL THEN base_entrypoint ELSE entrypoint END,
+                   payload_json = COALESCE(base_payload_json, payload_json),
+                   assets_json = CASE WHEN base_executor IS NOT NULL THEN COALESCE(base_assets_json, assets_json) ELSE assets_json END,
+                   selected_variant_id = NULL,
                    worker_id = NULL,
                    lease_token = NULL,
                    lease_expires_at = NULL,
@@ -3561,6 +4747,60 @@ export class GridStore {
           .run(maxExecRow.id);
       }
 
+      const overCapWorkers = this.db
+        .prepare(
+          `SELECT worker_id
+           FROM worker_throughput_stats
+           GROUP BY worker_id
+           HAVING COUNT(*) > ?`
+        )
+        .all(MAX_WORKER_THROUGHPUT_STATS_PER_WORKER) as unknown as Array<{
+        worker_id: string;
+      }>;
+      if (overCapWorkers.length > 0) {
+        const pruneStatsStmt = this.db.prepare(
+          `DELETE FROM worker_throughput_stats
+           WHERE worker_id = ?
+             AND rowid NOT IN (
+               SELECT rowid FROM worker_throughput_stats
+               WHERE worker_id = ?
+               ORDER BY updated_at DESC, rowid DESC
+               LIMIT ?
+             )`
+        );
+        for (const w of overCapWorkers) {
+          pruneStatsStmt.run(
+            w.worker_id,
+            w.worker_id,
+            MAX_WORKER_THROUGHPUT_STATS_PER_WORKER
+          );
+        }
+      }
+
+      const staleHoldIds: string[] = [];
+      if (this.taskHoldStartMs.size > 0) {
+        const heldIds = Array.from(this.taskHoldStartMs.keys());
+        const stillPendingIds = new Set<string>();
+        const CHUNK_SIZE = 500;
+        for (let i = 0; i < heldIds.length; i += CHUNK_SIZE) {
+          const chunk = heldIds.slice(i, i + CHUNK_SIZE);
+          const placeholders = chunk.map(() => '?').join(', ');
+          const pendingRows = this.db
+            .prepare(
+              `SELECT id FROM tasks WHERE status = 'pending' AND id IN (${placeholders})`
+            )
+            .all(...chunk) as unknown as Array<{ id: string }>;
+          for (const pr of pendingRows) {
+            stillPendingIds.add(pr.id);
+          }
+        }
+        for (const id of heldIds) {
+          if (!stillPendingIds.has(id)) {
+            staleHoldIds.push(id);
+          }
+        }
+      }
+
       const offlineSet = new Set(offlineWorkers);
       for (const workerId of releasedWorkers) {
         if (!offlineSet.has(workerId)) {
@@ -3587,11 +4827,20 @@ export class GridStore {
             )
           : [];
 
-      return { expiredTasks, offlineWorkers, prunedWorkers };
+      return { expiredTasks, offlineWorkers, prunedWorkers, staleHoldIds };
     });
 
+    for (const id of outcome.staleHoldIds) {
+      this.taskHoldStartMs.delete(id);
+    }
+
     this.emitAll(events);
-    return { ...outcome, events };
+    return {
+      expiredTasks: outcome.expiredTasks,
+      offlineWorkers: outcome.offlineWorkers,
+      prunedWorkers: outcome.prunedWorkers,
+      events
+    };
   }
 
   getSnapshot(): ClusterSnapshot {
@@ -3643,7 +4892,8 @@ export class GridStore {
         `SELECT
            id, job_id, task_key, seq, executor, entrypoint,
            CASE WHEN length(CAST(payload_json AS BLOB)) <= ? THEN payload_json ELSE '{}' END AS payload_json,
-           assets_json, requirements_json, status, priority, attempts, max_attempts, timeout_ms,
+           assets_json, requirements_json, scheduling_json, variants_json, selected_variant_id,
+           status, priority, attempts, max_attempts, timeout_ms,
            worker_id, lease_token, lease_expires_at, progress, progress_message,
            CASE WHEN checkpoint_json IS NULL OR length(CAST(checkpoint_json AS BLOB)) <= ? THEN checkpoint_json ELSE NULL END AS checkpoint_json,
            goal_json, resumed_from_checkpoint,

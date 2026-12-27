@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- **Zero-Ceremony `tabgrid run` & Dry-Run `tabgrid plan` CLI (`@tabgrid/coordinator`):**
+  - Added `tabgrid run <entrypoint>` supporting `.py`, `.mjs`/`.js`, `.onnx`, and `.wasm` entrypoints with automatic local CAS asset hashing/upload, `--shards auto|N` sizing, `--profile`, `--asset`, `--env`, `--cwd`, `--tag`/`--tags`, `--owner`, `--dry-run-plan`, and `--wait`.
+  - Added `tabgrid plan <file|->` to run the coordinator's fleet makespan simulation before submitting a job.
+- **Workload Profiles & Multi-Backend `TaskVariant[]` Materialization (`@tabgrid/protocol`, `@tabgrid/coordinator`):**
+  - Added `WorkloadProfile` (`auto`, `cpu-light`, `cpu-heavy`, `gpu-infer`, `gpu-train`, `onnx-web`, `wasm-cpu`, `python-ml`) and `expandWorkloadProfile` with automatic `minAssetBudgetMb` derivation.
+  - Added `TaskVariant[]` (`TaskSpec.variants` / `JobSpec.defaultVariants`), `SchedulingHints`, and `selectBestTaskVariant` scoring with `speedMultiplier` weighting, plus immutable `base_executor` / `base_entrypoint` / `base_payload_json` / `base_assets_json` columns in SQLite so retries and lease expirations safely re-evaluate variants for subsequent workers.
+- **HEFT/Min-Min Auto-Scheduler, Straggler-Hold Guard, & EWMA Learning (`@tabgrid/protocol`, `@tabgrid/coordinator`):**
+  - Added `worker_throughput_stats` table and per-`(worker_id, executor, profile)` EWMA duration/failure tracking (`EWMA_ALPHA = 0.25`) updated on task completion/failure and bounded to 128 entries per worker.
+  - Added `shouldHoldForFasterWorker` straggler-hold protection with bounded starvation guards (`maxHoldCapMs = 60_000`, `maxHoldFractionOfEta = 0.5`) and `simulateJobMakespan` (`O(W * C)` task-class-memoized Pass A FIFO vs Pass B HEFT/Min-Min planner).
+  - Added `POST /api/scheduler/plan` and `GET /api/scheduler/stats` coordinator HTTP endpoints.
+- **Asset Cache Affinity (`@tabgrid/engine`, `@tabgrid/coordinator`, `@tabgrid/protocol`):**
+  - Added `capabilities.cachedAssetHashes` reporting from both browser `OpfsAssetCache` and CLI `DiskAssetCache` (up to 64 MRU SHA-256 hex prefixes) and `computeAssetCacheAffinityBonus` (`[0, 120]` score boost).
+- **MCP Planner Tool & WebUI Badges (`@tabgrid/mcp`, `@tabgrid/ui`):**
+  - Added `tabgrid_plan_job` to `@tabgrid/mcp` backed by `POST /api/scheduler/plan`.
+  - Added `job-profile-badge`, `task-variant-badge` (`variant: <id>`), and `worker-cache-badge` (`<N> cached`) pills across `JobsPanel` and `FleetPanel`.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
@@ -50,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Continuous worker telemetry streaming (RTT, CPU load, heap MB, active/max lanes, throughput, battery, and goal ETA) plus unified client diagnostics (`POST /api/diagnostics`, `tabgrid errors`).
 - **Container & Examples:** Multi-stage `Dockerfile` (`node:24-alpine`), `docker-compose.yml`, and decoupled `examples/omr-batch` workload reference.
 
-[Unreleased]: https://github.com/gregoreesmaa/tabgrid/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/gregoreesmaa/tabgrid/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/gregoreesmaa/tabgrid/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/gregoreesmaa/tabgrid/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/gregoreesmaa/tabgrid/releases/tag/v0.1.0

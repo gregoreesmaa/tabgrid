@@ -55,6 +55,64 @@ export const JSON_RPC_ERROR = {
   INTERNAL_ERROR: -32603
 } as const;
 
+const WORKLOAD_PROFILE_VALUES = [
+  'auto',
+  'cpu-light',
+  'cpu-heavy',
+  'gpu-infer',
+  'gpu-train',
+  'onnx-web',
+  'wasm-cpu',
+  'python-ml'
+] as const;
+
+const VALID_WORKLOAD_PROFILES: ReadonlySet<string> = new Set(WORKLOAD_PROFILE_VALUES);
+
+const JOB_SPEC_PROPERTIES: Record<string, Record<string, unknown>> = {
+  id: { type: 'string', description: 'Optional explicit job ID.' },
+  name: { type: 'string', description: 'Human-readable job name.' },
+  owner: { type: 'string', description: 'Optional owner identifier.' },
+  description: { type: 'string', description: 'Optional job description.' },
+  priority: { type: 'number', description: 'Optional job priority.' },
+  metadata: { type: 'object', description: 'Optional arbitrary metadata object.' },
+  profile: {
+    type: 'string',
+    enum: [...WORKLOAD_PROFILE_VALUES],
+    description:
+      'Optional shorthand workload profile mapped to defaultScheduling.profile (e.g. "auto", "cpu-light", "cpu-heavy", "gpu-infer", "gpu-train", "onnx-web", "wasm-cpu", "python-ml").'
+  },
+  defaultRequirements: {
+    type: 'object',
+    description: 'Optional default TaskRequirements applied to tasks.'
+  },
+  defaultScheduling: {
+    type: 'object',
+    description: 'Optional default SchedulingHints applied to tasks.'
+  },
+  defaultAssets: {
+    type: 'array',
+    description: 'Optional default AssetRef entries.',
+    items: { type: 'object' }
+  },
+  defaultVariants: {
+    type: 'array',
+    description:
+      'Optional default TaskVariant entries applied to tasks without explicit variants.',
+    items: { type: 'object' }
+  },
+  dependsOn: {
+    type: 'array',
+    description: 'Optional list of upstream job IDs that must complete before this job runs.',
+    items: { type: 'string' }
+  },
+  tasks: {
+    type: 'array',
+    minItems: 1,
+    description: 'Non-empty array of TaskSpec objects.',
+    items: { type: 'object' }
+  }
+};
+
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'tabgrid_fleet_status',
@@ -84,32 +142,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
       required: ['name', 'tasks'],
       properties: {
-        id: { type: 'string', description: 'Optional explicit job ID.' },
-        name: { type: 'string', description: 'Human-readable job name.' },
-        owner: { type: 'string', description: 'Optional owner identifier.' },
-        description: { type: 'string', description: 'Optional job description.' },
-        priority: { type: 'number', description: 'Optional job priority.' },
-        metadata: { type: 'object', description: 'Optional arbitrary metadata object.' },
-        defaultRequirements: {
-          type: 'object',
-          description: 'Optional default TaskRequirements applied to tasks.'
-        },
-        defaultAssets: {
-          type: 'array',
-          description: 'Optional default AssetRef entries.',
-          items: { type: 'object' }
-        },
-        dependsOn: {
-          type: 'array',
-          description: 'Optional list of upstream job IDs that must complete before this job runs.',
-          items: { type: 'string' }
-        },
-        tasks: {
-          type: 'array',
-          minItems: 1,
-          description: 'Non-empty array of TaskSpec objects.',
-          items: { type: 'object' }
-        }
+        ...JOB_SPEC_PROPERTIES
       }
     }
   },
@@ -250,6 +283,23 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           type: 'string',
           description: 'Optional reason for reload.'
         }
+      }
+    }
+  },
+  {
+    name: 'tabgrid_plan_job',
+    description:
+      'Dry-run fleet makespan planner via POST /api/scheduler/plan. Accepts a job spec (or shorthand profile + tasks) and returns predicted makespan, FIFO baseline makespan, speedup ratio, per-worker assignments, and any unschedulable task keys.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        job: {
+          type: 'object',
+          description:
+            'Optional full JobSpec object to plan (alternative to providing top-level tasks/profile/job fields).'
+        },
+        ...JOB_SPEC_PROPERTIES
       }
     }
   }
@@ -454,6 +504,181 @@ function summarizeFleet(
     maxLanes,
     workers: formattedWorkers
   };
+}
+
+function validateWorkloadProfile(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new InvalidParamsError(`Field "${field}" must be a non-empty string`);
+  }
+  const trimmed = value.trim();
+  if (!VALID_WORKLOAD_PROFILES.has(trimmed)) {
+    throw new InvalidParamsError(
+      `Field "${field}" must be one of: ${WORKLOAD_PROFILE_VALUES.join(', ')}`
+    );
+  }
+  return trimmed;
+}
+
+function buildJobSpec(
+  raw: Record<string, unknown>,
+  options: { requireName: boolean }
+): JobSpecInput {
+  const name = options.requireName
+    ? requireNonEmptyString(raw, 'name')
+    : raw.name !== undefined
+      ? requireNonEmptyString(raw, 'name')
+      : 'dry-run-plan';
+
+  const rawTasks = raw.tasks;
+  if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
+    throw new InvalidParamsError('Field "tasks" must be a non-empty array');
+  }
+  const normalizedTasks: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < rawTasks.length; i++) {
+    const rawTask = rawTasks[i];
+    if (!isPlainObject(rawTask)) {
+      throw new InvalidParamsError(`Task at index ${i} must be an object`);
+    }
+    if (rawTask.scheduling !== undefined) {
+      if (!isPlainObject(rawTask.scheduling)) {
+        throw new InvalidParamsError(`Field "tasks[${i}].scheduling" must be an object`);
+      }
+      if (rawTask.scheduling.profile !== undefined) {
+        const taskProfile = validateWorkloadProfile(
+          rawTask.scheduling.profile,
+          `tasks[${i}].scheduling.profile`
+        );
+        normalizedTasks.push({
+          ...rawTask,
+          scheduling: {
+            ...rawTask.scheduling,
+            profile: taskProfile
+          }
+        });
+        continue;
+      }
+    }
+    normalizedTasks.push(rawTask);
+  }
+
+  const spec: JobSpecInput = {
+    name,
+    tasks: normalizedTasks
+  };
+
+  const id = optionalString(raw, 'id');
+  if (id !== undefined) spec.id = id;
+  const owner = optionalString(raw, 'owner');
+  if (owner !== undefined) spec.owner = owner;
+  const description = optionalString(raw, 'description');
+  if (description !== undefined) spec.description = description;
+
+  if (raw.priority !== undefined) {
+    if (typeof raw.priority !== 'number' || !Number.isFinite(raw.priority)) {
+      throw new InvalidParamsError('Field "priority" must be a finite number');
+    }
+    spec.priority = raw.priority;
+  }
+
+  if (raw.metadata !== undefined) {
+    if (!isPlainObject(raw.metadata)) {
+      throw new InvalidParamsError('Field "metadata" must be an object');
+    }
+    spec.metadata = raw.metadata;
+  }
+
+  if (raw.defaultRequirements !== undefined) {
+    if (!isPlainObject(raw.defaultRequirements)) {
+      throw new InvalidParamsError('Field "defaultRequirements" must be an object');
+    }
+    spec.defaultRequirements = raw.defaultRequirements;
+  }
+
+  let profile: string | undefined;
+  if (raw.profile !== undefined) {
+    profile = validateWorkloadProfile(raw.profile, 'profile');
+  }
+
+  let defaultScheduling: Record<string, unknown> | undefined;
+  if (raw.defaultScheduling !== undefined) {
+    if (!isPlainObject(raw.defaultScheduling)) {
+      throw new InvalidParamsError('Field "defaultScheduling" must be an object');
+    }
+    defaultScheduling = { ...raw.defaultScheduling };
+    if (defaultScheduling.profile !== undefined) {
+      const normalizedDefaultProfile = validateWorkloadProfile(
+        defaultScheduling.profile,
+        'defaultScheduling.profile'
+      );
+      defaultScheduling.profile = normalizedDefaultProfile;
+      if (profile !== undefined && profile !== normalizedDefaultProfile) {
+        throw new InvalidParamsError(
+          `Conflicting workload profiles: "profile" ("${profile}") does not match "defaultScheduling.profile" ("${normalizedDefaultProfile}")`
+        );
+      }
+    }
+  }
+  if (profile !== undefined) {
+    defaultScheduling = {
+      ...(defaultScheduling ?? {}),
+      profile
+    };
+  }
+  if (defaultScheduling !== undefined) {
+    spec.defaultScheduling = defaultScheduling;
+  }
+
+  if (raw.defaultAssets !== undefined) {
+    if (!Array.isArray(raw.defaultAssets)) {
+      throw new InvalidParamsError('Field "defaultAssets" must be an array');
+    }
+    for (let i = 0; i < raw.defaultAssets.length; i++) {
+      if (!isPlainObject(raw.defaultAssets[i])) {
+        throw new InvalidParamsError(`Field "defaultAssets[${i}]" must be an object`);
+      }
+    }
+    spec.defaultAssets = raw.defaultAssets as Array<Record<string, unknown>>;
+  }
+
+  if (raw.defaultVariants !== undefined) {
+    if (!Array.isArray(raw.defaultVariants) || raw.defaultVariants.length === 0) {
+      throw new InvalidParamsError('Field "defaultVariants" must be a non-empty array');
+    }
+    for (let i = 0; i < raw.defaultVariants.length; i++) {
+      if (!isPlainObject(raw.defaultVariants[i])) {
+        throw new InvalidParamsError(
+          `Field "defaultVariants[${i}]" must be an object`
+        );
+      }
+    }
+    spec.defaultVariants = raw.defaultVariants as Array<Record<string, unknown>>;
+  }
+
+  if (raw.dependsOn !== undefined) {
+    if (!Array.isArray(raw.dependsOn)) {
+      throw new InvalidParamsError(
+        'Field "dependsOn" must be an array of non-empty strings'
+      );
+    }
+    const deps: string[] = [];
+    const seenDeps = new Set<string>();
+    for (let i = 0; i < raw.dependsOn.length; i++) {
+      const dep = raw.dependsOn[i];
+      if (typeof dep !== 'string' || dep.trim().length === 0) {
+        throw new InvalidParamsError(
+          `Field "dependsOn[${i}]" must be a non-empty string`
+        );
+      }
+      const trimmedDep = dep.trim();
+      if (!seenDeps.has(trimmedDep)) {
+        seenDeps.add(trimmedDep);
+        deps.push(trimmedDep);
+      }
+    }
+    spec.dependsOn = deps;
+  }
+
+  return spec;
 }
 
 class InvalidParamsError extends Error {
@@ -746,76 +971,53 @@ export class TabGridMcpServer {
       }
 
       case 'tabgrid_submit_job': {
-        const name = requireNonEmptyString(args, 'name');
-        const rawTasks = args.tasks;
-        if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
-          throw new InvalidParamsError('Field "tasks" must be a non-empty array');
-        }
-        for (let i = 0; i < rawTasks.length; i++) {
-          if (!isPlainObject(rawTasks[i])) {
-            throw new InvalidParamsError(`Task at index ${i} must be an object`);
-          }
-        }
-        const spec: JobSpecInput = {
-          name,
-          tasks: rawTasks as Array<Record<string, unknown>>
-        };
-        const id = optionalString(args, 'id');
-        if (id !== undefined) spec.id = id;
-        const owner = optionalString(args, 'owner');
-        if (owner !== undefined) spec.owner = owner;
-        const description = optionalString(args, 'description');
-        if (description !== undefined) spec.description = description;
-        if (args.priority !== undefined) {
-          if (typeof args.priority !== 'number' || !Number.isFinite(args.priority)) {
-            throw new InvalidParamsError('Field "priority" must be a finite number');
-          }
-          spec.priority = args.priority;
-        }
-        if (args.metadata !== undefined) {
-          if (!isPlainObject(args.metadata)) {
-            throw new InvalidParamsError('Field "metadata" must be an object');
-          }
-          spec.metadata = args.metadata;
-        }
-        if (args.defaultRequirements !== undefined) {
-          if (!isPlainObject(args.defaultRequirements)) {
-            throw new InvalidParamsError(
-              'Field "defaultRequirements" must be an object'
-            );
-          }
-          spec.defaultRequirements = args.defaultRequirements;
-        }
-        if (args.defaultAssets !== undefined) {
-          if (!Array.isArray(args.defaultAssets)) {
-            throw new InvalidParamsError('Field "defaultAssets" must be an array');
-          }
-          spec.defaultAssets = args.defaultAssets as Array<Record<string, unknown>>;
-        }
-        if (args.dependsOn !== undefined) {
-          if (!Array.isArray(args.dependsOn)) {
-            throw new InvalidParamsError(
-              'Field "dependsOn" must be an array of non-empty strings'
-            );
-          }
-          const deps: string[] = [];
-          const seenDeps = new Set<string>();
-          for (let i = 0; i < args.dependsOn.length; i++) {
-            const dep = args.dependsOn[i];
-            if (typeof dep !== 'string' || dep.trim().length === 0) {
-              throw new InvalidParamsError(
-                `Field "dependsOn[${i}]" must be a non-empty string`
-              );
-            }
-            const trimmedDep = dep.trim();
-            if (!seenDeps.has(trimmedDep)) {
-              seenDeps.add(trimmedDep);
-              deps.push(trimmedDep);
-            }
-          }
-          spec.dependsOn = deps;
-        }
+        const spec = buildJobSpec(args, { requireName: true });
         return this.client.submitJob(spec);
+      }
+
+      case 'tabgrid_plan_job': {
+        if (args.job !== undefined) {
+          if (!isPlainObject(args.job)) {
+            throw new InvalidParamsError('Field "job" must be an object');
+          }
+          const extraTopLevel = Object.keys(args).filter(
+            (k) => k !== 'job' && k !== 'profile'
+          );
+          if (extraTopLevel.length > 0) {
+            throw new InvalidParamsError(
+              `Do not combine "job" with other top-level fields: ${extraTopLevel.join(', ')}`
+            );
+          }
+          const allowedJobKeys = new Set(Object.keys(JOB_SPEC_PROPERTIES));
+          const unknownJobKeys = Object.keys(args.job).filter(
+            (k) => !allowedJobKeys.has(k)
+          );
+          if (unknownJobKeys.length > 0) {
+            throw new InvalidParamsError(
+              `Unknown argument(s) for tabgrid_plan_job.job: ${unknownJobKeys.join(', ')}`
+            );
+          }
+          let overrideProfile: string | undefined;
+          if (args.profile !== undefined) {
+            overrideProfile = validateWorkloadProfile(args.profile, 'profile');
+            if (args.job.profile !== undefined) {
+              const jobProfile = validateWorkloadProfile(args.job.profile, 'job.profile');
+              if (jobProfile !== overrideProfile) {
+                throw new InvalidParamsError(
+                  `Conflicting workload profiles: "profile" ("${overrideProfile}") does not match "job.profile" ("${jobProfile}")`
+                );
+              }
+            }
+          }
+          const merged: Record<string, unknown> = {
+            ...args.job,
+            ...(overrideProfile !== undefined ? { profile: overrideProfile } : {})
+          };
+          const spec = buildJobSpec(merged, { requireName: false });
+          return this.client.planJob(spec);
+        }
+        const spec = buildJobSpec(args, { requireName: false });
+        return this.client.planJob(spec);
       }
 
       case 'tabgrid_job_status': {

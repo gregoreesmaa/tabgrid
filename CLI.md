@@ -251,6 +251,74 @@ tabgrid train \
 
 ---
 
+### `run <entrypoint>`
+
+Zero-ceremony one-command execution for `.py`, `.mjs`/`.js`, `.onnx`, and `.wasm` entrypoints. Automatically detects the executor from the file extension, resolves a `WorkloadProfile`, hashes and uploads local entrypoints and `--asset` files to `/api/assets` CAS (skipping uploads during `--dry-run-plan`), expands `--shards`, and submits (or plans) the job.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--profile <name>` | `auto` | Workload profile preset (see [Workload Profiles](#workload-profiles)) |
+| `--shards <auto\|N>` | `1` for `.py`; `auto` for others | Fixed shard count (`1`–`10000`) or `auto` (`clamp(eligibleWorkers * 2, 1, 64)`) |
+| `--asset <spec>` | – | Repeatable asset: `<localPath>`, `<id>=<localPath>`, or `<id>=<http(s)://url>` |
+| `--name <str>` | `run:<basename>` | Custom job display name |
+| `--cwd <dir>` | Worker CWD | Working directory on executing worker (`.py` / `command` tasks) |
+| `--env <KEY=VAL>` | – | Repeatable environment variable injected into task payloads |
+| `--tag <t>` / `--tags <csv>` | – | Required worker capability tags (repeatable or comma-separated) |
+| `--owner <agentId>` | – | Attach job ownership metadata (`owner` / `metadata.owner`) |
+| `--priority <N>` | `0` | Job and task scheduling priority |
+| `--max-attempts <N>` | `3` | Maximum execution attempts per shard (`1`–`100`) |
+| `--timeout <sec>` | `300` (for `--wait`) | Per-task timeout (`<= 86400s`) and `--wait` deadline in seconds |
+| `--poll <ms>` | `1000` | Poll interval in milliseconds when `--wait` is set (`>= 10`) |
+| `--wait` | `false` | Block until terminal status and print task results/errors |
+| `--dry-run-plan` | `false` | Preview the fleet makespan plan via `POST /api/scheduler/plan` without uploading assets or creating a job |
+| `--json` | `false` | Emit structured JSON output |
+| `-- <script-args...>` | – | Pass trailing arguments through to the entrypoint (`args`) |
+
+**Extension & Shard Mapping:**
+- `.py` -> `command` (`python <script>`, default profile `python-ml`, injects `TABGRID_SHARD_INDEX` and `TABGRID_SHARD_COUNT` into `env`)
+- `.mjs` / `.js` -> `js-module` (default profile `cpu-light`, or `wasm-cpu` when a `.wasm` asset is attached)
+- `.onnx` -> `onnx-runtime` (entrypoint uploaded as CAS asset id `model`, default profile `onnx-web`)
+- `.wasm` -> `wasm-kernel` (entrypoint uploaded as CAS asset id `kernel-wasm`, default profile `wasm-cpu`)
+
+```bash
+# Run a 4-shard Python job and wait for completion
+tabgrid run ./train_eval.py --profile python-ml --shards 4 --asset weights=./model.safetensors --wait -- --epochs 5
+
+# Auto-shard a browser/edge ONNX inference script and preview the makespan plan first
+tabgrid run ./model.onnx --profile gpu-infer --shards auto --dry-run-plan
+tabgrid run ./infer.mjs --profile auto --shards auto --asset model=./model.onnx --wait --json
+```
+
+#### Workload Profiles
+
+| Profile | Default Requirements | Preferred Executors | Intended Use |
+| --- | --- | --- | --- |
+| `auto` | `{}` | `webgpu-compute`, `onnx-runtime`, `wasm-kernel`, `js-module`, `command`, `builtin-demo` | Balanced default when no specific hardware bias is needed |
+| `cpu-light` | `{}` | `js-module`, `wasm-kernel`, `builtin-demo`, `command` | Lightweight parallel tasks favoring browser CPUs & WASM SIMD |
+| `cpu-heavy` | `minCores: 4`, `minMemoryGb: 4` | `command`, `wasm-kernel`, `js-module`, `builtin-demo` | Compute-bound CPU workloads preferring native CLI nodes |
+| `gpu-infer` | `webgpu: true` (omitted if `requireNativeGpu: true`) | `webgpu-compute`, `onnx-runtime`, `command`, `js-module` | GPU/NPU inference across WebGPU tabs and native GPUs |
+| `gpu-train` | `requireNativeGpu: true`, `minCores: 4`, `minMemoryGb: 8` | `command`, `onnx-runtime`, `webgpu-compute` | Heavy training workloads pinned to native CUDA/MPS/MLX nodes |
+| `onnx-web` | `webgpu: true`, `wasmSimd: true` | `onnx-runtime`, `js-module`, `webgpu-compute`, `wasm-kernel` | Cross-device ONNX Runtime inference on WebGPU/NPU/WASM |
+| `wasm-cpu` | `wasmSimd: true`, `minCores: 2` | `wasm-kernel`, `js-module`, `builtin-demo` | Portable SIMD-accelerated WebAssembly CPU kernels |
+| `python-ml` | `requireCommand: true`, `minMemoryGb: 4` | `command`, `onnx-runtime` | Python ML scripts targeting `--allow-trusted-commands` workers |
+
+When assets include `sizeBytes`, `expandWorkloadProfile` also derives a default `minAssetBudgetMb` floor unless explicitly overridden.
+
+---
+
+### `plan <file|->`
+
+Run a dry-run HEFT/Min-Min makespan simulation (`POST /api/scheduler/plan`) for a `JobSpec` JSON file (or `-` from stdin) against the live fleet and EWMA throughput statistics, without creating a job.
+
+```bash
+tabgrid plan examples/js-module-hello/job.json
+cat job.json | tabgrid plan - --json
+```
+
+Reports `predictedMakespanMs`, `fifoMakespanMs`, `speedupRatio`, `scheduledTaskCount`, `computeTimeMs`, per-worker task start/end assignments, any simulated `stragglerHolds`, and `unschedulableTaskKeys` (exiting with code `1` if any task is unschedulable).
+
+---
+
 ### `jobs`
 
 List all jobs ordered from newest to oldest.
@@ -545,6 +613,7 @@ node packages/mcp/dist/bin.js
 | `tabgrid_cancel_task` | Cancel a pending or leased task (`taskId`) |
 | `tabgrid_drain_worker` | Set a worker to `draining` and optionally trigger `reload` / `whenIdle` (`soft` or `hard`) |
 | `tabgrid_reload_workers` | Broadcast `POST /api/workers/reload` with optional `workerId`, `whenIdle`, `hard`, `mode`, and `reason` |
+| `tabgrid_plan_job` | Dry-run fleet makespan planner (`POST /api/scheduler/plan`) returning predicted vs FIFO makespan, speedup, assignments, and unschedulable keys |
 
 ---
 

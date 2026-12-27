@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  validateCachedAssetHashes,
   validateCapabilities,
   validateCheckpointSubmission,
   validateJobSpec,
@@ -634,6 +635,12 @@ function extractBearerToken(req: IncomingMessage): string | undefined {
 }
 
 function getAllowedMethodsForApiPath(pathname: string): string[] | null {
+  if (/^\/api\/scheduler\/plan$/.test(pathname)) {
+    return ['POST'];
+  }
+  if (/^\/api\/scheduler\/stats$/.test(pathname)) {
+    return ['GET'];
+  }
   if (
     pathname === '/api/health' ||
     pathname === '/api/version' ||
@@ -1688,6 +1695,15 @@ export function createCoordinatorServer(
           capabilities = capsRes.value;
         }
 
+        let cachedAssetHashes: string[] | undefined;
+        if (body.cachedAssetHashes !== undefined) {
+          const hashesRes = validateCachedAssetHashes(body.cachedAssetHashes);
+          if (!hashesRes.ok) {
+            throw new HttpError(400, hashesRes.error);
+          }
+          cachedAssetHashes = hashesRes.value;
+        }
+
         let telemetry = undefined;
         if (body.telemetry !== undefined) {
           const telRes = validateRunnerTelemetry(body.telemetry);
@@ -1736,6 +1752,7 @@ export function createCoordinatorServer(
 
         const hbResult = store.heartbeatWorker(workerId, {
           capabilities,
+          ...(cachedAssetHashes !== undefined ? { cachedAssetHashes } : {}),
           leaseToken,
           progress: progressValue,
           progressMessage,
@@ -1841,7 +1858,10 @@ export function createCoordinatorServer(
             taskId: lease.task.id,
             jobId: lease.task.jobId,
             workerId,
-            leaseExpiresAt: lease.leaseExpiresAt
+            leaseExpiresAt: lease.leaseExpiresAt,
+            ...(lease.task.selectedVariantId !== undefined
+              ? { selectedVariantId: lease.task.selectedVariantId }
+              : {})
           }
         });
         const updatedWorker = store.getWorker(workerId);
@@ -2292,6 +2312,32 @@ export function createCoordinatorServer(
         });
         return;
       }
+    }
+
+    if (pathname === '/api/scheduler/plan' && method === 'POST') {
+      const body = await readJsonBody(req, maxBodyBytes);
+      const rawSpec = isRecord(body) && 'job' in body ? body.job : body;
+      const jobRes = validateJobSpec(rawSpec);
+      if (!jobRes.ok) {
+        throw new HttpError(400, jobRes.error);
+      }
+      const plan = store.planJobMakespan(jobRes.value);
+      sendJson(res, 200, { ok: true, plan });
+      return;
+    }
+
+    if (pathname === '/api/scheduler/stats' && method === 'GET') {
+      const rawWorkerId = parsedUrl.searchParams.get('workerId');
+      const workerId =
+        rawWorkerId !== null && rawWorkerId.trim() !== ''
+          ? rawWorkerId.trim()
+          : undefined;
+      sendJson(res, 200, {
+        ok: true,
+        stats: store.listWorkerThroughputStats(workerId),
+        activeWorkerCount: store.listSchedulerWorkerViews().length
+      });
+      return;
     }
 
     if (pathname === '/api/jobs' && method === 'GET') {

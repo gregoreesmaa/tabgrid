@@ -73,7 +73,9 @@ export interface JobSpecInput {
   description?: string;
   metadata?: Record<string, unknown>;
   defaultRequirements?: Record<string, unknown>;
+  defaultScheduling?: Record<string, unknown>;
   defaultAssets?: Array<Record<string, unknown>>;
+  defaultVariants?: Array<Record<string, unknown>>;
   priority?: number;
   dependsOn?: string[];
   tasks: Array<Record<string, unknown>>;
@@ -265,6 +267,12 @@ export class TabGridHttpClient {
 
   async submitJob(spec: JobSpecInput): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>('POST', '/api/jobs', spec);
+  }
+
+  async planJob(spec: JobSpecInput): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('POST', '/api/scheduler/plan', {
+      job: spec
+    });
   }
 
   async getJobStatus(jobId: string): Promise<Record<string, unknown>> {

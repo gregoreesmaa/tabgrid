@@ -36,6 +36,7 @@ export interface HeartbeatBody {
   progressMessage?: string;
   telemetry?: RunnerPerformanceTelemetry;
   goal?: TaskGoalTelemetry;
+  cachedAssetHashes?: string[];
 }
 
 export interface HeartbeatResponse {
@@ -268,6 +269,9 @@ export class GridClient {
     }
     if (body.goal !== undefined) {
       wireBody.goal = body.goal;
+    }
+    if (body.cachedAssetHashes !== undefined) {
+      wireBody.cachedAssetHashes = body.cachedAssetHashes;
     }
 
     const t0 = Date.now();

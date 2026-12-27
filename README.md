@@ -9,6 +9,8 @@ Turn idle browsers (phones, tablets, laptops) and terminals (Linux, macOS, Windo
 
 ## Highlights
 
+- **Zero-Ceremony `tabgrid run` & Makespan Planning:** Run `.py`, `.mjs`/`.js`, `.onnx`, or `.wasm` entrypoints in one command (`tabgrid run script.py --profile auto --shards auto --wait`), auto-upload assets to CAS, and preview schedules with `tabgrid plan`.
+- **HEFT/Min-Min Auto-Scheduling & Cache Affinity:** Multi-backend `TaskVariant[]` selection, 8 `WorkloadProfile` presets, EWMA throughput learning (`worker_throughput_stats`), straggler-hold guard, and OPFS/CLI `cachedAssetHashes` affinity.
 - **Any Device Joins in Seconds:** Open a browser tab (WebGPU, WASM SIMD, ONNX Runtime, JS) or paste a 1-line `/join.sh` / `/join.ps1` CLI command – no repo clone needed.
 - **Native GPU & Python ML Nodes:** CLI workers auto-detect NVIDIA CUDA, Apple Silicon (`metal`/`mps`/`mlx`), and Python ML environments (`TABGRID_PYTHON` / `~/.tabgrid-venv` / system Python), with `--gpu-concurrency` lane isolation.
 - **Job DAGs, Checkpointing & Artifacts:** Chain multi-stage pipelines via `dependsOn` with cascade cancellation, resume interrupted tasks via `ctx.saveCheckpoint`, deduplicate uploads in `/api/assets` CAS, and collect outputs via task artifacts or `TABGRID_RESULT_DIR/result.json`.
@@ -65,8 +67,8 @@ irm http://localhost:8765/join.ps1 | iex
 
 | Doc | What's Inside |
 | --- | --- |
-| [CLI.md](CLI.md) | `tabgrid` CLI commands, CAS/artifacts, `TABGRID_RESULT_DIR`, Python ML discovery, and `@tabgrid/mcp` |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Job DAGs, CAS & artifact stores, `DedicatedWorker` + `OnnxSessionCache`, `GpuExclusiveLock`, quarantine, and security |
+| [CLI.md](CLI.md) | `tabgrid run` / `plan`, workload profiles, CAS/artifacts, `TABGRID_RESULT_DIR`, and `@tabgrid/mcp` |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Auto-scheduler (`TaskVariant`, EWMA, HEFT/Min-Min, cache affinity), DAGs, CAS, runtime & security |
 | [docs/protocol.md](docs/protocol.md) | HTTP REST API & Server-Sent Events (SSE) wire-protocol specification |
 | [docs/deployment.md](docs/deployment.md) | Docker Compose, LAN HTTPS (`mkcert`), reverse proxies, `systemd`, and Windows setup |
 | [examples/README.md](examples/README.md) | Runnable `js-module`, `wasm-kernel`, `webgpu-compute`, and checkpoint-resume examples |

@@ -465,11 +465,60 @@ const TASK_CANCEL_BTN =
 
 const TASK_CHIP_COLLAPSE_LIMIT = 12;
 
+const UNSAFE_LABEL_CHARS_RE =
+  /[\u0000-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+function sanitizeLabelString(value: unknown): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const cleaned = value.replace(UNSAFE_LABEL_CHARS_RE, '').trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function resolveJobProfile(job: JobRecord, tasks?: readonly TaskRecord[]): string | null {
+  const directProfile = sanitizeLabelString(job.defaultScheduling?.profile);
+  if (directProfile) {
+    return directProfile;
+  }
+  if (Array.isArray(tasks)) {
+    for (const task of tasks) {
+      const taskProfile = sanitizeLabelString(task?.scheduling?.profile);
+      if (taskProfile) {
+        return taskProfile;
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeSelectedVariantId(task: TaskRecord): string | null {
+  return sanitizeLabelString(task.selectedVariantId);
+}
+
+function TaskVariantPill(props: { variantId?: string }) {
+  const variant = () => sanitizeLabelString(props.variantId);
+  return (
+    <Show when={variant()}>
+      {(variantId) => (
+        <span
+          data-testid="task-variant-badge"
+          class="inline-block max-w-[14rem] truncate align-middle rounded-md border border-secondary/25 bg-secondary/[0.08] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-secondary"
+          title={`Selected execution variant: ${variantId()}`}
+        >
+          variant: {variantId()}
+        </span>
+      )}
+    </Show>
+  );
+}
+
 export function JobsPanel(props: JobsPanelProps) {
   const [expandedJobId, setExpandedJobId] = createSignal<string | null>(null);
   const [inspectedTarget, setInspectedTarget] = createSignal<LiveInspectTarget | null>(null);
   const [expandedTasksMap, setExpandedTasksMap] = createSignal<Record<string, boolean>>({});
   const [expandedActionTasksMap, setExpandedActionTasksMap] = createSignal<Record<string, boolean>>({});
+  const [expandedVariantTasksMap, setExpandedVariantTasksMap] = createSignal<Record<string, boolean>>({});
   const [loadingResultsId, setLoadingResultsId] = createSignal<string | null>(null);
   const [resultsMap, setResultsMap] = createSignal<Record<string, TaskRecord[]>>({});
   const [resultsErrorMap, setResultsErrorMap] = createSignal<Record<string, string | null>>({});
@@ -565,6 +614,19 @@ export function JobsPanel(props: JobsPanelProps) {
       return next;
     });
     setExpandedActionTasksMap((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((key) => liveIds.has(key))) {
+        return prev;
+      }
+      const next: Record<string, boolean> = {};
+      for (const key of keys) {
+        if (liveIds.has(key)) {
+          next[key] = prev[key] ?? false;
+        }
+      }
+      return next;
+    });
+    setExpandedVariantTasksMap((prev) => {
       const keys = Object.keys(prev);
       if (keys.every((key) => liveIds.has(key))) {
         return prev;
@@ -953,6 +1015,7 @@ export function JobsPanel(props: JobsPanelProps) {
                     return mlSummary()?.step;
                   };
                   const badge = () => jobBadgeClasses(job().status);
+                  const jobProfile = () => resolveJobProfile(job(), resultsMap()[jobId]);
                   const resultsPanelId = `job-results-${jobId}`;
 
                   return (
@@ -971,6 +1034,17 @@ export function JobsPanel(props: JobsPanelProps) {
                               <span class={`h-1.5 w-1.5 rounded-full transition-colors duration-300 ease-out ${badge().dot}`} />
                               {job().status}
                             </span>
+                            <Show when={jobProfile()}>
+                              {(profile) => (
+                                <span
+                                  data-testid="job-profile-badge"
+                                  class="inline-block max-w-[12rem] truncate align-middle rounded-md border border-border/80 bg-subtle/70 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-muted"
+                                  title={`Workload profile: ${profile()}`}
+                                >
+                                  {profile()}
+                                </span>
+                              )}
+                            </Show>
                           </div>
                           <Show when={job().description}>
                             <p class="mt-1 line-clamp-1 text-xs text-muted">{job().description}</p>
@@ -1230,6 +1304,15 @@ export function JobsPanel(props: JobsPanelProps) {
                                         t.status === 'cancelled')
                                   )
                                 );
+                                const completedVariantTasks = createMemo(() =>
+                                  tasks().filter(
+                                    (t) =>
+                                      !t.checkpoint &&
+                                      !t.resumedFromCheckpoint &&
+                                      t.status === 'completed' &&
+                                      normalizeSelectedVariantId(t) !== null
+                                  )
+                                );
                                 const showAllTasks = () => Boolean(expandedTasksMap()[jobId]);
                                 const hasHiddenTasks = () =>
                                   checkpointedTasks().length > TASK_CHIP_COLLAPSE_LIMIT;
@@ -1246,6 +1329,15 @@ export function JobsPanel(props: JobsPanelProps) {
                                   showAllActionTasks()
                                     ? actionableTasks()
                                     : actionableTasks().slice(0, TASK_CHIP_COLLAPSE_LIMIT)
+                                );
+                                const showAllVariantTasks = () =>
+                                  Boolean(expandedVariantTasksMap()[jobId]);
+                                const hasHiddenVariantTasks = () =>
+                                  completedVariantTasks().length > TASK_CHIP_COLLAPSE_LIMIT;
+                                const visibleCompletedVariantTasks = createMemo(() =>
+                                  showAllVariantTasks()
+                                    ? completedVariantTasks()
+                                    : completedVariantTasks().slice(0, TASK_CHIP_COLLAPSE_LIMIT)
                                 );
                                 return (
                                   <>
@@ -1287,6 +1379,7 @@ export function JobsPanel(props: JobsPanelProps) {
                                               <span class="rounded-md border border-border/70 bg-elevated/70 px-1.5 py-0.5 text-[10.5px] text-muted">
                                                 {task.status}
                                               </span>
+                                              <TaskVariantPill variantId={task.selectedVariantId} />
                                               <Show when={task.checkpoint}>
                                                 {(ckpt) => (
                                                   <span
@@ -1391,6 +1484,7 @@ export function JobsPanel(props: JobsPanelProps) {
                                               <span class="rounded-md border border-border/70 bg-elevated/70 px-1.5 py-0.5 text-[10.5px] text-muted">
                                                 {task.status}
                                               </span>
+                                              <TaskVariantPill variantId={task.selectedVariantId} />
                                               <div class="ml-auto flex items-center gap-1.5">
                                                 <Show when={task.status === 'leased'}>
                                                   <button
@@ -1459,12 +1553,53 @@ export function JobsPanel(props: JobsPanelProps) {
                                       </div>
                                     </Show>
 
+                                    <Show when={completedVariantTasks().length > 0}>
+                                      <div class="tg-task-variants flex flex-col gap-1.5">
+                                        <For each={visibleCompletedVariantTasks()}>
+                                          {(task) => (
+                                            <div
+                                              class="tg-task-variant-row tg-row-enter flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-subtle/60 px-3 py-1.5 text-xs transition-colors duration-200 ease-out"
+                                              data-task-id={task.id}
+                                            >
+                                              <span class="font-mono font-medium text-ink">
+                                                {task.key}
+                                              </span>
+                                              <span class="rounded-md border border-border/70 bg-elevated/70 px-1.5 py-0.5 text-[10.5px] text-muted">
+                                                {task.status}
+                                              </span>
+                                              <TaskVariantPill variantId={task.selectedVariantId} />
+                                            </div>
+                                          )}
+                                        </For>
+                                        <Show when={hasHiddenVariantTasks()}>
+                                          <button
+                                            type="button"
+                                            class={`self-start ${GHOST_BTN}`}
+                                            aria-expanded={showAllVariantTasks()}
+                                            onClick={() =>
+                                              setExpandedVariantTasksMap((prev) => ({
+                                                ...prev,
+                                                [jobId]: !prev[jobId]
+                                              }))
+                                            }
+                                          >
+                                            {showAllVariantTasks()
+                                              ? 'Show fewer tasks'
+                                              : `Show all ${completedVariantTasks().length} variant tasks`}
+                                          </button>
+                                        </Show>
+                                      </div>
+                                    </Show>
+
                                     <pre class="max-h-96 overflow-auto rounded-xl border border-border/70 bg-subtle/70 p-3.5 font-mono text-[11px] leading-relaxed text-muted">
                                       {JSON.stringify(
                                         tasks().map((t) => ({
                                           key: t.key,
                                           status: t.status,
                                           executor: t.executor,
+                                          ...(t.selectedVariantId
+                                            ? { selectedVariantId: t.selectedVariantId }
+                                            : {}),
                                           workerId: t.workerId,
                                           durationMs: t.durationMs,
                                           ...(t.checkpoint

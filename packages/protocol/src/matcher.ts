@@ -1,10 +1,18 @@
 import type {
   AssetRef,
+  ComputeClassWeights,
   DeviceCapabilities,
   ExecutorKind,
+  ExpandedWorkloadProfile,
   RequirementMatchResult,
-  TaskRequirements
+  SchedulingHints,
+  TaskRequirements,
+  TaskVariant,
+  WorkloadProfile
 } from './types.js';
+
+const HEX_HASH_PREFIX_RE = /^[0-9a-f]{8,64}$/i;
+const MAX_CACHE_AFFINITY_BONUS = 120;
 
 const GPU_REQUIREMENT_TAGS = new Set([
   'cuda',
@@ -35,34 +43,42 @@ function normalizeTag(tag: string): string {
 }
 
 /**
- * Returns true when a task targets a GPU executor or declares GPU-specific
- * requirements or tags (case-insensitive).
+ * Returns true when a task targets a GPU executor, declares GPU-specific
+ * requirements or tags (case-insensitive), or uses a GPU workload profile
+ * (`gpu-infer` / `gpu-train`) unless explicitly disabled in requirements.
  */
 export function isGpuTask(task: {
   executor?: ExecutorKind;
   requirements?: TaskRequirements;
+  scheduling?: SchedulingHints;
 }): boolean {
   if (task.executor === 'webgpu-compute') {
     return true;
   }
   const req = task.requirements;
-  if (!req) {
-    return false;
-  }
-  if (
-    req.webgpu === true ||
-    req.shaderF16 === true ||
-    req.requireNativeGpu === true ||
-    req.gpuExclusive === true
-  ) {
-    return true;
-  }
-  if (req.tags && req.tags.length > 0) {
-    for (const tag of req.tags) {
-      if (GPU_REQUIREMENT_TAGS.has(normalizeTag(tag))) {
-        return true;
+  if (req) {
+    if (
+      req.webgpu === true ||
+      req.shaderF16 === true ||
+      req.requireNativeGpu === true ||
+      req.gpuExclusive === true
+    ) {
+      return true;
+    }
+    if (req.tags && req.tags.length > 0) {
+      for (const tag of req.tags) {
+        if (GPU_REQUIREMENT_TAGS.has(normalizeTag(tag))) {
+          return true;
+        }
       }
     }
+  }
+  const profile = task.scheduling?.profile;
+  if (profile === 'gpu-infer') {
+    return req?.webgpu !== false;
+  }
+  if (profile === 'gpu-train') {
+    return req?.requireNativeGpu !== false;
   }
   return false;
 }
@@ -290,4 +306,638 @@ export function scoreWorkerFit(
   }
 
   return Math.round(score * 100) / 100;
+}
+
+interface ProfileExpansionSpec {
+  requirements: TaskRequirements;
+  preferredExecutors: ExecutorKind[];
+  classWeights: ComputeClassWeights;
+  preferNative: boolean;
+  preferGpu: boolean;
+}
+
+const PROFILE_EXPANSIONS: Record<WorkloadProfile, ProfileExpansionSpec> = {
+  auto: {
+    requirements: {},
+    preferredExecutors: [
+      'webgpu-compute',
+      'onnx-runtime',
+      'wasm-kernel',
+      'js-module',
+      'command',
+      'builtin-demo'
+    ],
+    classWeights: {
+      nativeGpu: 1,
+      webgpu: 1,
+      npu: 1,
+      wasmSimd: 1,
+      nativeCpu: 1,
+      browserCpu: 1
+    },
+    preferNative: false,
+    preferGpu: false
+  },
+  'cpu-light': {
+    requirements: {},
+    preferredExecutors: ['js-module', 'wasm-kernel', 'builtin-demo', 'command'],
+    classWeights: {
+      browserCpu: 1.25,
+      wasmSimd: 1.15,
+      nativeCpu: 1.0,
+      npu: 0.9,
+      webgpu: 0.75,
+      nativeGpu: 0.6
+    },
+    preferNative: false,
+    preferGpu: false
+  },
+  'cpu-heavy': {
+    requirements: {
+      minCores: 4,
+      minMemoryGb: 4
+    },
+    preferredExecutors: ['command', 'wasm-kernel', 'js-module', 'builtin-demo'],
+    classWeights: {
+      nativeCpu: 1.35,
+      wasmSimd: 1.15,
+      browserCpu: 0.9,
+      npu: 0.85,
+      webgpu: 0.8,
+      nativeGpu: 0.75
+    },
+    preferNative: true,
+    preferGpu: false
+  },
+  'gpu-infer': {
+    requirements: {
+      webgpu: true
+    },
+    preferredExecutors: ['webgpu-compute', 'onnx-runtime', 'command', 'js-module'],
+    classWeights: {
+      webgpu: 1.4,
+      nativeGpu: 1.45,
+      npu: 1.2,
+      wasmSimd: 0.7,
+      nativeCpu: 0.5,
+      browserCpu: 0.4
+    },
+    preferNative: false,
+    preferGpu: true
+  },
+  'gpu-train': {
+    requirements: {
+      requireNativeGpu: true,
+      minCores: 4,
+      minMemoryGb: 8
+    },
+    preferredExecutors: ['command', 'onnx-runtime', 'webgpu-compute'],
+    classWeights: {
+      nativeGpu: 1.6,
+      webgpu: 0.7,
+      npu: 0.5,
+      nativeCpu: 0.4,
+      wasmSimd: 0.2,
+      browserCpu: 0.1
+    },
+    preferNative: true,
+    preferGpu: true
+  },
+  'onnx-web': {
+    requirements: {
+      webgpu: true,
+      wasmSimd: true
+    },
+    preferredExecutors: ['onnx-runtime', 'js-module', 'webgpu-compute', 'wasm-kernel'],
+    classWeights: {
+      webgpu: 1.4,
+      npu: 1.25,
+      wasmSimd: 1.1,
+      nativeGpu: 0.9,
+      browserCpu: 0.7,
+      nativeCpu: 0.7
+    },
+    preferNative: false,
+    preferGpu: true
+  },
+  'wasm-cpu': {
+    requirements: {
+      wasmSimd: true,
+      minCores: 2
+    },
+    preferredExecutors: ['wasm-kernel', 'js-module', 'builtin-demo'],
+    classWeights: {
+      wasmSimd: 1.35,
+      browserCpu: 1.15,
+      nativeCpu: 1.1,
+      npu: 0.85,
+      webgpu: 0.75,
+      nativeGpu: 0.6
+    },
+    preferNative: false,
+    preferGpu: false
+  },
+  'python-ml': {
+    requirements: {
+      requireCommand: true,
+      minMemoryGb: 4
+    },
+    preferredExecutors: ['command', 'onnx-runtime'],
+    classWeights: {
+      nativeGpu: 1.5,
+      nativeCpu: 1.25,
+      webgpu: 0.6,
+      npu: 0.6,
+      wasmSimd: 0.4,
+      browserCpu: 0.2
+    },
+    preferNative: true,
+    preferGpu: true
+  }
+};
+
+function mergeRequirementLayers(
+  base?: TaskRequirements,
+  override?: TaskRequirements
+): TaskRequirements {
+  const out: TaskRequirements = {};
+  const layers = [base, override];
+  const mergedTags: string[] = [];
+  const seenTags = new Set<string>();
+
+  for (const layer of layers) {
+    if (!layer) continue;
+    if (layer.webgpu !== undefined) out.webgpu = layer.webgpu;
+    if (layer.shaderF16 !== undefined) out.shaderF16 = layer.shaderF16;
+    if (layer.wasmSimd !== undefined) out.wasmSimd = layer.wasmSimd;
+    if (layer.npu !== undefined) out.npu = layer.npu;
+    if (layer.requireCommand !== undefined) out.requireCommand = layer.requireCommand;
+    if (layer.requireNativeGpu !== undefined) out.requireNativeGpu = layer.requireNativeGpu;
+    if (layer.allowSoftwareWebGpu !== undefined) {
+      out.allowSoftwareWebGpu = layer.allowSoftwareWebGpu;
+    }
+    if (layer.gpuExclusive !== undefined) out.gpuExclusive = layer.gpuExclusive;
+    if (layer.minCores !== undefined) out.minCores = layer.minCores;
+    if (layer.minMemoryGb !== undefined) out.minMemoryGb = layer.minMemoryGb;
+    if (layer.minBufferBytes !== undefined) out.minBufferBytes = layer.minBufferBytes;
+    if (layer.minDiskBytes !== undefined) out.minDiskBytes = layer.minDiskBytes;
+    if (layer.minCpuGflops !== undefined) out.minCpuGflops = layer.minCpuGflops;
+    if (layer.minGpuGflops !== undefined) out.minGpuGflops = layer.minGpuGflops;
+    if (layer.minAssetBudgetMb !== undefined) out.minAssetBudgetMb = layer.minAssetBudgetMb;
+
+    if (layer.tags !== undefined) {
+      for (const raw of layer.tags) {
+        const trimmed = raw.trim();
+        if (trimmed.length === 0) continue;
+        const norm = trimmed.toLowerCase();
+        if (!seenTags.has(norm)) {
+          seenTags.add(norm);
+          mergedTags.push(trimmed);
+        }
+      }
+    }
+  }
+
+  if (base?.tags !== undefined || override?.tags !== undefined) {
+    out.tags = mergedTags;
+  }
+
+  return out;
+}
+
+/**
+ * Expands a high-level `WorkloadProfile` plus optional `assets` and explicit
+ * `TaskRequirements` into concrete `TaskRequirements` and routing preferences.
+ * Explicit user requirement values (including `false` and `0`) are never overridden.
+ */
+export function expandWorkloadProfile(
+  profile: WorkloadProfile = 'auto',
+  assets?: readonly AssetRef[],
+  explicitRequirements?: TaskRequirements
+): ExpandedWorkloadProfile {
+  const resolvedProfile: WorkloadProfile =
+    profile in PROFILE_EXPANSIONS ? profile : 'auto';
+  const spec = PROFILE_EXPANSIONS[resolvedProfile];
+
+  const profileDefaults: TaskRequirements = { ...spec.requirements };
+  // If the caller explicitly requires native GPU under gpu-infer without setting
+  // webgpu, do not force browser WebGPU (native CLI workers report webgpu: false).
+  if (
+    resolvedProfile === 'gpu-infer' &&
+    explicitRequirements?.requireNativeGpu === true &&
+    explicitRequirements.webgpu === undefined
+  ) {
+    delete profileDefaults.webgpu;
+  }
+
+  if (
+    assets &&
+    assets.length > 0 &&
+    explicitRequirements?.minAssetBudgetMb === undefined
+  ) {
+    let maxAssetBytes = 0;
+    for (const asset of assets) {
+      if (
+        typeof asset.sizeBytes === 'number' &&
+        Number.isFinite(asset.sizeBytes) &&
+        asset.sizeBytes > maxAssetBytes
+      ) {
+        maxAssetBytes = asset.sizeBytes;
+      }
+    }
+    if (maxAssetBytes > 0) {
+      const derivedMb = Math.ceil(maxAssetBytes / (1024 * 1024));
+      profileDefaults.minAssetBudgetMb = Math.max(
+        profileDefaults.minAssetBudgetMb ?? 0,
+        derivedMb
+      );
+    }
+  }
+
+  const requirements = mergeRequirementLayers(profileDefaults, explicitRequirements);
+
+  return {
+    profile: resolvedProfile,
+    requirements,
+    preferredExecutors: [...spec.preferredExecutors],
+    classWeights: { ...spec.classWeights },
+    preferNative: spec.preferNative,
+    preferGpu: spec.preferGpu
+  };
+}
+
+/**
+ * Computes a bounded `[0, 120]` asset cache-affinity score bonus by matching
+ * `8..64`-char lowercase hex prefixes in `caps.cachedAssetHashes` against
+ * `asset.sha256` on declared task assets.
+ */
+export function computeAssetCacheAffinityBonus(
+  caps: DeviceCapabilities,
+  assets?: readonly AssetRef[]
+): number {
+  const rawHashes = caps.cachedAssetHashes;
+  if (!rawHashes || rawHashes.length === 0 || !assets || assets.length === 0) {
+    return 0;
+  }
+
+  const cachedPrefixes: string[] = [];
+  const seenPrefixes = new Set<string>();
+  for (const raw of rawHashes) {
+    if (typeof raw !== 'string') continue;
+    const norm = raw.trim().toLowerCase();
+    if (!HEX_HASH_PREFIX_RE.test(norm) || seenPrefixes.has(norm)) {
+      continue;
+    }
+    seenPrefixes.add(norm);
+    cachedPrefixes.push(norm);
+  }
+  if (cachedPrefixes.length === 0) {
+    return 0;
+  }
+
+  let bonus = 0;
+  for (const asset of assets) {
+    if (typeof asset.sha256 !== 'string') continue;
+    const assetSha = asset.sha256.trim().toLowerCase();
+    if (!HEX_HASH_PREFIX_RE.test(assetSha)) continue;
+
+    let matched = false;
+    for (const prefix of cachedPrefixes) {
+      if (assetSha.length >= prefix.length && assetSha.startsWith(prefix)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) continue;
+
+    const sizeMb =
+      typeof asset.sizeBytes === 'number' &&
+      Number.isFinite(asset.sizeBytes) &&
+      asset.sizeBytes > 0
+        ? asset.sizeBytes / (1024 * 1024)
+        : 0;
+    const perAssetBonus = 30 + Math.min(Math.log2(sizeMb + 1) * 8, 60);
+    bonus += perAssetBonus;
+    if (bonus >= MAX_CACHE_AFFINITY_BONUS) {
+      return MAX_CACHE_AFFINITY_BONUS;
+    }
+  }
+
+  return Math.round(Math.min(bonus, MAX_CACHE_AFFINITY_BONUS) * 100) / 100;
+}
+
+export interface TaskVariantSelectionInput {
+  executor?: ExecutorKind;
+  entrypoint?: string;
+  payload?: Record<string, unknown>;
+  assets?: readonly AssetRef[];
+  requirements?: TaskRequirements;
+  scheduling?: SchedulingHints;
+  variants?: readonly TaskVariant[];
+}
+
+export interface SelectedTaskVariant {
+  variant: TaskVariant;
+  expandedRequirements: TaskRequirements;
+  assets: AssetRef[];
+  score: number;
+}
+
+function mergeAssetArrays(
+  base?: readonly AssetRef[],
+  override?: readonly AssetRef[]
+): AssetRef[] {
+  const byId = new Map<string, AssetRef>();
+  const order: string[] = [];
+
+  for (const list of [base, override]) {
+    if (!list) continue;
+    for (const asset of list) {
+      if (!byId.has(asset.id)) {
+        order.push(asset.id);
+      }
+      byId.set(asset.id, asset);
+    }
+  }
+
+  return order.map((id) => byId.get(id)!);
+}
+
+function mergeSchedulingLayers(
+  ...layers: Array<SchedulingHints | undefined>
+): SchedulingHints | undefined {
+  let hasAny = false;
+  const out: SchedulingHints = {};
+  let mergedClassWeights: ComputeClassWeights | undefined;
+
+  for (const layer of layers) {
+    if (!layer) continue;
+    hasAny = true;
+    if (layer.profile !== undefined) out.profile = layer.profile;
+    if (layer.preferNative !== undefined) out.preferNative = layer.preferNative;
+    if (layer.preferGpu !== undefined) out.preferGpu = layer.preferGpu;
+    if (layer.preferCachedAssets !== undefined) {
+      out.preferCachedAssets = layer.preferCachedAssets;
+    }
+    if (layer.cacheAffinityWeight !== undefined) {
+      out.cacheAffinityWeight = layer.cacheAffinityWeight;
+    }
+    if (layer.classWeights !== undefined) {
+      mergedClassWeights = { ...(mergedClassWeights ?? {}), ...layer.classWeights };
+    }
+    if (layer.preferredTags !== undefined) out.preferredTags = [...layer.preferredTags];
+    if (layer.avoidTags !== undefined) out.avoidTags = [...layer.avoidTags];
+    if (layer.preferredPlatforms !== undefined) {
+      out.preferredPlatforms = [...layer.preferredPlatforms];
+    }
+    if (layer.preferredExecutors !== undefined) {
+      out.preferredExecutors = [...layer.preferredExecutors];
+    }
+    if (layer.allowFallback !== undefined) out.allowFallback = layer.allowFallback;
+    if (layer.allowStragglerHold !== undefined) {
+      out.allowStragglerHold = layer.allowStragglerHold;
+    }
+    if (layer.maxHoldMs !== undefined) out.maxHoldMs = layer.maxHoldMs;
+    if (layer.estimatedDurationMs !== undefined) {
+      out.estimatedDurationMs = layer.estimatedDurationMs;
+    }
+    if (layer.estimatedMemoryMb !== undefined) {
+      out.estimatedMemoryMb = layer.estimatedMemoryMb;
+    }
+  }
+
+  if (mergedClassWeights !== undefined) {
+    out.classWeights = mergedClassWeights;
+  }
+
+  return hasAny ? out : undefined;
+}
+
+function computeSchedulingHintAdjustment(
+  caps: DeviceCapabilities,
+  variant: TaskVariant,
+  scheduling: SchedulingHints | undefined,
+  expanded: ExpandedWorkloadProfile,
+  workerTags: ReadonlySet<string>
+): number {
+  let delta = 0;
+  const preferNative = scheduling?.preferNative ?? expanded.preferNative;
+  const preferGpu = scheduling?.preferGpu ?? expanded.preferGpu;
+  const hasNativeGpu = (caps.nativeGpuBackends?.length ?? 0) > 0;
+  const hasNativeCli = caps.commandExec === true;
+
+  if (preferNative && (hasNativeCli || hasNativeGpu)) {
+    delta += 20;
+  }
+  if (preferGpu && (caps.webgpu || hasNativeGpu)) {
+    delta += 20;
+  }
+
+  const preferredExecutors =
+    scheduling?.preferredExecutors && scheduling.preferredExecutors.length > 0
+      ? scheduling.preferredExecutors
+      : expanded.preferredExecutors;
+  if (preferredExecutors && preferredExecutors.length > 0) {
+    const idx = preferredExecutors.indexOf(variant.executor);
+    if (idx !== -1) {
+      delta += Math.max(5, 25 - idx * 5);
+    }
+  }
+
+  if (scheduling?.preferredTags && scheduling.preferredTags.length > 0) {
+    const seen = new Set<string>();
+    for (const tag of scheduling.preferredTags) {
+      const norm = normalizeTag(tag);
+      if (norm.length > 0 && !seen.has(norm) && workerTags.has(norm)) {
+        seen.add(norm);
+        delta += 10;
+      }
+    }
+  }
+
+  if (scheduling?.avoidTags && scheduling.avoidTags.length > 0) {
+    const seen = new Set<string>();
+    for (const tag of scheduling.avoidTags) {
+      const norm = normalizeTag(tag);
+      if (norm.length > 0 && !seen.has(norm) && workerTags.has(norm)) {
+        seen.add(norm);
+        delta -= 25;
+      }
+    }
+  }
+
+  if (scheduling?.preferredPlatforms && scheduling.preferredPlatforms.length > 0) {
+    const workerPlatform = caps.platform.trim().toLowerCase();
+    for (const p of scheduling.preferredPlatforms) {
+      if (p.trim().toLowerCase() === workerPlatform) {
+        delta += 15;
+        break;
+      }
+    }
+  }
+
+  const classWeights: ComputeClassWeights = {
+    ...expanded.classWeights,
+    ...scheduling?.classWeights
+  };
+  let classWeight = 1;
+  if (variant.executor === 'command' && hasNativeGpu && classWeights.nativeGpu !== undefined) {
+    classWeight = classWeights.nativeGpu;
+  } else if (variant.executor === 'webgpu-compute' && classWeights.webgpu !== undefined) {
+    classWeight = classWeights.webgpu;
+  } else if (variant.executor === 'onnx-runtime') {
+    if (caps.npu && classWeights.npu !== undefined) {
+      classWeight = classWeights.npu;
+    } else if (caps.webgpu && classWeights.webgpu !== undefined) {
+      classWeight = classWeights.webgpu;
+    } else if (hasNativeGpu && classWeights.nativeGpu !== undefined) {
+      classWeight = classWeights.nativeGpu;
+    }
+  } else if (variant.executor === 'wasm-kernel' && classWeights.wasmSimd !== undefined) {
+    classWeight = classWeights.wasmSimd;
+  } else if (variant.executor === 'command' && classWeights.nativeCpu !== undefined) {
+    classWeight = classWeights.nativeCpu;
+  } else if (variant.executor === 'js-module' && classWeights.browserCpu !== undefined) {
+    classWeight = classWeights.browserCpu;
+  }
+  delta += (classWeight - 1) * 30;
+
+  return delta;
+}
+
+/**
+ * Evaluates all candidate `TaskVariant`s for a task (falling back to
+ * `jobDefaultVariants` or the task's own executor) against a worker's
+ * capabilities and cached asset hashes, returning the highest-scoring eligible
+ * variant weighted by `speedMultiplier` + cache-affinity bonus, or `null` if
+ * no variant is eligible.
+ */
+export function selectBestTaskVariant(
+  caps: DeviceCapabilities,
+  task: TaskVariantSelectionInput,
+  workerTagsSet?: ReadonlySet<string>,
+  jobDefaultVariants?: readonly TaskVariant[],
+  jobDefaultRequirements?: TaskRequirements,
+  jobDefaultScheduling?: SchedulingHints
+): SelectedTaskVariant | null {
+  const candidates: readonly TaskVariant[] =
+    task.variants && task.variants.length > 0
+      ? task.variants
+      : jobDefaultVariants && jobDefaultVariants.length > 0
+        ? jobDefaultVariants
+        : task.executor
+          ? [
+              {
+                id: 'default',
+                executor: task.executor,
+                entrypoint: task.entrypoint,
+                payload: task.payload,
+                assets: task.assets ? [...task.assets] : undefined,
+                requirements: task.requirements,
+                scheduling: task.scheduling
+              }
+            ]
+          : [];
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  const workerTags = workerTagsSet ?? new Set(caps.tags.map(normalizeTag));
+  const baseRequirements = mergeRequirementLayers(jobDefaultRequirements, task.requirements);
+  let best: SelectedTaskVariant | null = null;
+
+  for (const variant of candidates) {
+    const mergedScheduling = mergeSchedulingLayers(
+      jobDefaultScheduling,
+      task.scheduling,
+      variant.scheduling
+    );
+
+    if (
+      mergedScheduling?.allowFallback === false &&
+      mergedScheduling.preferredExecutors &&
+      mergedScheduling.preferredExecutors.length > 0 &&
+      !mergedScheduling.preferredExecutors.includes(variant.executor)
+    ) {
+      continue;
+    }
+
+    const mergedAssets = mergeAssetArrays(task.assets, variant.assets);
+    const mergedExplicit = mergeRequirementLayers(baseRequirements, variant.requirements);
+
+    // Always enforce executor-level capability gates: reject if explicitly set to false.
+    if (variant.executor === 'command') {
+      if (mergedExplicit.requireCommand === false) {
+        continue;
+      }
+      mergedExplicit.requireCommand = true;
+    }
+    if (variant.executor === 'webgpu-compute') {
+      if (mergedExplicit.webgpu === false) {
+        continue;
+      }
+      mergedExplicit.webgpu = true;
+    }
+
+    const expanded = expandWorkloadProfile(
+      mergedScheduling?.profile ?? 'auto',
+      mergedAssets,
+      mergedExplicit
+    );
+
+    const baseScore = scoreWorkerFit(
+      caps,
+      expanded.requirements,
+      workerTags,
+      mergedAssets
+    );
+    if (baseScore < 0) {
+      continue;
+    }
+
+    const hintAdjustment = computeSchedulingHintAdjustment(
+      caps,
+      variant,
+      mergedScheduling,
+      expanded,
+      workerTags
+    );
+
+    const speedMultiplier =
+      typeof variant.speedMultiplier === 'number' &&
+      Number.isFinite(variant.speedMultiplier) &&
+      variant.speedMultiplier > 0
+        ? variant.speedMultiplier
+        : 1;
+
+    const rawCacheWeight = mergedScheduling?.cacheAffinityWeight;
+    const cacheAffinityWeight =
+      typeof rawCacheWeight === 'number' &&
+      Number.isFinite(rawCacheWeight) &&
+      rawCacheWeight >= 0
+        ? rawCacheWeight
+        : 1;
+
+    const cacheBonus =
+      mergedScheduling?.preferCachedAssets === false
+        ? 0
+        : computeAssetCacheAffinityBonus(caps, mergedAssets) *
+          cacheAffinityWeight;
+
+    const weightedScore =
+      Math.max(0.01, baseScore + hintAdjustment) * speedMultiplier + cacheBonus;
+    const finalScore = Math.round(weightedScore * 100) / 100;
+
+    if (best === null || finalScore > best.score) {
+      best = {
+        variant,
+        expandedRequirements: expanded.requirements,
+        assets: mergedAssets,
+        score: finalScore
+      };
+    }
+  }
+
+  return best;
 }
