@@ -5,6 +5,7 @@ export type TerminalPlatform = 'posix' | 'powershell' | 'node';
 export interface TerminalJoinCardProps {
   coordinatorUrl: string;
   deviceName?: string;
+  isMac?: boolean;
   onCopied?: (cmd: string) => void;
   compact?: boolean;
 }
@@ -116,6 +117,22 @@ export function isLocalHttpsUrl(urlStr: string): boolean {
 export interface BuildTerminalJoinCommandOptions {
   allowTrustedCommands?: boolean;
   deviceName?: string;
+  isMac?: boolean;
+}
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') {
+    return false;
+  }
+  const nav = navigator as Navigator & {
+    userAgentData?: { platform?: string };
+  };
+  const platform = nav.userAgentData?.platform || nav.platform || '';
+  const ua = nav.userAgent || '';
+  if (/iphone|ipad|ipod/i.test(platform) || /iphone|ipad|ipod/i.test(ua)) {
+    return false;
+  }
+  return /mac|darwin/i.test(`${platform} ${ua}`);
 }
 
 export function sanitizeTerminalDeviceName(raw?: string): string {
@@ -134,6 +151,7 @@ export function buildTerminalJoinCommand(
   const isIpv6 = baseUrl.includes('[');
   const isLocalHttps = isLocalHttpsUrl(baseUrl);
   const allowTrusted = options?.allowTrustedCommands === true;
+  const isMac = options?.isMac ?? isMacPlatform();
   const safeDeviceName = sanitizeTerminalDeviceName(options?.deviceName);
   const extraParts: string[] = [];
   if (safeDeviceName) {
@@ -160,15 +178,19 @@ export function buildTerminalJoinCommand(
       return isLocalHttps
         ? `if($PSVersionTable.PSVersion.Major -ge 7){irm -SkipCertificateCheck '${baseUrl}/join.ps1'|iex}else{$c=[Net.ServicePointManager]::ServerCertificateValidationCallback;try{[Net.ServicePointManager]::ServerCertificateValidationCallback={$true};irm '${baseUrl}/join.ps1'|iex}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$c}}`
         : `irm '${baseUrl}/join.ps1' | iex`;
-    case 'node':
-      return extraArgs
+    case 'node': {
+      const cmd = extraArgs
         ? `curl ${curlFlags} '${baseUrl}/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs ${extraArgs}`
         : `curl ${curlFlags} '${baseUrl}/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs`;
+      return isMac ? `caffeinate -dimsu -- sh -c "${cmd}"` : cmd;
+    }
     case 'posix':
-    default:
-      return extraArgs
+    default: {
+      const cmd = extraArgs
         ? `curl ${curlFlags} '${baseUrl}/join.sh' | sh -s -- ${extraArgs}`
         : `curl ${curlFlags} '${baseUrl}/join.sh' | sh`;
+      return isMac ? `caffeinate -dimsu -- sh -c "${cmd}"` : cmd;
+    }
   }
 }
 
@@ -219,6 +241,9 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
     getDefaultTerminalPlatform()
   );
   const [allowTrustedCommands, setAllowTrustedCommands] = createSignal(false);
+  const [keepMacAwake, setKeepMacAwake] = createSignal(
+    props.isMac ?? isMacPlatform()
+  );
   const [copied, setCopied] = createSignal(false);
   const [copyHint, setCopyHint] = createSignal<string | null>(null);
   let codeEl: HTMLElement | undefined;
@@ -228,7 +253,8 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
   const command = createMemo(() =>
     buildTerminalJoinCommand(platform(), props.coordinatorUrl, {
       allowTrustedCommands: allowTrustedCommands(),
-      deviceName: props.deviceName
+      deviceName: props.deviceName,
+      isMac: keepMacAwake()
     })
   );
 
@@ -310,6 +336,18 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
 
   function handleToggleTrustedCommands(checked: boolean) {
     setAllowTrustedCommands(checked);
+    clearCopyHint();
+    if (copied()) {
+      setCopied(false);
+      if (resetTimer !== undefined) {
+        clearTimeout(resetTimer);
+        resetTimer = undefined;
+      }
+    }
+  }
+
+  function handleToggleKeepMacAwake(checked: boolean) {
+    setKeepMacAwake(checked);
     clearCopyHint();
     if (copied()) {
       setCopied(false);
@@ -479,6 +517,27 @@ export function TerminalJoinCard(props: TerminalJoinCardProps) {
           </span>
           <span class="text-[11px] text-dim">Personal trusted machines only</span>
         </label>
+
+        <Show when={platform() !== 'powershell'}>
+          <label class="inline-flex w-fit cursor-pointer items-center gap-2 text-xs text-muted select-none">
+            <input
+              type="checkbox"
+              class="h-3.5 w-3.5 cursor-pointer rounded border-border bg-subtle accent-amber-500"
+              checked={keepMacAwake()}
+              onChange={(e) => handleToggleKeepMacAwake(e.currentTarget.checked)}
+            />
+            <span class="font-medium text-ink">
+              Keep macOS awake (
+              <code class="font-mono text-[11px] text-muted">
+                caffeinate -dimsu
+              </code>
+              )
+            </span>
+            <span class="text-[11px] text-dim">
+              Prevents MacBooks from sleeping mid-job
+            </span>
+          </label>
+        </Show>
 
         <p class="text-[11px] leading-relaxed text-dim">
           Optional native GPU/NPU: install{' '}

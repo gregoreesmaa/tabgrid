@@ -1,13 +1,15 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DeviceCapabilities, WorkerRecord } from '@tabgrid/protocol';
+import App from '../src/App';
 import { FleetPanel } from '../src/components/FleetPanel';
 import { FleetRadar } from '../src/components/FleetRadar';
 import {
   TerminalJoinCard,
-  buildTerminalJoinCommand
+  buildTerminalJoinCommand,
+  isMacPlatform
 } from '../src/components/TerminalJoinCard';
 import { detectUiWorkerVersion } from '../src/state/gridStore';
 
@@ -366,6 +368,141 @@ describe('TerminalJoinCard trusted command toggle & auto-update note', () => {
     expect(code.textContent).toBe(
       "curl -fsSL 'http://192.168.1.50:8765/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs --name Macos-Node-v9lm"
     );
+  });
+
+  it('prefixes macOS CLI commands with caffeinate -dimsu -- while keeping Linux and Windows clean', () => {
+    expect(
+      buildTerminalJoinCommand('posix', 'http://192.168.1.50:8765', {
+        isMac: true
+      })
+    ).toBe(
+      'caffeinate -dimsu -- sh -c "curl -fsSL \'http://192.168.1.50:8765/join.sh\' | sh"'
+    );
+
+    expect(
+      buildTerminalJoinCommand('posix', 'https://192.168.1.40:8443', {
+        isMac: true,
+        deviceName: 'Kerstin-M3-Air',
+        allowTrustedCommands: true
+      })
+    ).toBe(
+      'caffeinate -dimsu -- sh -c "curl -kfsSL \'https://192.168.1.40:8443/join.sh\' | sh -s -- --name Kerstin-M3-Air --allow-trusted-commands"'
+    );
+
+    expect(
+      buildTerminalJoinCommand('node', 'http://192.168.1.50:8765', {
+        isMac: true,
+        deviceName: 'Kerstin-M3-Air'
+      })
+    ).toBe(
+      'caffeinate -dimsu -- sh -c "curl -fsSL \'http://192.168.1.50:8765/join.mjs\' -o tabgrid-join.mjs && node tabgrid-join.mjs --name Kerstin-M3-Air"'
+    );
+
+    // PowerShell / Windows never includes caffeinate even if isMac is true.
+    expect(
+      buildTerminalJoinCommand('powershell', 'http://192.168.1.50:8765', {
+        isMac: true
+      })
+    ).toBe("irm 'http://192.168.1.50:8765/join.ps1' | iex");
+
+    // Linux (isMac: false) remains clean without caffeinate.
+    expect(
+      buildTerminalJoinCommand('posix', 'http://192.168.1.50:8765', {
+        isMac: false
+      })
+    ).toBe("curl -fsSL 'http://192.168.1.50:8765/join.sh' | sh");
+    expect(
+      buildTerminalJoinCommand('node', 'http://192.168.1.50:8765', {
+        isMac: false
+      })
+    ).toBe(
+      "curl -fsSL 'http://192.168.1.50:8765/join.mjs' -o tabgrid-join.mjs && node tabgrid-join.mjs"
+    );
+  });
+
+  it('auto-detects macOS from navigator and enables caffeinate -dimsu -- in TerminalJoinCard and CommandPalette', () => {
+    const origPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+    const origUa = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+    const origUaData = Object.getOwnPropertyDescriptor(navigator, 'userAgentData');
+    const origFetch = globalThis.fetch;
+
+    try {
+      // Non-macOS Linux / Windows / iOS should return false for isMacPlatform()
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Linux x86_64' });
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (X11; Linux x86_64)'
+      });
+      Object.defineProperty(navigator, 'userAgentData', { configurable: true, value: undefined });
+      expect(isMacPlatform()).toBe(false);
+
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'iPhone' });
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)'
+      });
+      expect(isMacPlatform()).toBe(false);
+
+      // macOS detection via navigator.platform === 'MacIntel'
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'
+      });
+      expect(isMacPlatform()).toBe(true);
+      expect(buildTerminalJoinCommand('posix', 'http://192.168.1.50:8765')).toMatch(
+        /^caffeinate -dimsu -- /
+      );
+
+      const card = render(() => (
+        <TerminalJoinCard coordinatorUrl="http://192.168.1.50:8765" />
+      ));
+      const wakeToggle = screen.getByRole('checkbox', {
+        name: /Keep macOS awake/i
+      }) as HTMLInputElement;
+      expect(wakeToggle.checked).toBe(true);
+      const code = screen.getByTestId('terminal-join-command');
+      expect(code.textContent).toBe(
+        'caffeinate -dimsu -- sh -c "curl -fsSL \'http://192.168.1.50:8765/join.sh\' | sh"'
+      );
+
+      // Unchecking switches cleanly to Linux command without caffeinate
+      fireEvent.click(wakeToggle);
+      expect(wakeToggle.checked).toBe(false);
+      expect(code.textContent).toBe("curl -fsSL 'http://192.168.1.50:8765/join.sh' | sh");
+
+      // Switching to PowerShell hides the macOS keep-awake toggle and omits caffeinate
+      fireEvent.click(wakeToggle);
+      expect(wakeToggle.checked).toBe(true);
+      const group = screen.getByRole('group', { name: 'Terminal platform' });
+      fireEvent.click(within(group).getByRole('button', { name: 'PowerShell' }));
+      expect(
+        screen.queryByRole('checkbox', { name: /Keep macOS awake/i })
+      ).not.toBeInTheDocument();
+      expect(code.textContent).toBe("irm 'http://192.168.1.50:8765/join.ps1' | iex");
+      card.unmount();
+
+      // App Command Palette exposes caffeinate command on macOS and Linux fallback
+      globalThis.fetch = vi.fn(async () => new Response('{}', { status: 200 })) as typeof fetch;
+      const app = render(() => <App />);
+      fireEvent.keyDown(window, { key: 'k', metaKey: true });
+      expect(
+        screen.getByText('Copy macOS / Linux Join Command')
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText('Copy Linux Join Command (no caffeinate)')
+      ).toBeInTheDocument();
+      const hints = Array.from(document.querySelectorAll('[role="option"]')).map(
+        (el) => el.textContent ?? ''
+      );
+      expect(hints.some((t) => t.includes('caffeinate -dimsu -- '))).toBe(true);
+      app.unmount();
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origPlatform) Object.defineProperty(navigator, 'platform', origPlatform);
+      if (origUa) Object.defineProperty(navigator, 'userAgent', origUa);
+      if (origUaData) Object.defineProperty(navigator, 'userAgentData', origUaData);
+    }
   });
 });
 

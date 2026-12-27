@@ -6,7 +6,7 @@ import { FleetPanel } from './components/FleetPanel';
 import { HardwareGrid } from './components/HardwareGrid';
 import { JobsPanel } from './components/JobsPanel';
 import { ObservabilityPanel } from './components/ObservabilityPanel';
-import { TerminalJoinCard, buildTerminalJoinCommand } from './components/TerminalJoinCard';
+import { TerminalJoinCard, buildTerminalJoinCommand, isMacPlatform } from './components/TerminalJoinCard';
 import { ToastHost } from './components/ToastHost';
 import { VolunteerHero } from './components/VolunteerHero';
 import { createGridStore } from './state/gridStore';
@@ -367,9 +367,14 @@ export function App() {
     return `${count} ${count === 1 ? 'event' : 'events'}`;
   });
 
-  async function copyJoinCommand(platform: 'posix' | 'powershell', label: string) {
+  async function copyJoinCommand(
+    platform: 'posix' | 'powershell',
+    label: string,
+    options?: { isMac?: boolean }
+  ) {
     const cmd = buildTerminalJoinCommand(platform, store.coordinatorUrl(), {
-      deviceName: store.deviceName()
+      deviceName: store.deviceName(),
+      ...(options?.isMac !== undefined ? { isMac: options.isMac } : {})
     });
     const copied = await copyTextToClipboard(cmd);
     if (copied) {
@@ -555,11 +560,42 @@ export function App() {
         hint: buildTerminalJoinCommand('posix', store.coordinatorUrl(), {
           deviceName: store.deviceName()
         }),
-        keywords: ['copy', 'terminal', 'mac', 'macos', 'linux', 'posix', 'sh', 'curl', 'bash'],
+        keywords: ['copy', 'terminal', 'mac', 'macos', 'linux', 'posix', 'sh', 'curl', 'bash', 'caffeinate'],
         run: () => {
           void copyJoinCommand('posix', 'macOS / Linux');
         }
       },
+      ...(isMacPlatform()
+        ? [
+            {
+              id: 'join-copy-linux',
+              label: 'Copy Linux Join Command (no caffeinate)',
+              group: 'Terminal Join',
+              hint: buildTerminalJoinCommand('posix', store.coordinatorUrl(), {
+                deviceName: store.deviceName(),
+                isMac: false
+              }),
+              keywords: ['copy', 'terminal', 'linux', 'posix', 'sh', 'curl', 'bash'],
+              run: () => {
+                void copyJoinCommand('posix', 'Linux', { isMac: false });
+              }
+            }
+          ]
+        : [
+            {
+              id: 'join-copy-macos',
+              label: 'Copy macOS Join Command (caffeinate)',
+              group: 'Terminal Join',
+              hint: buildTerminalJoinCommand('posix', store.coordinatorUrl(), {
+                deviceName: store.deviceName(),
+                isMac: true
+              }),
+              keywords: ['copy', 'terminal', 'mac', 'macos', 'caffeinate', 'sleep', 'm3'],
+              run: () => {
+                void copyJoinCommand('posix', 'macOS (caffeinate)', { isMac: true });
+              }
+            }
+          ]),
       {
         id: 'join-copy-powershell',
         label: 'Copy PowerShell Join Command',
