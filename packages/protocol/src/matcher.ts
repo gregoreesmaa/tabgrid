@@ -1,4 +1,5 @@
 import type {
+  AssetRef,
   DeviceCapabilities,
   ExecutorKind,
   RequirementMatchResult,
@@ -51,19 +52,41 @@ export function isGpuTask(task: {
 }
 
 /**
- * Checks whether a worker's device capabilities satisfy optional task requirements.
+ * Checks whether a worker's device capabilities satisfy optional task requirements
+ * and optional declared task asset sizes (against `caps.maxAssetBytes`).
  * Tag comparisons are trimmed and case-insensitive.
  */
 export function matchesRequirements(
   caps: DeviceCapabilities,
   req?: TaskRequirements,
-  workerTagsSet?: ReadonlySet<string>
+  workerTagsSet?: ReadonlySet<string>,
+  assets?: readonly AssetRef[]
 ): RequirementMatchResult {
-  if (!req) {
-    return { ok: true, reasons: [] };
+  const reasons: string[] = [];
+
+  if (caps.maxAssetBytes !== undefined && assets && assets.length > 0) {
+    let declaredTotalBytes = 0;
+    const maxTaskAssetBytes = caps.maxAssetBytes * 2;
+    for (const asset of assets) {
+      if (typeof asset.sizeBytes === 'number' && Number.isFinite(asset.sizeBytes)) {
+        if (asset.sizeBytes > caps.maxAssetBytes) {
+          reasons.push(
+            `Asset "${asset.id}" (${asset.sizeBytes} bytes) exceeds worker maxAssetBytes (${caps.maxAssetBytes} bytes)`
+          );
+        }
+        declaredTotalBytes += asset.sizeBytes;
+      }
+    }
+    if (declaredTotalBytes > maxTaskAssetBytes) {
+      reasons.push(
+        `Task declared assets (${declaredTotalBytes} bytes) exceed worker cumulative asset budget (${maxTaskAssetBytes} bytes)`
+      );
+    }
   }
 
-  const reasons: string[] = [];
+  if (!req) {
+    return { ok: reasons.length === 0, reasons };
+  }
 
   if (req.webgpu === true && !caps.webgpu) {
     reasons.push('Requires WebGPU support');
@@ -109,6 +132,15 @@ export function matchesRequirements(
   if (req.minGpuGflops !== undefined && (caps.gpuGflops ?? 0) < req.minGpuGflops) {
     reasons.push(
       `Requires GPU >= ${req.minGpuGflops} GFLOPS (has ${caps.gpuGflops ?? 0})`
+    );
+  }
+  if (
+    req.minAssetBudgetMb !== undefined &&
+    caps.maxAssetBytes !== undefined &&
+    caps.maxAssetBytes < req.minAssetBudgetMb * 1024 * 1024
+  ) {
+    reasons.push(
+      `Requires asset budget >= ${req.minAssetBudgetMb} MB (worker maxAssetBytes is ${caps.maxAssetBytes} bytes)`
     );
   }
 

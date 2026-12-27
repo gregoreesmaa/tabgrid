@@ -1,14 +1,23 @@
 export * from './gpu_types.js';
 export {
+  CONSTRAINED_LINUX_MAX_ASSET_BYTES,
+  IOS_IPAD_MEMORY_CAP_GB,
+  IOS_IPHONE_MEMORY_CAP_GB,
+  IOS_MAX_ASSET_BYTES,
+  LOW_GPU_GFLOPS_THRESHOLD,
   WASM_SIMD_PROBE,
   benchmarkCpuGflops,
   benchmarkGpuGflops,
   computeRobustMedian,
   detectWasmSimd,
   formatDeviceSummary,
+  isConstrainedBrowser,
+  isConstrainedLinuxBrowser,
   probeCapabilities,
+  resolveBrowserMaxAssetBytes,
   type BenchmarkCpuOptions,
   type BenchmarkGpuOptions,
+  type ConstrainedBrowserContext,
   type ProbeCapabilitiesOptions
 } from './capabilities.js';
 export * from './opfs_cache.js';

@@ -198,7 +198,8 @@ function validateRequirements(
     'minBufferBytes',
     'minDiskBytes',
     'minCpuGflops',
-    'minGpuGflops'
+    'minGpuGflops',
+    'minAssetBudgetMb'
   ] as const) {
     if (value[numKey] !== undefined) {
       if (!isFiniteNumber(value[numKey]) || value[numKey] < 0) {
@@ -519,7 +520,8 @@ export function validateCapabilities(
     'diskAvailableBytes',
     'cpuGflops',
     'gpuGflops',
-    'unifiedMemoryMb'
+    'unifiedMemoryMb',
+    'maxAssetBytes'
   ] as const) {
     if (input[numKey] !== undefined) {
       if (!isFiniteNumber(input[numKey]) || (input[numKey] as number) < 0) {

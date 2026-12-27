@@ -1461,3 +1461,162 @@ describe('native ML/CLI protocol extensions and command tasks', () => {
     ).toBe(false);
   });
 });
+
+describe('iOS/iPadOS memory & asset budget matcher protection', () => {
+  const ipadWorker: DeviceCapabilities = {
+    webgpu: true,
+    shaderF16: true,
+    maxBufferSize: 1024 * 1024 * 1024,
+    wasmSimd: true,
+    cores: 8,
+    memoryGb: 1.0,
+    maxAssetBytes: 32 * 1024 * 1024,
+    opfs: true,
+    wakeLock: true,
+    platform: 'ios',
+    gpuVendor: 'apple',
+    gpuRenderer: 'Apple GPU',
+    gpuGflops: 600,
+    tags: ['ios']
+  };
+
+  const iphoneWorker: DeviceCapabilities = {
+    ...ipadWorker,
+    cores: 6,
+    memoryGb: 0.75
+  };
+
+  const macosNodeV9lm: DeviceCapabilities = {
+    webgpu: true,
+    shaderF16: true,
+    maxBufferSize: 4 * 1024 * 1024 * 1024,
+    wasmSimd: true,
+    cores: 12,
+    memoryGb: 32,
+    opfs: true,
+    wakeLock: true,
+    platform: 'macos',
+    gpuVendor: 'apple',
+    gpuRenderer: 'Apple M3 Pro',
+    gpuGflops: 1150,
+    tags: ['macos', 'desktop']
+  };
+
+  it('routes minMemoryGb: 4 WebGPU jobs to Macos-Node-v9lm and never to iPad or iPhone', () => {
+    const heavyOnnxReq: TaskRequirements = {
+      webgpu: true,
+      shaderF16: true,
+      minMemoryGb: 4,
+      minGpuGflops: 50
+    };
+
+    const ipadMatch = matchesRequirements(ipadWorker, heavyOnnxReq);
+    const iphoneMatch = matchesRequirements(iphoneWorker, heavyOnnxReq);
+    const macMatch = matchesRequirements(macosNodeV9lm, heavyOnnxReq);
+
+    expect(ipadMatch.ok).toBe(false);
+    expect(ipadMatch.reasons.some((r) => r.includes('4 GiB memory'))).toBe(true);
+    expect(iphoneMatch.ok).toBe(false);
+    expect(macMatch).toEqual({ ok: true, reasons: [] });
+
+    expect(scoreWorkerFit(ipadWorker, heavyOnnxReq)).toBe(-1);
+    expect(scoreWorkerFit(iphoneWorker, heavyOnnxReq)).toBe(-1);
+    expect(scoreWorkerFit(macosNodeV9lm, heavyOnnxReq)).toBeGreaterThan(0);
+
+    // Even minMemoryGb: 2 excludes both 1.0 GB iPad and 0.75 GB iPhone.
+    expect(scoreWorkerFit(ipadWorker, { minMemoryGb: 2 })).toBe(-1);
+    expect(scoreWorkerFit(iphoneWorker, { minMemoryGb: 2 })).toBe(-1);
+  });
+
+  it('filters out Steam Deck / low-GFLOPS Linux WebGPU browsers when minGpuGflops: 100 is declared', () => {
+    const steamDeckBrowser: DeviceCapabilities = {
+      webgpu: true,
+      shaderF16: true,
+      maxBufferSize: 1024 * 1024 * 1024,
+      wasmSimd: true,
+      cores: 8,
+      memoryGb: 8, // Chrome on Steam Deck reports 8 GiB deviceMemory!
+      maxAssetBytes: 48 * 1024 * 1024,
+      opfs: true,
+      wakeLock: true,
+      platform: 'linux',
+      gpuVendor: 'amd',
+      gpuRenderer: 'AMD Custom GPU 0405 (vangogh)',
+      gpuGflops: 9.7,
+      tags: []
+    };
+
+    // minMemoryGb: 4 alone would pass Chrome's 8 GiB report on Steam Deck,
+    // so minGpuGflops: 100 + minMemoryGb: 4 together exclude BOTH iOS and Steam Deck!
+    const heavyOnnxReq: TaskRequirements = {
+      webgpu: true,
+      shaderF16: true,
+      minMemoryGb: 4,
+      minGpuGflops: 100
+    };
+
+    expect(matchesRequirements(steamDeckBrowser, heavyOnnxReq).ok).toBe(false);
+    expect(
+      matchesRequirements(steamDeckBrowser, heavyOnnxReq).reasons.some((r) =>
+        r.includes('100 GFLOPS')
+      )
+    ).toBe(true);
+    expect(scoreWorkerFit(steamDeckBrowser, heavyOnnxReq)).toBe(-1);
+    expect(scoreWorkerFit(ipadWorker, heavyOnnxReq)).toBe(-1);
+    expect(scoreWorkerFit(macosNodeV9lm, heavyOnnxReq)).toBeGreaterThan(0);
+  });
+
+  it('enforces minAssetBudgetMb and declared asset sizeBytes against maxAssetBytes', () => {
+    // 75 MB model asset budget excludes iOS (32 MB cap) while permitting unbounded macOS.
+    expect(matchesRequirements(ipadWorker, { minAssetBudgetMb: 75 }).ok).toBe(false);
+    expect(matchesRequirements(macosNodeV9lm, { minAssetBudgetMb: 75 }).ok).toBe(true);
+
+    // Mobile-sized 25 MB workload fits iPad and iPhone.
+    expect(matchesRequirements(ipadWorker, { minAssetBudgetMb: 25 }).ok).toBe(true);
+    expect(matchesRequirements(iphoneWorker, { minAssetBudgetMb: 25 }).ok).toBe(true);
+
+    // Optional declared AssetRef sizeBytes check excludes iOS when > 32 MB or > 64 MB cumulative.
+    expect(
+      matchesRequirements(ipadWorker, undefined, undefined, [
+        { id: 'mono-onnx', url: '/assets/model.onnx', sizeBytes: 75 * 1024 * 1024 }
+      ]).ok
+    ).toBe(false);
+    expect(
+      matchesRequirements(ipadWorker, undefined, undefined, [
+        { id: 'a1', url: '/assets/a1.bin', sizeBytes: 25 * 1024 * 1024 },
+        { id: 'a2', url: '/assets/a2.bin', sizeBytes: 25 * 1024 * 1024 },
+        { id: 'a3', url: '/assets/a3.bin', sizeBytes: 25 * 1024 * 1024 }
+      ]).ok
+    ).toBe(false);
+    expect(
+      matchesRequirements(macosNodeV9lm, undefined, undefined, [
+        { id: 'mono-onnx', url: '/assets/model.onnx', sizeBytes: 75 * 1024 * 1024 }
+      ]).ok
+    ).toBe(true);
+  });
+
+  it('validates maxAssetBytes in capabilities and minAssetBudgetMb in job requirements', () => {
+    const validCaps = validateCapabilities(ipadWorker);
+    expect(validCaps.ok).toBe(true);
+    if (validCaps.ok) {
+      expect(validCaps.value.maxAssetBytes).toBe(32 * 1024 * 1024);
+    }
+
+    expect(validateCapabilities({ ...ipadWorker, maxAssetBytes: -1 }).ok).toBe(false);
+    expect(validateCapabilities({ ...ipadWorker, maxAssetBytes: Number.NaN }).ok).toBe(false);
+
+    const validJob = validateJobSpec({
+      name: 'onnx-eval',
+      defaultRequirements: { minMemoryGb: 4, minAssetBudgetMb: 75 },
+      tasks: [{ executor: 'js-module', entrypoint: '/assets/w.mjs', payload: {} }]
+    });
+    expect(validJob.ok).toBe(true);
+    expect(
+      validateJobSpec({
+        name: 'bad-budget',
+        defaultRequirements: { minAssetBudgetMb: -5 },
+        tasks: [{ executor: 'js-module', entrypoint: '/assets/w.mjs', payload: {} }]
+      }).ok
+    ).toBe(false);
+  });
+});

@@ -23,7 +23,13 @@ import {
   type SaveCheckpointResponse
 } from '../src/client.js';
 import { ExecutorRegistry, type ExecutorContext, type TaskExecutor } from '../src/executors/index.js';
-import { VolunteerNode, type VolunteerState } from '../src/scheduler.js';
+import { OpfsAssetCache } from '../src/opfs_cache.js';
+import {
+  BROWSER_MEMORY_BUDGET_ERROR_CODE,
+  IOS_MEMORY_BUDGET_ERROR_CODE,
+  VolunteerNode,
+  type VolunteerState
+} from '../src/scheduler.js';
 import { TelemetryTracker } from '../src/telemetry.js';
 import {
   runTaskWithTimeout,
@@ -2895,5 +2901,419 @@ describe('GridClient new resilience endpoints', () => {
 
     expect(node.getActiveTasks()).toHaveLength(0);
     await node.stopNow();
+  });
+});
+
+describe('iOS/iPadOS Safari Anti-Crash Memory & Asset Guard', () => {
+  const originalNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  afterEach(() => {
+    if (originalNavigatorDescriptor) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigatorDescriptor);
+    } else {
+      delete (globalThis as Record<string, unknown>).navigator;
+    }
+  });
+
+  it('rejects a 75 MB Content-Length asset in fetchAsset with IOS_MEMORY_BUDGET_EXCEEDED BEFORE reading body into memory', async () => {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {},
+      configurable: true,
+      writable: true
+    });
+
+    const SEVENTY_FIVE_MB = 75 * 1024 * 1024;
+    const THIRTY_TWO_MB = 32 * 1024 * 1024;
+    const bodyCancel = vi.fn().mockResolvedValue(undefined);
+    const getReaderSpy = vi.fn();
+    const arrayBufferSpy = vi.fn();
+
+    const fetchMock = vi.fn(async () => {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(SEVENTY_FIVE_MB) }),
+        body: {
+          cancel: bodyCancel,
+          getReader: getReaderSpy
+        },
+        arrayBuffer: arrayBufferSpy
+      } as unknown as Response;
+    });
+
+    const cache = new OpfsAssetCache({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const task = makeTask({
+      id: 't-onnx-75mb',
+      key: 'onnx-75mb',
+      assets: [{ id: 'mono-onnx', url: 'https://example.com/model_75mb.onnx' }]
+    });
+    const mock = createMockClient([makeLease(task, 'tok-75mb'), null]);
+
+    let gpuInitCalled = false;
+    const node = new VolunteerNode({
+      client: mock.client,
+      cache,
+      useWakeLock: false,
+      probeFn: async () =>
+        makeCapabilities({
+          platform: 'ios',
+          memoryGb: 1.0,
+          maxAssetBytes: THIRTY_TWO_MB,
+          tags: ['ios']
+        }),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async (ctx) => {
+          await ctx.fetchAsset('mono-onnx');
+          gpuInitCalled = true;
+          return { ok: true };
+        }
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks(20);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(bodyCancel).toHaveBeenCalledTimes(1);
+    expect(getReaderSpy).not.toHaveBeenCalled();
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+    expect(gpuInitCalled).toBe(false);
+
+    expect(mock.completeTask).not.toHaveBeenCalled();
+    expect(mock.failTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workerId: 'w-1',
+        leaseToken: 'tok-75mb',
+        retryable: true,
+        error: expect.stringContaining(IOS_MEMORY_BUDGET_ERROR_CODE)
+      }),
+      't-onnx-75mb'
+    );
+
+    await node.stopNow();
+  });
+
+  it('rejects declared oversized task assets in pre-flight before running executor', async () => {
+    const THIRTY_TWO_MB = 32 * 1024 * 1024;
+    const SEVENTY_FIVE_MB = 75 * 1024 * 1024;
+    const cacheGetOrFetch = vi.fn();
+    const executorSpy = vi.fn();
+
+    const task = makeTask({
+      id: 't-preflight-75mb',
+      assets: [
+        {
+          id: 'mono-onnx',
+          url: 'https://example.com/model_75mb.onnx',
+          sizeBytes: SEVENTY_FIVE_MB
+        }
+      ]
+    });
+    const mock = createMockClient([makeLease(task, 'tok-pre'), null]);
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      cache: { getOrFetch: cacheGetOrFetch } as unknown as OpfsAssetCache,
+      useWakeLock: false,
+      probeFn: async () =>
+        makeCapabilities({
+          platform: 'ios',
+          memoryGb: 0.75,
+          maxAssetBytes: THIRTY_TWO_MB,
+          tags: ['ios']
+        }),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: executorSpy
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks(20);
+
+    expect(executorSpy).not.toHaveBeenCalled();
+    expect(cacheGetOrFetch).not.toHaveBeenCalled();
+    expect(mock.failTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        retryable: true,
+        error: expect.stringContaining(IOS_MEMORY_BUDGET_ERROR_CODE)
+      }),
+      't-preflight-75mb'
+    );
+
+    await node.stopNow();
+  });
+
+  it('enforces cumulative per-task asset budget (> 2 * maxAssetBytes = 64 MB on iOS) without crashing', async () => {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {},
+      configurable: true,
+      writable: true
+    });
+
+    // Use a scaled-down 1000-byte per-asset cap (2000-byte cumulative task cap)
+    // to verify exact 2x cumulative tracking and zero-copy cancellation on the 3rd 800-byte asset.
+    const PER_ASSET_CAP = 1000;
+    const bodyCancel = vi.fn().mockResolvedValue(undefined);
+    const getReaderSpy = vi.fn();
+
+    const taskFailCum = makeTask({
+      id: 't-cum-fail',
+      assets: [
+        { id: 'a1', url: 'https://example.com/a1.bin' },
+        { id: 'a2', url: 'https://example.com/a2.bin' },
+        { id: 'a3', url: 'https://example.com/a3.bin' }
+      ]
+    });
+
+    // A second task with 2 x 800 = 1600 bytes must succeed (budget resets per task).
+    const taskOk = makeTask({
+      id: 't-cum-ok',
+      assets: [
+        { id: 'b1', url: 'https://example.com/b1.bin' },
+        { id: 'b2', url: 'https://example.com/b2.bin' }
+      ]
+    });
+
+    const fetchMockSeq = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/a3.bin')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': '800' }),
+          body: { cancel: bodyCancel, getReader: getReaderSpy }
+        } as unknown as Response;
+      }
+      return new Response(new Uint8Array(800), {
+        status: 200,
+        headers: { 'content-length': '800' }
+      });
+    });
+
+    const seqCache = new OpfsAssetCache({ fetchImpl: fetchMockSeq as unknown as typeof fetch });
+    const mock = createMockClient([
+      makeLease(taskFailCum, 'tok-cum-fail'),
+      makeLease(taskOk, 'tok-cum-ok'),
+      null
+    ]);
+
+    const fetchedIds: string[] = [];
+    const node = new VolunteerNode({
+      client: mock.client,
+      cache: seqCache,
+      useWakeLock: false,
+      probeFn: async () =>
+        makeCapabilities({
+          platform: 'ios',
+          memoryGb: 1.0,
+          maxAssetBytes: PER_ASSET_CAP,
+          tags: ['ios']
+        }),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async (ctx) => {
+          for (const asset of ctx.task.assets) {
+            await ctx.fetchAsset(asset.id);
+            fetchedIds.push(`${ctx.task.id}:${asset.id}`);
+          }
+          return { count: ctx.task.assets.length };
+        }
+      })
+    });
+
+    await node.subscribe();
+    await vi.waitFor(() => {
+      expect(mock.failTask).toHaveBeenCalledTimes(1);
+      expect(mock.completeTask).toHaveBeenCalledTimes(1);
+    });
+
+    expect(fetchedIds).toEqual([
+      't-cum-fail:a1',
+      't-cum-fail:a2',
+      't-cum-ok:b1',
+      't-cum-ok:b2'
+    ]);
+    expect(bodyCancel).toHaveBeenCalledTimes(1);
+    expect(getReaderSpy).not.toHaveBeenCalled();
+
+    expect(mock.failTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        retryable: true,
+        error: expect.stringContaining(IOS_MEMORY_BUDGET_ERROR_CODE)
+      }),
+      't-cum-fail'
+    );
+    expect(mock.completeTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        leaseToken: 'tok-cum-ok',
+        result: { count: 2 }
+      }),
+      't-cum-ok'
+    );
+
+    await node.stopNow();
+  });
+
+  it('protects constrained Linux / Steam Deck (gpuGflops < 100) with 48 MB asset cap, default maxLanes = 1, and BROWSER_MEMORY_BUDGET_EXCEEDED', async () => {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {},
+      configurable: true,
+      writable: true
+    });
+
+    const SEVENTY_FIVE_MB = 75 * 1024 * 1024;
+    const bodyCancel = vi.fn().mockResolvedValue(undefined);
+    const getReaderSpy = vi.fn();
+
+    const fetchMock = vi.fn(async () => {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(SEVENTY_FIVE_MB) }),
+        body: { cancel: bodyCancel, getReader: getReaderSpy }
+      } as unknown as Response;
+    });
+
+    const cache = new OpfsAssetCache({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const task = makeTask({
+      id: 't-deck-75mb',
+      assets: [{ id: 'mono-onnx', url: 'https://example.com/model_75mb.onnx' }]
+    });
+    const mock = createMockClient([makeLease(task, 'tok-deck-75mb'), null]);
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      cache,
+      useWakeLock: false,
+      probeFn: async () =>
+        makeCapabilities({
+          platform: 'linux',
+          memoryGb: 8,
+          gpuRenderer: 'AMD Custom GPU 0405 (vangogh)',
+          gpuGflops: 9.7,
+          maxAssetBytes: undefined,
+          tags: []
+        }),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async (ctx) => {
+          await ctx.fetchAsset('mono-onnx');
+          return { ok: true };
+        }
+      })
+    });
+
+    await node.subscribe();
+    await vi.waitFor(() => {
+      expect(mock.failTask).toHaveBeenCalledTimes(1);
+    });
+
+    expect(node.getMaxConcurrency()).toBe(1);
+    expect(node.getSnapshot().telemetry.activeLanes).toBe(0);
+    const liveSnap = await node.buildLiveTelemetrySnapshot();
+    expect(liveSnap?.vitals.maxLanes).toBe(1);
+    expect(node.getSnapshot().lastTelemetry?.maxLanes).toBe(1);
+    expect(bodyCancel).toHaveBeenCalledTimes(1);
+    expect(getReaderSpy).not.toHaveBeenCalled();
+    expect(mock.failTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        retryable: true,
+        error: expect.stringContaining(BROWSER_MEMORY_BUDGET_ERROR_CODE)
+      }),
+      't-deck-75mb'
+    );
+
+    await node.stopNow();
+  });
+
+  it('triggers event-loop freeze backpressure on lag > 1500ms, logs to telemetry ring buffer, and resumes once lag < 250ms', async () => {
+    vi.useFakeTimers();
+    try {
+      let fakeLagClockMs = 0;
+      const t1 = makeTask({ id: 't-before-lag' });
+      const t2 = makeTask({ id: 't-after-recover' });
+      const claimQueue: Array<LeaseGrant | null> = [makeLease(t1, 'tok-1'), null];
+      const mock = createMockClient(claimQueue);
+
+      const node = new VolunteerNode({
+        client: mock.client,
+        useWakeLock: false,
+        pollMinBackoffMs: 500,
+        pollMaxBackoffMs: 2000,
+        eventLoopLagCheckIntervalMs: 250,
+        eventLoopLagTripMs: 1500,
+        eventLoopLagRecoverMs: 250,
+        lagNow: () => fakeLagClockMs,
+        probeFn: async () => makeCapabilities(),
+        registry: new ExecutorRegistry().register({
+          kind: 'builtin-demo',
+          execute: async (ctx) => ({ id: ctx.task.id })
+        })
+      });
+
+      await node.subscribe();
+      await flushMicrotasks(20);
+      expect(mock.completeTask).toHaveBeenCalledTimes(1);
+      expect(node.isFreezeBackpressureActive()).toBe(false);
+
+      // Clear claim call count and inject an 1800ms main-thread lag spike.
+      mock.claimTask.mockClear();
+      fakeLagClockMs += 250 + 1800; // expected 250, actual 2050 => lag 1800ms > 1500ms
+      await vi.advanceTimersByTimeAsync(250);
+
+      expect(node.isFreezeBackpressureActive()).toBe(true);
+      expect(node.getSnapshot().freezeBackpressureActive).toBe(true);
+      expect(
+        node
+          .getLogBufferEntries()
+          .some(
+            (e) =>
+              e.stream === 'system' &&
+              e.level === 'warn' &&
+              e.line.includes('freeze-protection backpressure')
+          )
+      ).toBe(true);
+
+      // Enqueue t2 and fire SSE job.created while frozen: node refuses to claim new tasks.
+      claimQueue.push(makeLease(t2, 'tok-2'), null);
+      mock.emitEvent({
+        type: 'job.created',
+        timestamp: Date.now(),
+        data: { id: 'j-wake' } as never
+      });
+      await flushMicrotasks(10);
+      expect(mock.claimTask).not.toHaveBeenCalled();
+
+      // Next tick has moderate lag (400ms >= 250ms recover threshold): remains in backpressure.
+      fakeLagClockMs += 250 + 400;
+      await vi.advanceTimersByTimeAsync(250);
+      expect(node.isFreezeBackpressureActive()).toBe(true);
+      expect(mock.claimTask).not.toHaveBeenCalled();
+
+      // Lag settles (< 250ms): clears backpressure, logs recovery, and immediately resumes claiming t2.
+      fakeLagClockMs += 250 + 50;
+      await vi.advanceTimersByTimeAsync(250);
+      await flushMicrotasks(20);
+
+      expect(node.isFreezeBackpressureActive()).toBe(false);
+      expect(mock.claimTask).toHaveBeenCalled();
+      expect(mock.completeTask).toHaveBeenCalledTimes(2);
+      expect(
+        node
+          .getLogBufferEntries()
+          .some(
+            (e) =>
+              e.stream === 'system' &&
+              e.level === 'info' &&
+              e.line.includes('resuming task claims')
+          )
+      ).toBe(true);
+
+      await node.stopNow();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

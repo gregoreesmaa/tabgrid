@@ -17,7 +17,11 @@ import {
   type WorkerLogStream,
   type WorkerRecord
 } from '@tabgrid/protocol';
-import { probeCapabilities } from './capabilities.js';
+import {
+  isConstrainedBrowser,
+  probeCapabilities,
+  resolveBrowserMaxAssetBytes
+} from './capabilities.js';
 import {
   GridClientError,
   type ClaimTaskOptions,
@@ -35,7 +39,7 @@ import type {
   ReportGoalInput,
   SaveCheckpointOptions
 } from './executors/types.js';
-import { OpfsAssetCache } from './opfs_cache.js';
+import { AssetSizeLimitError, OpfsAssetCache } from './opfs_cache.js';
 import { yieldToPaint } from './paint_yield.js';
 import { GoalProgressTracker, TelemetryTracker, WorkerLogRingBuffer } from './telemetry.js';
 import { WakeLockManager, type WakeLockState } from './wake_lock.js';
@@ -45,6 +49,51 @@ import {
   TaskTimeoutError,
   type RunnableExecutor
 } from './worker_host.js';
+
+export const IOS_MEMORY_BUDGET_ERROR_CODE = 'IOS_MEMORY_BUDGET_EXCEEDED';
+export const BROWSER_MEMORY_BUDGET_ERROR_CODE = 'BROWSER_MEMORY_BUDGET_EXCEEDED';
+
+/**
+ * Retryable non-fatal error thrown when a task's declared or fetched assets
+ * exceed an iOS/iPadOS worker's per-tab safe memory budget.
+ */
+export class IosMemoryBudgetError extends Error {
+  readonly code = IOS_MEMORY_BUDGET_ERROR_CODE;
+  readonly retryable = true;
+
+  constructor(message: string) {
+    super(
+      message.startsWith(`${IOS_MEMORY_BUDGET_ERROR_CODE}:`)
+        ? message
+        : `${IOS_MEMORY_BUDGET_ERROR_CODE}: ${message}`
+    );
+    this.name = 'IosMemoryBudgetError';
+  }
+}
+
+/**
+ * Retryable non-fatal error thrown when a task's declared or fetched assets
+ * exceed a constrained browser worker's safe memory budget (e.g. Steam Deck / low-GPU Linux).
+ */
+export class BrowserMemoryBudgetError extends Error {
+  readonly code = BROWSER_MEMORY_BUDGET_ERROR_CODE;
+  readonly retryable = true;
+
+  constructor(message: string) {
+    super(
+      message.startsWith(`${BROWSER_MEMORY_BUDGET_ERROR_CODE}:`)
+        ? message
+        : `${BROWSER_MEMORY_BUDGET_ERROR_CODE}: ${message}`
+    );
+    this.name = 'BrowserMemoryBudgetError';
+  }
+}
+
+function createMemoryBudgetError(platform: string, detail: string): Error {
+  return platform.trim().toLowerCase() === 'ios'
+    ? new IosMemoryBudgetError(detail)
+    : new BrowserMemoryBudgetError(detail);
+}
 
 export type VolunteerState =
   | 'idle'
@@ -83,6 +132,7 @@ export interface VolunteerNodeSnapshot {
   sseConnected: boolean;
   wakeLockActive: boolean;
   wakeLockNeedsGesture?: boolean;
+  freezeBackpressureActive?: boolean;
   lastError: string | null;
   lastGoal?: TaskGoalTelemetry;
   lastTelemetry?: RunnerPerformanceTelemetry;
@@ -132,6 +182,10 @@ export interface VolunteerNodeOptions {
   pollMaxBackoffMs?: number;
   defaultTaskTimeoutMs?: number;
   maxActivityEntries?: number;
+  eventLoopLagCheckIntervalMs?: number;
+  eventLoopLagTripMs?: number;
+  eventLoopLagRecoverMs?: number;
+  lagNow?: () => number;
   runBenchmarkOnProbe?: boolean;
   probeFn?: (opts?: CapabilityProbeOptions) => Promise<DeviceCapabilities>;
   sampleLiveVitals?: (
@@ -173,6 +227,9 @@ const DEFAULT_POLL_MIN_BACKOFF_MS = 500;
 const DEFAULT_POLL_MAX_BACKOFF_MS = 3_000;
 const DEFAULT_TASK_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_ACTIVITY_ENTRIES = 200;
+const DEFAULT_EVENT_LOOP_CHECK_INTERVAL_MS = 250;
+const DEFAULT_EVENT_LOOP_LAG_TRIP_MS = 1_500;
+const DEFAULT_EVENT_LOOP_LAG_RECOVER_MS = 250;
 const DISCONNECT_ABORT_REASON = 'connection-lost';
 
 type ConsoleSink = (level: WorkerLogLevel, line: string) => void;
@@ -337,6 +394,10 @@ export class VolunteerNode {
   private readonly pollMaxBackoffMs: number;
   private readonly defaultTaskTimeoutMs: number;
   private readonly maxActivityEntries: number;
+  private readonly eventLoopLagCheckIntervalMs: number;
+  private readonly eventLoopLagTripMs: number;
+  private readonly eventLoopLagRecoverMs: number;
+  private readonly lagNow: () => number;
   private readonly runBenchmarkOnProbe: boolean;
   private readonly captureConsole: boolean;
   private readonly probeFn: (opts?: CapabilityProbeOptions) => Promise<DeviceCapabilities>;
@@ -360,8 +421,10 @@ export class VolunteerNode {
   private initialTags: string[];
   private customTags: string[] | null = null;
   private maxConcurrency: number;
+  private readonly explicitMaxConcurrency: boolean;
   private gpuConcurrency: number;
   private sseConnected = false;
+  private freezeBackpressureActive = false;
   private lastError: string | null = null;
   private lastGoal: TaskGoalTelemetry | undefined;
   private lastTelemetry: RunnerPerformanceTelemetry | undefined;
@@ -381,6 +444,7 @@ export class VolunteerNode {
   private unsubscribeSse: (() => void) | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatInFlight = false;
+  private eventLoopWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectInFlight = false;
   private reconnectRequestedAfterInFlight = false;
@@ -437,6 +501,7 @@ export class VolunteerNode {
     this.workerId = opts.workerId;
     this.workerName = opts.workerName;
     this.initialTags = normalizeTags(opts.tags ?? []);
+    this.explicitMaxConcurrency = opts.maxConcurrency !== undefined;
     this.maxConcurrency = Math.max(1, Math.floor(opts.maxConcurrency ?? 1));
     this.gpuConcurrency =
       opts.gpuConcurrency !== undefined && Number.isFinite(opts.gpuConcurrency)
@@ -462,6 +527,25 @@ export class VolunteerNode {
     );
     this.defaultTaskTimeoutMs = opts.defaultTaskTimeoutMs ?? DEFAULT_TASK_TIMEOUT_MS;
     this.maxActivityEntries = Math.max(1, opts.maxActivityEntries ?? DEFAULT_MAX_ACTIVITY_ENTRIES);
+    this.eventLoopLagCheckIntervalMs =
+      opts.eventLoopLagCheckIntervalMs !== undefined
+        ? Math.max(0, opts.eventLoopLagCheckIntervalMs)
+        : DEFAULT_EVENT_LOOP_CHECK_INTERVAL_MS;
+    this.eventLoopLagTripMs =
+      opts.eventLoopLagTripMs !== undefined && Number.isFinite(opts.eventLoopLagTripMs)
+        ? Math.max(1, opts.eventLoopLagTripMs)
+        : DEFAULT_EVENT_LOOP_LAG_TRIP_MS;
+    this.eventLoopLagRecoverMs =
+      opts.eventLoopLagRecoverMs !== undefined && Number.isFinite(opts.eventLoopLagRecoverMs)
+        ? Math.max(1, opts.eventLoopLagRecoverMs)
+        : DEFAULT_EVENT_LOOP_LAG_RECOVER_MS;
+    this.now = opts.now ?? (() => Date.now());
+    this.lagNow =
+      opts.lagNow ??
+      (() =>
+        typeof globalThis.performance?.now === 'function'
+          ? globalThis.performance.now()
+          : this.now());
     this.runBenchmarkOnProbe = opts.runBenchmarkOnProbe ?? true;
     this.captureConsole = opts.captureConsole ?? true;
     this.probeFn = opts.probeFn ?? ((probeOpts) => probeCapabilities(probeOpts));
@@ -470,7 +554,6 @@ export class VolunteerNode {
     this.onActivityCallback = opts.onActivity;
     this.onWakeLockChange = opts.onWakeLockChange;
     this.onReloadRequest = opts.onReloadRequest;
-    this.now = opts.now ?? (() => Date.now());
     this.currentBackoffMs = this.pollMinBackoffMs;
     if (typeof this.wakeLock.onStateChange === 'function') {
       this.wakeLock.onStateChange((state) => {
@@ -512,6 +595,10 @@ export class VolunteerNode {
 
   getSseConnected(): boolean {
     return this.sseConnected;
+  }
+
+  isFreezeBackpressureActive(): boolean {
+    return this.freezeBackpressureActive;
   }
 
   getWakeLockState(): WakeLockState {
@@ -563,6 +650,7 @@ export class VolunteerNode {
       sseConnected: this.sseConnected,
       wakeLockActive: wakeLockState.active,
       wakeLockNeedsGesture: wakeLockState.needsGesture,
+      freezeBackpressureActive: this.freezeBackpressureActive,
       lastError: this.lastError,
       reconnectAttempts: this.reconnectAttempts,
       activity: [...this.activity],
@@ -640,6 +728,7 @@ export class VolunteerNode {
     this.pausedIntent = true;
     this.clearPollTimer();
     this.clearReconnectTimer();
+    this.stopEventLoopWatchdog();
     if (this.useWakeLock || this.wakeLock.isActive()) {
       void this.wakeLock.disable().catch(() => {});
     }
@@ -701,6 +790,7 @@ export class VolunteerNode {
       this.startHeartbeat();
     }
     this.setState('running');
+    this.startEventLoopWatchdog();
     this.recordActivity('info', 'Volunteer resumed');
     this.schedulePump(0);
   }
@@ -719,6 +809,7 @@ export class VolunteerNode {
     this.pausedIntent = false;
     this.clearPollTimer();
     this.clearReconnectTimer();
+    this.stopEventLoopWatchdog();
     this.setState('draining');
     this.recordActivity(
       'info',
@@ -879,6 +970,9 @@ export class VolunteerNode {
       return nextCaps;
     }
     this.capabilities = nextCaps;
+    if (!this.explicitMaxConcurrency && isConstrainedBrowser(nextCaps)) {
+      this.maxConcurrency = 1;
+    }
     this.recordActivity(
       'info',
       runBenchmark
@@ -964,6 +1058,9 @@ export class VolunteerNode {
       tags: mergedTags
     };
     this.capabilities = capabilities;
+    if (!this.explicitMaxConcurrency && isConstrainedBrowser(capabilities)) {
+      this.maxConcurrency = 1;
+    }
 
     let worker: WorkerRecord;
     try {
@@ -1021,6 +1118,7 @@ export class VolunteerNode {
     }
 
     this.setState('running');
+    this.startEventLoopWatchdog();
     this.recordActivity('info', `Subscribed as worker "${worker.id}"`);
     this.schedulePump(0);
     return worker;
@@ -1504,6 +1602,8 @@ export class VolunteerNode {
     this.clearPollTimer();
     this.stopHeartbeat();
     this.clearReconnectTimer();
+    this.stopEventLoopWatchdog();
+    this.freezeBackpressureActive = false;
     this.claimLoopSeq += 1;
     this.isClaiming = false;
 
@@ -1622,6 +1722,9 @@ export class VolunteerNode {
         this.capabilities ??
         (await this.probeFn({ runBenchmark: this.runBenchmarkOnProbe }));
       this.capabilities = capabilities;
+      if (!this.explicitMaxConcurrency && isConstrainedBrowser(capabilities)) {
+        this.maxConcurrency = 1;
+      }
 
       const worker = await this.client.register({
         id: this.workerId,
@@ -1672,6 +1775,7 @@ export class VolunteerNode {
         this.recordActivity('info', `Reconnected as worker "${worker.id}" (paused)`);
       } else {
         this.setState('running');
+        this.startEventLoopWatchdog();
         if (this.useWakeLock) {
           void this.tryEnableWakeLock();
         }
@@ -1711,6 +1815,70 @@ export class VolunteerNode {
     }
   }
 
+  private startEventLoopWatchdog(): void {
+    if (this.eventLoopLagCheckIntervalMs <= 0 || this.eventLoopWatchdogTimer !== null) {
+      return;
+    }
+    if (this.state !== 'running' || this.stopRequested || this.forceStopping) {
+      return;
+    }
+    this.scheduleEventLoopWatchdogTick();
+  }
+
+  private stopEventLoopWatchdog(): void {
+    if (this.eventLoopWatchdogTimer !== null) {
+      clearTimeout(this.eventLoopWatchdogTimer);
+      this.eventLoopWatchdogTimer = null;
+    }
+  }
+
+  private scheduleEventLoopWatchdogTick(): void {
+    if (
+      this.eventLoopLagCheckIntervalMs <= 0 ||
+      this.state !== 'running' ||
+      this.stopRequested ||
+      this.forceStopping
+    ) {
+      return;
+    }
+    const intervalMs = this.eventLoopLagCheckIntervalMs;
+    const expectedAt = this.lagNow() + intervalMs;
+    this.eventLoopWatchdogTimer = setTimeout(() => {
+      this.eventLoopWatchdogTimer = null;
+      if (this.state !== 'running' || this.stopRequested || this.forceStopping) {
+        return;
+      }
+      const actualAt = this.lagNow();
+      const lagMs = Math.max(0, actualAt - expectedAt);
+      this.handleEventLoopLagSample(lagMs);
+      this.scheduleEventLoopWatchdogTick();
+    }, intervalMs);
+  }
+
+  private handleEventLoopLagSample(lagMs: number): void {
+    if (!this.freezeBackpressureActive && lagMs > this.eventLoopLagTripMs) {
+      this.freezeBackpressureActive = true;
+      this.clearPollTimer();
+      this.recordActivity(
+        'warn',
+        `Event-loop lag spike (${Math.round(lagMs)}ms > ${this.eventLoopLagTripMs}ms) – entering freeze-protection backpressure; pausing task claims until lag < ${this.eventLoopLagRecoverMs}ms`
+      );
+      this.emitState();
+      return;
+    }
+    if (this.freezeBackpressureActive && lagMs < this.eventLoopLagRecoverMs) {
+      this.freezeBackpressureActive = false;
+      this.recordActivity(
+        'info',
+        `Event-loop lag settled (${Math.round(lagMs)}ms < ${this.eventLoopLagRecoverMs}ms) – resuming task claims`
+      );
+      this.emitState();
+      if (this.state === 'running' && this.activeLanes.size < this.maxConcurrency) {
+        this.schedulePump(0);
+      }
+    }
+  }
+
   private clearPollTimer(): void {
     if (this.pollTimer !== null) {
       clearTimeout(this.pollTimer);
@@ -1719,7 +1887,7 @@ export class VolunteerNode {
   }
 
   private schedulePump(delayMs: number): void {
-    if (this.state !== 'running') {
+    if (this.state !== 'running' || this.freezeBackpressureActive) {
       return;
     }
     this.clearPollTimer();
@@ -1740,7 +1908,12 @@ export class VolunteerNode {
   }
 
   private async pumpLoop(): Promise<void> {
-    if (this.isClaiming || this.state !== 'running' || !this.worker) {
+    if (
+      this.isClaiming ||
+      this.state !== 'running' ||
+      this.freezeBackpressureActive ||
+      !this.worker
+    ) {
       return;
     }
 
@@ -1758,6 +1931,7 @@ export class VolunteerNode {
       while (
         this.claimLoopSeq === loopSeq &&
         this.state === 'running' &&
+        !this.freezeBackpressureActive &&
         !this.stopRequested &&
         this.activeLanes.size < this.maxConcurrency
       ) {
@@ -1969,6 +2143,41 @@ export class VolunteerNode {
         throw new Error('Device capabilities are not initialized');
       }
 
+      const maxAssetBytes = resolveBrowserMaxAssetBytes(capabilities);
+      const maxTaskAssetBytes =
+        maxAssetBytes !== undefined ? maxAssetBytes * 2 : undefined;
+      const capLabel =
+        capabilities.platform.trim().toLowerCase() === 'ios' ? 'iOS' : 'browser';
+
+      // Task pre-flight asset size guard: reject oversized tasks cleanly before
+      // fetching or allocating WebGPU/ONNX buffers.
+      if (maxAssetBytes !== undefined && maxTaskAssetBytes !== undefined && task.assets.length > 0) {
+        let declaredTotalBytes = 0;
+        for (const declaredAsset of task.assets) {
+          if (
+            typeof declaredAsset.sizeBytes === 'number' &&
+            Number.isFinite(declaredAsset.sizeBytes)
+          ) {
+            if (declaredAsset.sizeBytes > maxAssetBytes) {
+              throw createMemoryBudgetError(
+                capabilities.platform,
+                `asset "${declaredAsset.id}" (${declaredAsset.sizeBytes} bytes) exceeds ${capLabel} per-tab cap (${maxAssetBytes} bytes)`
+              );
+            }
+            declaredTotalBytes += declaredAsset.sizeBytes;
+          }
+        }
+        if (declaredTotalBytes > maxTaskAssetBytes) {
+          throw createMemoryBudgetError(
+            capabilities.platform,
+            `task "${task.id}" declared assets (${declaredTotalBytes} bytes) exceed ${capLabel} per-tab cumulative cap (${maxTaskAssetBytes} bytes)`
+          );
+        }
+      }
+
+      let cumulativeAssetBytes = 0;
+      let inFlightAssetBytes = 0;
+
       const fetchAsset = async (assetOrId: AssetRef | string): Promise<ArrayBuffer> => {
         const asset =
           typeof assetOrId === 'string'
@@ -1977,9 +2186,87 @@ export class VolunteerNode {
         if (!asset) {
           throw new Error(`Asset "${String(assetOrId)}" not found on task "${task.id}"`);
         }
-        const buf = await this.cache.getOrFetch(asset, {
-          signal: lane.abortController.signal
-        });
+
+        let reservedBytes = 0;
+        let effectiveMaxAssetBytes: number | undefined;
+        if (maxAssetBytes !== undefined && maxTaskAssetBytes !== undefined) {
+          if (typeof asset.sizeBytes === 'number' && Number.isFinite(asset.sizeBytes)) {
+            if (asset.sizeBytes > maxAssetBytes) {
+              throw createMemoryBudgetError(
+                capabilities.platform,
+                `asset "${asset.id}" (${asset.sizeBytes} bytes) exceeds ${capLabel} per-tab cap (${maxAssetBytes} bytes)`
+              );
+            }
+            if (cumulativeAssetBytes + inFlightAssetBytes + asset.sizeBytes > maxTaskAssetBytes) {
+              throw createMemoryBudgetError(
+                capabilities.platform,
+                `asset "${asset.id}" (${asset.sizeBytes} bytes) exceeds ${capLabel} per-tab cumulative task cap (${maxTaskAssetBytes} bytes; ${cumulativeAssetBytes + inFlightAssetBytes} bytes already used)`
+              );
+            }
+            reservedBytes = asset.sizeBytes;
+            inFlightAssetBytes += reservedBytes;
+          }
+
+          const remainingTaskBudget = Math.max(
+            0,
+            maxTaskAssetBytes - cumulativeAssetBytes - (inFlightAssetBytes - reservedBytes)
+          );
+          if (remainingTaskBudget <= 0) {
+            inFlightAssetBytes -= reservedBytes;
+            throw createMemoryBudgetError(
+              capabilities.platform,
+              `asset "${asset.id}" exceeds ${capLabel} per-tab cumulative task cap (${maxTaskAssetBytes} bytes; ${cumulativeAssetBytes} bytes already fetched)`
+            );
+          }
+          effectiveMaxAssetBytes = Math.min(maxAssetBytes, remainingTaskBudget);
+        }
+
+        let buf: ArrayBuffer;
+        try {
+          buf = await this.cache.getOrFetch(asset, {
+            signal: lane.abortController.signal,
+            ...(effectiveMaxAssetBytes !== undefined
+              ? { maxAssetBytes: effectiveMaxAssetBytes }
+              : {})
+          });
+        } catch (err) {
+          if (err instanceof AssetSizeLimitError && maxAssetBytes !== undefined && maxTaskAssetBytes !== undefined) {
+            const actualPart =
+              err.actualBytes !== undefined ? ` (${err.actualBytes} bytes)` : '';
+            if (err.limitBytes < maxAssetBytes) {
+              throw createMemoryBudgetError(
+                capabilities.platform,
+                `asset "${asset.id}"${actualPart} exceeds ${capLabel} per-tab cumulative task cap (${maxTaskAssetBytes} bytes; ${cumulativeAssetBytes} bytes already fetched)`
+              );
+            }
+            throw createMemoryBudgetError(
+              capabilities.platform,
+              `asset "${asset.id}"${actualPart} exceeds ${capLabel} per-tab cap (${maxAssetBytes} bytes)`
+            );
+          }
+          throw err;
+        } finally {
+          if (reservedBytes > 0) {
+            inFlightAssetBytes -= reservedBytes;
+          }
+        }
+
+        if (maxAssetBytes !== undefined && maxTaskAssetBytes !== undefined) {
+          if (buf.byteLength > maxAssetBytes) {
+            throw createMemoryBudgetError(
+              capabilities.platform,
+              `asset "${asset.id}" (${buf.byteLength} bytes) exceeds ${capLabel} per-tab cap (${maxAssetBytes} bytes)`
+            );
+          }
+          if (cumulativeAssetBytes + buf.byteLength > maxTaskAssetBytes) {
+            throw createMemoryBudgetError(
+              capabilities.platform,
+              `asset "${asset.id}" (${buf.byteLength} bytes) exceeds ${capLabel} per-tab cumulative task cap (${maxTaskAssetBytes} bytes; ${cumulativeAssetBytes} bytes already fetched)`
+            );
+          }
+          cumulativeAssetBytes += buf.byteLength;
+        }
+
         this.telemetry.recordBytesFetched(buf.byteLength);
         return buf;
       };
@@ -2318,6 +2605,8 @@ export class VolunteerNode {
     this.clearPollTimer();
     this.stopHeartbeat();
     this.clearReconnectTimer();
+    this.stopEventLoopWatchdog();
+    this.freezeBackpressureActive = false;
     this.claimLoopSeq += 1;
     this.isClaiming = false;
 

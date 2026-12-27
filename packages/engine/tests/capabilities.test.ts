@@ -1,11 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AssetRef, DeviceCapabilities } from '@tabgrid/protocol';
 import {
+  CONSTRAINED_LINUX_MAX_ASSET_BYTES,
+  IOS_IPAD_MEMORY_CAP_GB,
+  IOS_IPHONE_MEMORY_CAP_GB,
+  IOS_MAX_ASSET_BYTES,
   benchmarkCpuGflops,
   benchmarkGpuGflops,
   computeRobustMedian,
   formatDeviceSummary,
+  isConstrainedBrowser,
+  isConstrainedLinuxBrowser,
   probeCapabilities,
+  resolveBrowserMaxAssetBytes,
   type GpuAdapterLike
 } from '../src/capabilities.js';
 import { OpfsAssetCache } from '../src/opfs_cache.js';
@@ -342,14 +349,106 @@ describe('capabilities', () => {
       userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',
       platform: 'iPhone'
     });
-    expect((await probeCapabilities({ runBenchmark: false })).platform).toBe('ios');
+    const iphoneCaps = await probeCapabilities({ runBenchmark: false });
+    expect(iphoneCaps.platform).toBe('ios');
+    expect(iphoneCaps.memoryGb).toBe(IOS_IPHONE_MEMORY_CAP_GB);
+    expect(iphoneCaps.memoryGb).toBeLessThanOrEqual(1.0);
+    expect(iphoneCaps.maxAssetBytes).toBe(IOS_MAX_ASSET_BYTES);
+    expect(iphoneCaps.tags).toContain('ios');
 
     setMockNavigator({
       userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
       platform: 'MacIntel',
       maxTouchPoints: 5
     });
-    expect((await probeCapabilities({ runBenchmark: false })).platform).toBe('ios');
+    const ipadCaps = await probeCapabilities({ runBenchmark: false, tags: ['webgpu-tab'] });
+    expect(ipadCaps.platform).toBe('ios');
+    expect(ipadCaps.memoryGb).toBe(IOS_IPAD_MEMORY_CAP_GB);
+    expect(ipadCaps.memoryGb).toBeLessThanOrEqual(1.0);
+    expect(ipadCaps.maxAssetBytes).toBe(32 * 1024 * 1024);
+    expect(ipadCaps.tags).toEqual(['webgpu-tab', 'ios']);
+
+    // Even if an iOS runtime reports an inflated deviceMemory, cap it to Safari's Jetsam ceiling.
+    setMockNavigator({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+      deviceMemory: 16
+    });
+    const clampedIpadCaps = await probeCapabilities({ runBenchmark: false });
+    expect(clampedIpadCaps.memoryGb).toBe(1.0);
+    expect(clampedIpadCaps.maxAssetBytes).toBe(32 * 1024 * 1024);
+
+    // Desktop macOS (maxTouchPoints = 0) stays uncapped and leaves maxAssetBytes undefined.
+    setMockNavigator({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      platform: 'MacIntel',
+      maxTouchPoints: 0,
+      deviceMemory: 8
+    });
+    const macCaps = await probeCapabilities({ runBenchmark: false });
+    expect(macCaps.platform).toBe('macos');
+    expect(macCaps.memoryGb).toBe(8);
+    expect(macCaps.maxAssetBytes).toBeUndefined();
+    expect(macCaps.tags).not.toContain('ios');
+
+    // Steam Deck / constrained Linux browser caps maxAssetBytes to 48 MB.
+    setMockNavigator({
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64; SteamOS) AppleWebKit/537.36 Chrome/130.0.0.0',
+      platform: 'Linux x86_64',
+      deviceMemory: 8
+    });
+    const steamOsCaps = await probeCapabilities({ runBenchmark: false });
+    expect(steamOsCaps.platform).toBe('linux');
+    expect(steamOsCaps.maxAssetBytes).toBe(CONSTRAINED_LINUX_MAX_ASSET_BYTES);
+    expect(isConstrainedBrowser(steamOsCaps)).toBe(true);
+    expect(resolveBrowserMaxAssetBytes(steamOsCaps)).toBe(48 * 1024 * 1024);
+
+    // Linux with deviceMemory <= 4 is also capped at 48 MB.
+    setMockNavigator({
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36',
+      platform: 'Linux x86_64',
+      deviceMemory: 4
+    });
+    const lowMemLinuxCaps = await probeCapabilities({ runBenchmark: false });
+    expect(lowMemLinuxCaps.maxAssetBytes).toBe(48 * 1024 * 1024);
+
+    // Linux with WebGPU benchmark < 100 GFLOPS (e.g. Steam Deck 9.7 GFLOPS) caps at 48 MB,
+    // while strong Linux desktop (>= 100 GFLOPS, deviceMemory > 4) stays unbounded.
+    expect(
+      isConstrainedLinuxBrowser({
+        platform: 'linux',
+        memoryGb: 8,
+        webgpu: true,
+        gpuGflops: 9.7
+      })
+    ).toBe(true);
+    expect(
+      isConstrainedLinuxBrowser({
+        platform: 'linux',
+        memoryGb: 8,
+        webgpu: true,
+        gpuGflops: 450
+      })
+    ).toBe(false);
+
+    // Real probeCapabilities with mocked slow WebGPU (< 100 GFLOPS) on Linux sets maxAssetBytes = 48 MB.
+    const slowLinuxAdapter = createMockGpuAdapter({
+      shaderF16: true,
+      description: 'AMD Custom GPU 0405',
+      workDoneDelayMs: 120
+    });
+    setMockNavigator({
+      hardwareConcurrency: 8,
+      deviceMemory: 8,
+      platform: 'Linux x86_64',
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+      gpu: { requestAdapter: vi.fn().mockResolvedValue(slowLinuxAdapter) }
+    });
+    const slowLinuxCaps = await probeCapabilities({ runBenchmark: true, benchmarkMs: 10 });
+    expect(slowLinuxCaps.platform).toBe('linux');
+    expect(slowLinuxCaps.gpuGflops).toBeLessThan(100);
+    expect(slowLinuxCaps.maxAssetBytes).toBe(48 * 1024 * 1024);
 
     setMockNavigator({});
     expect((await probeCapabilities({ runBenchmark: false })).platform).toBe('unknown');

@@ -3,6 +3,7 @@ import {
   GridClient,
   VolunteerNode,
   WakeLockManager,
+  isConstrainedBrowser,
   probeCapabilities,
   type ActivityEntry as EngineActivityEntry,
   type TelemetrySample,
@@ -539,7 +540,10 @@ export function createGridStore(options: GridStoreOptions = {}) {
   const initialTheme: ThemeMode = options.initialTheme ?? getInitialTheme();
   syncThemeToDom(initialTheme);
 
-  const savedConcurrencyRaw = Number(safeStorageGet(STORAGE_KEY_CONCURRENCY) ?? '2');
+  const savedConcurrencyStr = safeStorageGet(STORAGE_KEY_CONCURRENCY);
+  let hasExplicitSavedConcurrency =
+    savedConcurrencyStr !== null && savedConcurrencyStr.trim().length > 0;
+  const savedConcurrencyRaw = Number(savedConcurrencyStr ?? '2');
   const initialConcurrency =
     Number.isFinite(savedConcurrencyRaw) && savedConcurrencyRaw >= 1
       ? Math.min(8, Math.floor(savedConcurrencyRaw))
@@ -1714,10 +1718,15 @@ export function createGridStore(options: GridStoreOptions = {}) {
           tags: parseTagsInput(tagsInput()),
           runBenchmark: probeOpts?.runBenchmark ?? true
         });
-        return {
+        const withVersion = {
           ...probed,
           workerVersion: detectUiWorkerVersion(knownBuildVersion)
         };
+        if (!hasExplicitSavedConcurrency && isConstrainedBrowser(withVersion)) {
+          setConcurrencySignal(1);
+          instance.setMaxConcurrency(1);
+        }
+        return withVersion;
       },
       onWakeLockChange: (state: { active: boolean; needsGesture: boolean }) => {
         if (!disposed && (instance === node || (node === null && instance === drainingNode))) {
@@ -1817,6 +1826,10 @@ export function createGridStore(options: GridStoreOptions = {}) {
           };
       if (disposed) {
         return;
+      }
+      if (!hasExplicitSavedConcurrency && isConstrainedBrowser(probed)) {
+        setConcurrencySignal(1);
+        node?.setMaxConcurrency(1);
       }
       setCapabilities(probed);
       if (!deviceName().trim()) {
@@ -2068,6 +2081,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
 
   function setConcurrency(value: number) {
     const clamped = Math.max(1, Math.min(8, Math.floor(value || 1)));
+    hasExplicitSavedConcurrency = true;
     setConcurrencySignal(clamped);
     scheduleStorageSet(STORAGE_KEY_CONCURRENCY, String(clamped));
     node?.setMaxConcurrency(clamped);

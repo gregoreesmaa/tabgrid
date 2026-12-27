@@ -45,6 +45,120 @@ interface NavigatorWithCapabilities {
   wakeLock?: unknown;
 }
 
+export const IOS_IPAD_MEMORY_CAP_GB = 1.0;
+export const IOS_IPHONE_MEMORY_CAP_GB = 0.75;
+export const IOS_MAX_ASSET_BYTES = 32 * 1024 * 1024;
+export const CONSTRAINED_LINUX_MAX_ASSET_BYTES = 48 * 1024 * 1024;
+export const LOW_GPU_GFLOPS_THRESHOLD = 100;
+
+export interface ConstrainedBrowserContext {
+  platform: string;
+  userAgent?: string;
+  gpuRenderer?: string;
+  memoryGb?: number;
+  webgpu?: boolean;
+  gpuGflops?: number;
+  benchmarkRan?: boolean;
+}
+
+/**
+ * Returns true when a Linux browser exhibits constrained APU/memory signals
+ * (SteamOS/Valve/Steam Deck UA or renderer, deviceMemory <= 4 GiB, or low WebGPU GFLOPS < 100).
+ */
+export function isConstrainedLinuxBrowser(ctx: ConstrainedBrowserContext): boolean {
+  if (ctx.platform.trim().toLowerCase() !== 'linux') {
+    return false;
+  }
+  const ua = (ctx.userAgent ?? '').toLowerCase();
+  const renderer = (ctx.gpuRenderer ?? '').toLowerCase();
+  if (
+    /\bsteamos\b|steam\s*deck|\bvalve\b/.test(ua) ||
+    /\bsteamos\b|steam\s*deck|\bvalve\b|vangogh|custom\s*gpu\s*0405/.test(renderer)
+  ) {
+    return true;
+  }
+  if (
+    typeof ctx.memoryGb === 'number' &&
+    Number.isFinite(ctx.memoryGb) &&
+    ctx.memoryGb > 0 &&
+    ctx.memoryGb <= 4
+  ) {
+    return true;
+  }
+  if (
+    ctx.webgpu === true &&
+    typeof ctx.gpuGflops === 'number' &&
+    Number.isFinite(ctx.gpuGflops) &&
+    ctx.gpuGflops < LOW_GPU_GFLOPS_THRESHOLD &&
+    (ctx.benchmarkRan === true || ctx.gpuGflops > 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true when a browser worker runs in a memory- or GPU-constrained environment
+ * (iOS/iPadOS Safari, constrained Linux / Steam Deck, or explicit maxAssetBytes cap).
+ */
+export function isConstrainedBrowser(
+  caps: Pick<
+    DeviceCapabilities,
+    'platform' | 'gpuRenderer' | 'memoryGb' | 'webgpu' | 'gpuGflops' | 'maxAssetBytes'
+  >
+): boolean {
+  if (caps.platform.trim().toLowerCase() === 'ios') {
+    return true;
+  }
+  if (
+    typeof caps.maxAssetBytes === 'number' &&
+    Number.isFinite(caps.maxAssetBytes) &&
+    caps.maxAssetBytes > 0
+  ) {
+    return true;
+  }
+  return isConstrainedLinuxBrowser({
+    platform: caps.platform,
+    gpuRenderer: caps.gpuRenderer,
+    memoryGb: caps.memoryGb,
+    webgpu: caps.webgpu,
+    gpuGflops: caps.gpuGflops
+  });
+}
+
+/**
+ * Resolves the effective per-asset byte cap for a browser worker, or undefined when unbounded.
+ */
+export function resolveBrowserMaxAssetBytes(
+  caps: Pick<
+    DeviceCapabilities,
+    'platform' | 'gpuRenderer' | 'memoryGb' | 'webgpu' | 'gpuGflops' | 'maxAssetBytes'
+  >
+): number | undefined {
+  if (
+    typeof caps.maxAssetBytes === 'number' &&
+    Number.isFinite(caps.maxAssetBytes) &&
+    caps.maxAssetBytes > 0
+  ) {
+    return Math.floor(caps.maxAssetBytes);
+  }
+  if (caps.platform.trim().toLowerCase() === 'ios') {
+    return IOS_MAX_ASSET_BYTES;
+  }
+  if (
+    isConstrainedLinuxBrowser({
+      platform: caps.platform,
+      gpuRenderer: caps.gpuRenderer,
+      memoryGb: caps.memoryGb,
+      webgpu: caps.webgpu,
+      gpuGflops: caps.gpuGflops
+    })
+  ) {
+    return CONSTRAINED_LINUX_MAX_ASSET_BYTES;
+  }
+  return undefined;
+}
+
 export interface BenchmarkCpuOptions {
   /** Target total duration budget in ms when `roundMs` is not explicitly set. */
   durationMs?: number;
@@ -175,26 +289,46 @@ export function detectWasmSimd(): boolean {
   }
 }
 
+function detectIosDeviceKind(
+  nav: NavigatorWithCapabilities | undefined
+): 'iphone' | 'ipad' | null {
+  if (!nav) {
+    return null;
+  }
+  const rawPlatform = (nav.userAgentData?.platform || nav.platform || '').toLowerCase();
+  const ua = (nav.userAgent || '').toLowerCase();
+
+  if (
+    rawPlatform.includes('iphone') ||
+    rawPlatform.includes('ipod') ||
+    /iphone|ipod/.test(ua)
+  ) {
+    return 'iphone';
+  }
+  if (
+    rawPlatform.includes('ipad') ||
+    rawPlatform.includes('ios') ||
+    /ipad/.test(ua) ||
+    ((rawPlatform.includes('mac') || ua.includes('macintosh')) &&
+      typeof nav.maxTouchPoints === 'number' &&
+      nav.maxTouchPoints > 1)
+  ) {
+    return 'ipad';
+  }
+  return null;
+}
+
 function detectPlatform(nav: NavigatorWithCapabilities | undefined): string {
   if (!nav) {
     return 'unknown';
+  }
+  if (detectIosDeviceKind(nav) !== null) {
+    return 'ios';
   }
   const rawPlatform = (nav.userAgentData?.platform || nav.platform || '').toLowerCase();
   const ua = (nav.userAgent || '').toLowerCase();
   const combined = `${rawPlatform} ${ua}`;
 
-  if (
-    rawPlatform.includes('iphone') ||
-    rawPlatform.includes('ipad') ||
-    rawPlatform.includes('ipod') ||
-    rawPlatform.includes('ios') ||
-    /iphone|ipad|ipod/.test(ua) ||
-    ((rawPlatform.includes('mac') || ua.includes('macintosh')) &&
-      typeof nav.maxTouchPoints === 'number' &&
-      nav.maxTouchPoints > 1)
-  ) {
-    return 'ios';
-  }
   if (combined.includes('android')) {
     return 'android';
   }
@@ -800,12 +934,25 @@ export async function probeCapabilities(
   const wasmSimd = detectWasmSimd();
   const platform = detectPlatform(nav);
 
-  // RAM (deviceMemory is omitted by Safari/Firefox)
+  // RAM (deviceMemory is omitted by Safari/Firefox; iOS/iPadOS Safari enforces a ~512MB-1GB per-tab Jetsam cap)
   const rawMemory = nav?.deviceMemory;
-  const memoryGb =
+  const reportedMemoryGb =
     typeof rawMemory === 'number' && Number.isFinite(rawMemory) && rawMemory > 0
       ? rawMemory
       : 0;
+  const iosKind = detectIosDeviceKind(nav);
+  const iosMemoryCapGb =
+    iosKind === 'iphone'
+      ? IOS_IPHONE_MEMORY_CAP_GB
+      : iosKind === 'ipad'
+        ? IOS_IPAD_MEMORY_CAP_GB
+        : null;
+  const memoryGb =
+    iosMemoryCapGb !== null
+      ? reportedMemoryGb > 0
+        ? Math.min(reportedMemoryGb, iosMemoryCapGb)
+        : iosMemoryCapGb
+      : reportedMemoryGb;
 
   // OPFS & disk storage estimate
   const opfs = Boolean(typeof nav?.storage?.getDirectory === 'function');
@@ -910,9 +1057,29 @@ export async function probeCapabilities(
     }
   }
 
-  const tags = Array.isArray(opts.tags)
-    ? [...new Set(opts.tags.filter((t): t is string => typeof t === 'string' && t.length > 0))]
+  const constrainedLinux = isConstrainedLinuxBrowser({
+    platform,
+    userAgent: nav?.userAgent,
+    gpuRenderer,
+    memoryGb,
+    webgpu,
+    gpuGflops,
+    benchmarkRan: runBenchmark
+  });
+  const maxAssetBytes =
+    platform === 'ios'
+      ? IOS_MAX_ASSET_BYTES
+      : constrainedLinux
+        ? CONSTRAINED_LINUX_MAX_ASSET_BYTES
+        : undefined;
+
+  const rawTags = Array.isArray(opts.tags)
+    ? opts.tags.filter((t): t is string => typeof t === 'string' && t.length > 0)
     : [];
+  if (platform === 'ios' && !rawTags.some((t) => t.trim().toLowerCase() === 'ios')) {
+    rawTags.push('ios');
+  }
+  const tags = [...new Set(rawTags)];
 
   return {
     webgpu,
@@ -932,6 +1099,7 @@ export async function probeCapabilities(
     diskAvailableBytes,
     cpuGflops,
     gpuGflops,
+    ...(maxAssetBytes !== undefined ? { maxAssetBytes } : {}),
     tags
   };
 }

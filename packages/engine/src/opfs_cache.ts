@@ -18,6 +18,20 @@ export interface OpfsAssetCacheOptions {
 export interface GetOrFetchOptions {
   signal?: AbortSignal;
   onProgress?: (loaded: number, total: number) => void;
+  /** Optional per-call byte limit (tighter than cache-wide maxAssetBytes, e.g. iOS per-tab budget). */
+  maxAssetBytes?: number;
+}
+
+export class AssetSizeLimitError extends Error {
+  readonly actualBytes: number | undefined;
+  readonly limitBytes: number;
+
+  constructor(message: string, limitBytes: number, actualBytes?: number) {
+    super(message);
+    this.name = 'AssetSizeLimitError';
+    this.limitBytes = limitBytes;
+    this.actualBytes = actualBytes;
+  }
 }
 
 interface WritableStreamLike {
@@ -193,8 +207,10 @@ async function readResponseWithProgress(
     } catch {
       // Ignore cancel errors.
     }
-    throw new Error(
-      `Asset size (${headerLen} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`
+    throw new AssetSizeLimitError(
+      `Asset size (${headerLen} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`,
+      maxAssetBytes,
+      headerLen
     );
   }
   const total =
@@ -207,8 +223,10 @@ async function readResponseWithProgress(
   if (!response.body || typeof response.body.getReader !== 'function') {
     const buf = await response.arrayBuffer();
     if (buf.byteLength > maxAssetBytes) {
-      throw new Error(
-        `Asset size (${buf.byteLength} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`
+      throw new AssetSizeLimitError(
+        `Asset size (${buf.byteLength} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`,
+        maxAssetBytes,
+        buf.byteLength
       );
     }
     onProgress?.(buf.byteLength, total || buf.byteLength);
@@ -233,8 +251,10 @@ async function readResponseWithProgress(
           } catch {
             // Ignore cancel errors.
           }
-          throw new Error(
-            `Asset size exceeds maxAssetBytes (${maxAssetBytes} bytes)`
+          throw new AssetSizeLimitError(
+            `Asset size exceeds maxAssetBytes (${maxAssetBytes} bytes)`,
+            maxAssetBytes,
+            loaded
           );
         }
         chunks.push(value);
@@ -366,7 +386,7 @@ export class OpfsAssetCache {
     }
   }
 
-  private async readFromCache(key: string): Promise<ArrayBuffer | null> {
+  private async readFromCache(key: string, maxAssetBytes: number): Promise<ArrayBuffer | null> {
     const dir = await this.getOpfsDirectory();
     if (dir) {
       const fileName = toSafeFileName(key);
@@ -381,6 +401,13 @@ export class OpfsAssetCache {
           }
           return null;
         }
+        if (file.size > maxAssetBytes) {
+          throw new AssetSizeLimitError(
+            `Asset size (${file.size} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`,
+            maxAssetBytes,
+            file.size
+          );
+        }
         const buffer = await file.arrayBuffer();
         if (buffer.byteLength > this.maxAssetBytes) {
           try {
@@ -390,8 +417,18 @@ export class OpfsAssetCache {
           }
           return null;
         }
+        if (buffer.byteLength > maxAssetBytes) {
+          throw new AssetSizeLimitError(
+            `Asset size (${buffer.byteLength} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`,
+            maxAssetBytes,
+            buffer.byteLength
+          );
+        }
         return buffer;
-      } catch {
+      } catch (err) {
+        if (err instanceof AssetSizeLimitError) {
+          throw err;
+        }
         // Fall through to in-memory cache fallback on OPFS miss.
       }
     }
@@ -402,6 +439,13 @@ export class OpfsAssetCache {
     if (cached.byteLength > this.maxAssetBytes) {
       this.deleteMemory(key);
       return null;
+    }
+    if (cached.byteLength > maxAssetBytes) {
+      throw new AssetSizeLimitError(
+        `Asset size (${cached.byteLength} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`,
+        maxAssetBytes,
+        cached.byteLength
+      );
     }
     // Refresh LRU recency.
     this.memory.delete(key);
@@ -459,6 +503,25 @@ export class OpfsAssetCache {
       throw createAbortError(opts.signal.reason);
     }
 
+    const effectiveMaxAssetBytes =
+      typeof opts.maxAssetBytes === 'number' &&
+      Number.isFinite(opts.maxAssetBytes) &&
+      opts.maxAssetBytes >= 0
+        ? Math.min(this.maxAssetBytes, Math.floor(opts.maxAssetBytes))
+        : this.maxAssetBytes;
+
+    if (
+      typeof asset.sizeBytes === 'number' &&
+      Number.isFinite(asset.sizeBytes) &&
+      asset.sizeBytes > effectiveMaxAssetBytes
+    ) {
+      throw new AssetSizeLimitError(
+        `Asset size (${asset.sizeBytes} bytes) exceeds maxAssetBytes (${effectiveMaxAssetBytes} bytes)`,
+        effectiveMaxAssetBytes,
+        asset.sizeBytes
+      );
+    }
+
     const validatedUrl = validateAssetUrl(asset.url);
     const resolvedCandidate = resolveAssetUrl(validatedUrl, this.baseUrl);
     const fetchUrl =
@@ -474,7 +537,7 @@ export class OpfsAssetCache {
     }
 
     // Try cache first (already returns an isolated ArrayBuffer copy).
-    const cached = await this.readFromCache(key);
+    const cached = await this.readFromCache(key, effectiveMaxAssetBytes);
     if (cached !== null) {
       if (expectedHash) {
         const actualHash = await computeSha256Hex(cached);
@@ -494,7 +557,7 @@ export class OpfsAssetCache {
       throw createAbortError(opts.signal.reason);
     }
 
-    const inFlightKey = `${key}\0${fetchUrl}\0${expectedHash ?? ''}`;
+    const inFlightKey = `${key}\0${fetchUrl}\0${expectedHash ?? ''}\0${effectiveMaxAssetBytes}`;
     let entry = this.inFlight.get(inFlightKey);
     if (entry?.controller.signal.aborted) {
       entry = undefined;
@@ -514,7 +577,7 @@ export class OpfsAssetCache {
         const buffer = await readResponseWithProgress(
           response,
           asset.sizeBytes ?? 0,
-          this.maxAssetBytes,
+          effectiveMaxAssetBytes,
           (loaded, total) => {
             for (const listener of progressListeners) {
               try {

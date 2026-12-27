@@ -252,6 +252,8 @@ export interface DeviceCapabilities {
   commandExec?: boolean;
   /** Worker code or bundle version identifier (e.g. "cli-a1b2c3d4" or "ui-BI91gxr6"). */
   workerVersion?: string;
+  /** Optional per-asset byte ceiling advertised by memory-constrained workers (e.g. 32 MiB on iOS/iPadOS). */
+  maxAssetBytes?: number;
   /** Arbitrary user- or runtime-assigned capability tags. */
   tags: string[];
 }
@@ -269,6 +271,8 @@ export interface TaskRequirements {
   minDiskBytes?: number;
   minCpuGflops?: number;
   minGpuGflops?: number;
+  /** Minimum per-asset memory budget in MiB required on the worker (checked against maxAssetBytes when set). */
+  minAssetBudgetMb?: number;
   tags?: string[];
 }
 
