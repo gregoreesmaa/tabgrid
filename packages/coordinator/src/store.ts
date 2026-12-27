@@ -976,11 +976,18 @@ export class GridStore {
   private readonly recentTasksLimit: number;
   readonly startupGraceUntilMs: number;
   private readonly onEvent?: (event: GridEvent) => void;
+  private readonly tasksHasWorkerFk: boolean;
   private readonly taskHoldStartMs = new Map<string, number>();
   private closed = false;
 
   constructor(dbPath: string = ':memory:', opts: GridStoreOptions = {}) {
     this.db = openDatabase(dbPath);
+    const fkRows = this.db
+      .prepare('PRAGMA foreign_key_list(tasks)')
+      .all() as Array<{ table?: string; from?: string }>;
+    this.tasksHasWorkerFk = fkRows.some(
+      (row) => row.table === 'workers' && row.from === 'worker_id'
+    );
     this.defaultLeaseMs = opts.defaultLeaseMs ?? DEFAULT_LEASE_MS;
     this.workerOfflineMs = opts.workerOfflineMs ?? DEFAULT_WORKER_OFFLINE_MS;
     this.staleOfflineWorkerRetentionMs =
@@ -2007,26 +2014,77 @@ export class GridStore {
   }
 
   private deleteOfflineWorkersOlderThan(cutoff: number): string[] {
-    const matchingRows = this.db
+    const preflightRows = this.db
       .prepare(
         `SELECT id FROM workers
          WHERE status = 'offline' AND last_heartbeat_at <= ?`
       )
       .all(cutoff) as unknown as Array<{ id: string }>;
 
-    if (matchingRows.length === 0) {
+    if (preflightRows.length === 0) {
       return [];
     }
 
-    const deletedWorkerIds = matchingRows.map((row) => row.id);
-    this.db
-      .prepare(
-        `DELETE FROM workers
-         WHERE status = 'offline' AND last_heartbeat_at <= ?`
-      )
-      .run(cutoff);
+    const executeDelete = (): string[] =>
+      this.runInTransaction(() => {
+        const matchingRows = this.db
+          .prepare(
+            `SELECT id FROM workers
+             WHERE status = 'offline' AND last_heartbeat_at <= ?`
+          )
+          .all(cutoff) as unknown as Array<{ id: string }>;
 
-    return deletedWorkerIds;
+        if (matchingRows.length === 0) {
+          return [];
+        }
+
+        const deletedWorkerIds = matchingRows.map((row) => row.id);
+
+        if (this.tasksHasWorkerFk) {
+          // Legacy DBs have `tasks.worker_id REFERENCES workers(id) ON DELETE SET NULL`,
+          // which rewrites every historical task row on worker delete (taking minutes and
+          // hundreds of MB of WAL on multi-GB DBs). Bypass that FK rewrite while still
+          // clearing any orphaned leased rows and cascading worker_throughput_stats.
+          const CHUNK_SIZE = 500;
+          for (let i = 0; i < deletedWorkerIds.length; i += CHUNK_SIZE) {
+            const chunk = deletedWorkerIds.slice(i, i + CHUNK_SIZE);
+            const placeholders = chunk.map(() => '?').join(', ');
+            this.db
+              .prepare(
+                `UPDATE tasks
+                 SET worker_id = NULL
+                 WHERE worker_id IN (${placeholders}) AND status = 'leased'`
+              )
+              .run(...chunk);
+            this.db
+              .prepare(
+                `DELETE FROM worker_throughput_stats
+                 WHERE worker_id IN (${placeholders})`
+              )
+              .run(...chunk);
+          }
+        }
+
+        this.db
+          .prepare(
+            `DELETE FROM workers
+             WHERE status = 'offline' AND last_heartbeat_at <= ?`
+          )
+          .run(cutoff);
+
+        return deletedWorkerIds;
+      });
+
+    if (!this.tasksHasWorkerFk) {
+      return executeDelete();
+    }
+
+    this.db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      return executeDelete();
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON;');
+    }
   }
 
   deleteWorker(workerId: string, opts: DeleteWorkerOptions = {}): boolean {
@@ -2040,46 +2098,65 @@ export class GridStore {
     const now = Date.now();
     const events: GridEvent[] = [];
 
-    const deleted = this.runInTransaction(() => {
-      const existing = this.readWorkerRow(workerId);
-      if (!existing) {
-        throw new NotFoundError(`Worker "${workerId}" not found`);
-      }
+    const executeDeleteWorker = (): boolean =>
+      this.runInTransaction(() => {
+        const existing = this.readWorkerRow(workerId);
+        if (!existing) {
+          throw new NotFoundError(`Worker "${workerId}" not found`);
+        }
 
-      if (existing.status !== 'offline' && !opts.force) {
-        throw new ConflictError(
-          `Worker "${workerId}" is ${existing.status}; pass force=true to release leases and delete`
+        if (existing.status !== 'offline' && !opts.force) {
+          throw new ConflictError(
+            `Worker "${workerId}" is ${existing.status}; pass force=true to release leases and delete`
+          );
+        }
+
+        const affectedJobs = new Set<string>();
+        this.releaseWorkerLeasedTasks(
+          existing,
+          workerId,
+          now,
+          'worker_deleted',
+          'Worker deleted',
+          'Worker deleted after maximum attempts',
+          events,
+          affectedJobs
         );
+
+        if (this.tasksHasWorkerFk) {
+          this.db
+            .prepare('DELETE FROM worker_throughput_stats WHERE worker_id = ?')
+            .run(workerId);
+        }
+
+        this.db.prepare('DELETE FROM workers WHERE id = ?').run(workerId);
+
+        for (const jobId of affectedJobs) {
+          this.recomputeJobAndEmit(jobId, now, events);
+        }
+
+        if (existing.status !== 'offline') {
+          events.push({
+            type: 'worker.offline',
+            timestamp: now,
+            data: { workerId }
+          });
+        }
+
+        return true;
+      });
+
+    let deleted: boolean;
+    if (this.tasksHasWorkerFk) {
+      this.db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        deleted = executeDeleteWorker();
+      } finally {
+        this.db.exec('PRAGMA foreign_keys = ON;');
       }
-
-      const affectedJobs = new Set<string>();
-      this.releaseWorkerLeasedTasks(
-        existing,
-        workerId,
-        now,
-        'worker_deleted',
-        'Worker deleted',
-        'Worker deleted after maximum attempts',
-        events,
-        affectedJobs
-      );
-
-      this.db.prepare('DELETE FROM workers WHERE id = ?').run(workerId);
-
-      for (const jobId of affectedJobs) {
-        this.recomputeJobAndEmit(jobId, now, events);
-      }
-
-      if (existing.status !== 'offline') {
-        events.push({
-          type: 'worker.offline',
-          timestamp: now,
-          data: { workerId }
-        });
-      }
-
-      return true;
-    });
+    } else {
+      deleted = executeDeleteWorker();
+    }
 
     this.emitAll(events);
     return { deleted, events };
@@ -2093,13 +2170,11 @@ export class GridStore {
         : 0;
     const cutoff = now - olderThanMs;
 
-    return this.runInTransaction(() => {
-      const deletedWorkerIds = this.deleteOfflineWorkersOlderThan(cutoff);
-      return {
-        deletedCount: deletedWorkerIds.length,
-        deletedWorkerIds
-      };
-    });
+    const deletedWorkerIds = this.deleteOfflineWorkersOlderThan(cutoff);
+    return {
+      deletedCount: deletedWorkerIds.length,
+      deletedWorkerIds
+    };
   }
 
   createJob(spec: JobSpec): { job: JobRecord; tasks: TaskRecord[] } {
@@ -4695,7 +4770,8 @@ export class GridStore {
         : (this.db
             .prepare(
               `SELECT * FROM workers
-               WHERE status != 'offline' AND last_heartbeat_at < ?`
+               WHERE status IN ('online', 'busy', 'draining', 'reconnecting')
+                 AND last_heartbeat_at < ?`
             )
             .all(offlineCutoff) as unknown as WorkerRow[]);
 
@@ -4819,16 +4895,16 @@ export class GridStore {
         this.recomputeJobAndEmit(jobId, now, events);
       }
 
-      const prunedWorkers =
-        Number.isFinite(this.staleOfflineWorkerRetentionMs) &&
-        this.staleOfflineWorkerRetentionMs >= 0
-          ? this.deleteOfflineWorkersOlderThan(
-              now - this.staleOfflineWorkerRetentionMs
-            )
-          : [];
-
-      return { expiredTasks, offlineWorkers, prunedWorkers, staleHoldIds };
+      return { expiredTasks, offlineWorkers, staleHoldIds };
     });
+
+    const prunedWorkers =
+      Number.isFinite(this.staleOfflineWorkerRetentionMs) &&
+      this.staleOfflineWorkerRetentionMs >= 0
+        ? this.deleteOfflineWorkersOlderThan(
+            now - this.staleOfflineWorkerRetentionMs
+          )
+        : [];
 
     for (const id of outcome.staleHoldIds) {
       this.taskHoldStartMs.delete(id);
@@ -4838,7 +4914,7 @@ export class GridStore {
     return {
       expiredTasks: outcome.expiredTasks,
       offlineWorkers: outcome.offlineWorkers,
-      prunedWorkers: outcome.prunedWorkers,
+      prunedWorkers,
       events
     };
   }

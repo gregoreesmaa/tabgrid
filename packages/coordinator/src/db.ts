@@ -24,7 +24,7 @@ const TASKS_BODY_SQL = `(
   attempts INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 3,
   timeout_ms INTEGER NOT NULL DEFAULT 300000,
-  worker_id TEXT REFERENCES workers(id) ON DELETE SET NULL,
+  worker_id TEXT,
   lease_token TEXT,
   lease_expires_at INTEGER,
   progress REAL NOT NULL DEFAULT 0,
@@ -71,6 +71,9 @@ CREATE INDEX IF NOT EXISTS idx_tasks_lease_expires
 
 CREATE INDEX IF NOT EXISTS idx_tasks_worker_id
   ON tasks (worker_id);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_worker_status
+  ON tasks (worker_id, status);
 
 CREATE INDEX IF NOT EXISTS idx_tasks_updated_at
   ON tasks (updated_at DESC);
@@ -192,6 +195,9 @@ CREATE INDEX IF NOT EXISTS idx_diagnostic_events_time
 
 CREATE INDEX IF NOT EXISTS idx_diagnostic_events_cat_time
   ON diagnostic_events (category, timestamp DESC);
+
+CREATE INDEX IF NOT EXISTS idx_diagnostic_events_worker_id
+  ON diagnostic_events (worker_id, id DESC);
 `;
 
 const JOB_MIGRATIONS: ReadonlyArray<{ name: string; definition: string }> = [

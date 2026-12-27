@@ -9,7 +9,7 @@ import type {
   RunnerPerformanceTelemetry,
   TaskGoalTelemetry
 } from '@tabgrid/protocol';
-import { initSchema } from '../src/db.js';
+import { initSchema, openDatabase } from '../src/db.js';
 import { GridStore } from '../src/store.js';
 
 function makeCaps(overrides: Partial<DeviceCapabilities> = {}): DeviceCapabilities {
@@ -1879,6 +1879,210 @@ describe('GridStore', () => {
       expect(g4.task.id).toBe('t-gpu-2');
     } finally {
       store.close();
+    }
+  });
+
+  it('uses indexed lookups (no child-table SCAN) for worker deletions and covers all worker_id columns', () => {
+    const db = openDatabase(':memory:');
+    try {
+      const queries = [
+        "DELETE FROM workers WHERE status = 'offline' AND last_heartbeat_at <= ?",
+        'DELETE FROM workers WHERE id = ?',
+        "SELECT * FROM tasks WHERE worker_id = ? AND status = 'leased'",
+        'SELECT * FROM diagnostic_events WHERE worker_id = ? ORDER BY id DESC',
+        "SELECT * FROM workers WHERE status IN ('online', 'busy', 'draining', 'reconnecting') AND last_heartbeat_at < ?"
+      ];
+
+      for (const sql of queries) {
+        const plan = db
+          .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+          .all() as Array<{ detail: string }>;
+        expect(plan.length).toBeGreaterThan(0);
+        for (const row of plan) {
+          expect(row.detail).not.toMatch(/\bSCAN\b/i);
+          expect(row.detail).toMatch(/\bSEARCH\b/i);
+        }
+      }
+
+      // Every table with a worker_id column has an index leading with worker_id.
+      const expectedWorkerIndexes: Array<[string, string]> = [
+        ['tasks', 'idx_tasks_worker_id'],
+        ['tasks', 'idx_tasks_worker_status'],
+        ['task_executions', 'idx_task_executions_worker_id'],
+        ['worker_telemetry', 'idx_worker_telemetry_worker_id'],
+        ['diagnostic_events', 'idx_diagnostic_events_worker_id']
+      ];
+      for (const [tableName, indexName] of expectedWorkerIndexes) {
+        const indexes = db
+          .prepare(`PRAGMA index_list(${tableName})`)
+          .all() as Array<{ name: string }>;
+        expect(indexes.some((idx) => idx.name === indexName)).toBe(true);
+      }
+
+      // tasks no longer carries ON DELETE SET NULL FK on worker_id for new schemas.
+      const taskFks = db
+        .prepare('PRAGMA foreign_key_list(tasks)')
+        .all() as Array<{ table: string; from: string }>;
+      expect(
+        taskFks.some((fk) => fk.table === 'workers' && fk.from === 'worker_id')
+      ).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('prunes offline workers and deletes workers without rewriting historical tasks on legacy FK databases', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tabgrid-legacy-fk-'));
+    const dbPath = join(dir, 'legacy.db');
+    try {
+      // Simulate an existing DB created with the legacy `REFERENCES workers(id) ON DELETE SET NULL` on tasks.
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.exec('PRAGMA journal_mode = WAL;');
+      rawDb.exec(`
+        CREATE TABLE jobs (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT,
+          metadata_json TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'failed', 'cancelled')),
+          priority REAL NOT NULL DEFAULT 0,
+          total_tasks INTEGER NOT NULL,
+          pending_tasks INTEGER NOT NULL,
+          leased_tasks INTEGER NOT NULL,
+          completed_tasks INTEGER NOT NULL,
+          failed_tasks INTEGER NOT NULL,
+          cancelled_tasks INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          finished_at INTEGER
+        );
+        CREATE TABLE workers (
+          id TEXT PRIMARY KEY,
+          name TEXT,
+          status TEXT NOT NULL CHECK (status IN ('online', 'busy', 'draining', 'reconnecting', 'offline')),
+          capabilities_json TEXT NOT NULL,
+          active_task_id TEXT,
+          active_lease_token TEXT,
+          completed_tasks INTEGER NOT NULL DEFAULT 0,
+          failed_tasks INTEGER NOT NULL DEFAULT 0,
+          last_heartbeat_at INTEGER NOT NULL,
+          connected_at INTEGER NOT NULL,
+          user_agent TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          task_key TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          executor TEXT NOT NULL CHECK (executor IN ('js-module', 'wasm-kernel', 'webgpu-compute', 'onnx-runtime', 'builtin-demo', 'command')),
+          entrypoint TEXT,
+          payload_json TEXT NOT NULL,
+          assets_json TEXT NOT NULL,
+          requirements_json TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'leased', 'completed', 'failed', 'cancelled')),
+          priority REAL NOT NULL DEFAULT 0,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 3,
+          timeout_ms INTEGER NOT NULL DEFAULT 300000,
+          worker_id TEXT REFERENCES workers(id) ON DELETE SET NULL,
+          lease_token TEXT,
+          lease_expires_at INTEGER,
+          progress REAL NOT NULL DEFAULT 0,
+          progress_message TEXT,
+          result_json TEXT,
+          error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          started_at INTEGER,
+          finished_at INTEGER,
+          duration_ms REAL
+        );
+      `);
+      initSchema(rawDb);
+
+      const now = Date.now();
+      rawDb
+        .prepare(
+          `INSERT INTO jobs (id, name, status, priority, total_tasks, pending_tasks, leased_tasks, completed_tasks, failed_tasks, cancelled_tasks, created_at, updated_at)
+           VALUES ('j-legacy', 'Legacy', 'completed', 0, 5000, 0, 0, 5000, 0, 0, ?, ?)`
+        )
+        .run(now, now);
+      rawDb
+        .prepare(
+          `INSERT INTO workers (id, name, status, capabilities_json, last_heartbeat_at, connected_at)
+           VALUES ('w-old-1', 'old1', 'offline', ?, ?, ?),
+                  ('w-old-2', 'old2', 'offline', ?, ?, ?)`
+        )
+        .run(
+          JSON.stringify(makeCaps()),
+          now - 100_000,
+          now - 200_000,
+          JSON.stringify(makeCaps()),
+          now - 100_000,
+          now - 200_000
+        );
+      rawDb
+        .prepare(
+          `INSERT INTO worker_throughput_stats (worker_id, executor, profile, ewma_duration_ms, sample_count, fail_ewma, updated_at)
+           VALUES ('w-old-1', 'builtin-demo', '', 10, 5, 0, ?),
+                  ('w-old-2', 'builtin-demo', '', 12, 3, 0, ?)`
+        )
+        .run(now, now);
+
+      const insTask = rawDb.prepare(
+        `INSERT INTO tasks (id, job_id, task_key, seq, executor, payload_json, assets_json, status, worker_id, created_at, updated_at)
+         VALUES (?, 'j-legacy', ?, ?, 'builtin-demo', '{}', '[]', 'completed', ?, ?, ?)`
+      );
+      rawDb.exec('BEGIN');
+      for (let i = 0; i < 5_000; i++) {
+        insTask.run(
+          `t-leg-${i}`,
+          `k-${i}`,
+          i,
+          i < 4_000 ? 'w-old-1' : 'w-old-2',
+          now,
+          now
+        );
+      }
+      rawDb.exec('COMMIT');
+      rawDb.close();
+
+      const legacyStore = new GridStore(dbPath);
+      try {
+        // 1) deleteWorker removes w-old-2 and cascades worker_throughput_stats without wiping historical tasks.worker_id.
+        expect(legacyStore.deleteWorker('w-old-2')).toBe(true);
+        expect(legacyStore.getWorker('w-old-2')).toBeNull();
+        expect(legacyStore.listWorkerThroughputStats('w-old-2')).toHaveLength(0);
+        expect(legacyStore.getTask('t-leg-4000')?.workerId).toBe('w-old-2');
+
+        // 2) pruneOfflineWorkers removes w-old-1 and cascades worker_throughput_stats without wiping historical tasks.worker_id.
+        const pruned = legacyStore.pruneOfflineWorkers({ olderThanMs: 50_000 });
+        expect(pruned.deletedWorkerIds).toEqual(['w-old-1']);
+        expect(legacyStore.getWorker('w-old-1')).toBeNull();
+        expect(legacyStore.listWorkerThroughputStats('w-old-1')).toHaveLength(0);
+        expect(legacyStore.getTask('t-leg-0')?.workerId).toBe('w-old-1');
+
+        // 3) PRAGMA foreign_keys remains enabled after legacy worker deletion.
+        const checkDb = new DatabaseSync(dbPath);
+        try {
+          // Verify store didn't break normal operation; also check foreign_keys via another GridStore operation.
+          legacyStore.createJob({
+            id: 'j-post-prune',
+            name: 'Post Prune',
+            tasks: [{ id: 't-post', executor: 'builtin-demo', payload: {} }]
+          });
+          expect(legacyStore.deleteJob('j-post-prune', { force: true }).id).toBe('j-post-prune');
+          expect(
+            (checkDb.prepare("SELECT COUNT(*) AS cnt FROM tasks WHERE job_id = 'j-post-prune'").get() as { cnt: number }).cnt
+          ).toBe(0);
+        } finally {
+          checkDb.close();
+        }
+      } finally {
+        legacyStore.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
