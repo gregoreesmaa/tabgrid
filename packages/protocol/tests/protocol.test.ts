@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
   TABGRID_RESTART_EXIT_CODE,
   isGpuTask,
+  isSoftwareGpuRenderer,
   matchesRequirements,
   scoreWorkerFit,
   validateCapabilities,
   validateCheckpointSubmission,
   validateJobSpec,
   validateProgressUpdate,
+  validateRequirements,
   validateRunnerTelemetry,
   validateTaskFailure,
   validateTaskGoalTelemetry,
@@ -21,6 +23,8 @@ import {
   type DeviceCapabilities,
   type DiagnosticCategory,
   type GridEvent,
+  type HealthResponse,
+  type JobRecord,
   type JobResultEntry,
   type JobResultsResponse,
   type JobSpec,
@@ -1618,5 +1622,476 @@ describe('iOS/iPadOS memory & asset budget matcher protection', () => {
         tasks: [{ executor: 'js-module', entrypoint: '/assets/w.mjs', payload: {} }]
       }).ok
     ).toBe(false);
+  });
+});
+
+describe('strict validateRequirements unknown-key rejection & Wishlist extensions', () => {
+  it('rejects unknown requirement keys with actionable error listing invalid and canonical keys', () => {
+    const directRes = validateRequirements({
+      minCpuCores: 4,
+      requiresWebGpu: true,
+      minRamGb: 8
+    });
+    expect(directRes.ok).toBe(false);
+    if (!directRes.ok) {
+      expect(directRes.error).toContain('minCpuCores');
+      expect(directRes.error).toContain('requiresWebGpu');
+      expect(directRes.error).toContain('minRamGb');
+      expect(directRes.error).toContain('minCores');
+      expect(directRes.error).toContain('webgpu');
+      expect(directRes.error).toContain('minMemoryGb');
+      expect(directRes.error).toContain('minGpuGflops');
+      expect(directRes.error).toContain('minAssetBudgetMb');
+      expect(directRes.error).toContain('shaderF16');
+      expect(directRes.error).toContain('allowSoftwareWebGpu');
+      expect(directRes.error).toContain('gpuExclusive');
+      expect(directRes.error).toContain('tags');
+    }
+
+    const defaultReqRes = validateJobSpec({
+      name: 'bad-default-req-keys',
+      defaultRequirements: { minCpuCores: 8 } as unknown as TaskRequirements,
+      tasks: [{ executor: 'builtin-demo', payload: {} }]
+    });
+    expect(defaultReqRes.ok).toBe(false);
+    if (!defaultReqRes.ok) {
+      expect(defaultReqRes.error).toContain('job.defaultRequirements');
+      expect(defaultReqRes.error).toContain('minCpuCores');
+      expect(defaultReqRes.error).toContain('minCores');
+    }
+
+    const taskReqRes = validateJobSpec({
+      name: 'bad-task-req-keys',
+      tasks: [
+        {
+          executor: 'webgpu-compute',
+          payload: {},
+          requirements: { requiresWebGpu: true } as unknown as TaskRequirements
+        }
+      ]
+    });
+    expect(taskReqRes.ok).toBe(false);
+    if (!taskReqRes.ok) {
+      expect(taskReqRes.error).toContain('job.tasks[0].requirements');
+      expect(taskReqRes.error).toContain('requiresWebGpu');
+      expect(taskReqRes.error).toContain('webgpu');
+    }
+
+    const validCanonical = validateRequirements({
+      webgpu: true,
+      shaderF16: true,
+      allowSoftwareWebGpu: false,
+      gpuExclusive: true,
+      minCores: 4,
+      minMemoryGb: 8,
+      minGpuGflops: 100,
+      minAssetBudgetMb: 64,
+      tags: ['desktop']
+    });
+    expect(validCanonical.ok).toBe(true);
+    expect(validateRequirements({ allowSoftwareWebGpu: 'yes' }).ok).toBe(false);
+    expect(validateRequirements({ gpuExclusive: 1 }).ok).toBe(false);
+    expect(isGpuTask({ executor: 'js-module', requirements: { gpuExclusive: true } })).toBe(
+      true
+    );
+  });
+
+  it('supports draining worker status and uiBuildVersion / workerBundleVersion on payloads', () => {
+    const status: WorkerStatus = 'draining';
+    expect(status).toBe('draining');
+
+    const snapshot: ClusterSnapshot = {
+      timestamp: 1000,
+      buildVersion: '0.1.0-abc',
+      uiBuildVersion: '0.1.0-ui-abc',
+      workerBundleVersion: '0.1.0-worker-abc',
+      stats: {
+        onlineWorkers: 1,
+        busyWorkers: 0,
+        totalJobs: 0,
+        activeJobs: 0,
+        pendingTasks: 0,
+        leasedTasks: 0,
+        completedTasks: 0,
+        failedTasks: 0,
+        cancelledTasks: 0
+      },
+      workers: [],
+      jobs: [],
+      recentTasks: []
+    };
+    const health: HealthResponse = {
+      ok: true,
+      buildVersion: '0.1.0-abc',
+      uiBuildVersion: '0.1.0-ui-abc',
+      workerBundleVersion: '0.1.0-worker-abc',
+      uptimeMs: 500,
+      now: 1000
+    };
+    const reloadRes: WorkerReloadResponse = {
+      ok: true,
+      buildVersion: '0.1.0-abc',
+      uiBuildVersion: '0.1.0-ui-abc',
+      workerBundleVersion: '0.1.0-worker-abc',
+      deliveredAt: 1000
+    };
+    const reloadEvent: GridEvent = {
+      type: 'worker.reload',
+      timestamp: 1000,
+      data: {
+        buildVersion: '0.1.0-abc',
+        uiBuildVersion: '0.1.0-ui-abc',
+        workerBundleVersion: '0.1.0-worker-abc'
+      }
+    };
+
+    expect(snapshot.uiBuildVersion).toBe('0.1.0-ui-abc');
+    expect(health.workerBundleVersion).toBe('0.1.0-worker-abc');
+    expect(reloadRes.uiBuildVersion).toBe('0.1.0-ui-abc');
+    expect(reloadEvent.type).toBe('worker.reload');
+  });
+
+  it('validates optional owner on JobSpec and supports owner on JobRecord', () => {
+    const valid = validateJobSpec({
+      name: 'owned-job',
+      owner: '  gregor@lan  ',
+      tasks: [{ executor: 'builtin-demo', payload: {} }]
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.value.owner).toBe('gregor@lan');
+    }
+
+    const record: JobRecord = {
+      id: 'job-1',
+      name: 'owned-job',
+      owner: 'gregor@lan',
+      status: 'pending',
+      priority: 0,
+      totalTasks: 1,
+      pendingTasks: 1,
+      leasedTasks: 0,
+      completedTasks: 0,
+      failedTasks: 0,
+      cancelledTasks: 0,
+      createdAt: 1,
+      updatedAt: 1
+    };
+    expect(record.owner).toBe('gregor@lan');
+
+    expect(
+      validateJobSpec({
+        name: 'max-len-owner',
+        owner: 'a'.repeat(128),
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(true);
+    expect(
+      validateJobSpec({
+        name: 'empty-owner',
+        owner: '   ',
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(false);
+    expect(
+      validateJobSpec({
+        name: 'long-owner',
+        owner: 'a'.repeat(129),
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(false);
+    expect(
+      validateJobSpec({
+        name: 'non-string-owner',
+        owner: 42,
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(false);
+  });
+
+  it('validates whenIdle and mode on WorkerReloadRequest', () => {
+    const validSoft = validateWorkerReloadRequest({
+      workerId: 'w-1',
+      reason: 'update bundle',
+      whenIdle: true,
+      mode: 'soft'
+    });
+    expect(validSoft).toEqual({
+      ok: true,
+      value: {
+        workerId: 'w-1',
+        reason: 'update bundle',
+        whenIdle: true,
+        mode: 'soft'
+      }
+    });
+
+    const validHard = validateWorkerReloadRequest({
+      whenIdle: false,
+      mode: 'hard'
+    });
+    expect(validHard).toEqual({
+      ok: true,
+      value: {
+        whenIdle: false,
+        mode: 'hard'
+      }
+    });
+
+    expect(validateWorkerReloadRequest({ whenIdle: 'true' }).ok).toBe(false);
+    expect(validateWorkerReloadRequest({ mode: 'graceful' }).ok).toBe(false);
+    expect(validateWorkerReloadRequest({ mode: 123 }).ok).toBe(false);
+  });
+
+  it('validates python capability block and scriptAsset on CommandTaskPayload', () => {
+    const capsRes = validateCapabilities({
+      ...cpuWorker,
+      python: {
+        path: '  /usr/bin/python3  ',
+        version: '  3.12.2  ',
+        packages: {
+          torch: '2.5.1',
+          onnxruntime: true,
+          cupy: false
+        }
+      }
+    });
+    expect(capsRes.ok).toBe(true);
+    if (capsRes.ok) {
+      expect(capsRes.value.python).toEqual({
+        path: '/usr/bin/python3',
+        version: '3.12.2',
+        packages: {
+          torch: '2.5.1',
+          onnxruntime: true,
+          cupy: false
+        }
+      });
+    }
+
+    expect(validateCapabilities({ ...cpuWorker, python: 'python3' }).ok).toBe(false);
+    expect(validateCapabilities({ ...cpuWorker, python: { path: '   ' } }).ok).toBe(false);
+    expect(
+      validateCapabilities({ ...cpuWorker, python: { path: '/usr/bin/python3', version: 312 } }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({
+        ...cpuWorker,
+        python: { path: '/usr/bin/python3', packages: ['torch'] }
+      }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({
+        ...cpuWorker,
+        python: { path: '/usr/bin/python3', packages: { torch: 2 } }
+      }).ok
+    ).toBe(false);
+    expect(
+      validateCapabilities({
+        ...cpuWorker,
+        python: {
+          path: '/usr/bin/python3',
+          packages: JSON.parse('{"__proto__": "bad"}') as Record<string, unknown>
+        }
+      }).ok
+    ).toBe(false);
+
+    const cmdPayload: CommandTaskPayload = {
+      command: 'python3',
+      scriptAsset: 'train-script'
+    };
+    expect(
+      validateJobSpec({
+        name: 'script-asset-job',
+        tasks: [
+          {
+            executor: 'command',
+            payload: cmdPayload as unknown as Record<string, unknown>
+          }
+        ]
+      }).ok
+    ).toBe(true);
+    expect(
+      validateJobSpec({
+        name: 'bad-script-asset-job',
+        tasks: [
+          {
+            executor: 'command',
+            payload: { command: 'python3', scriptAsset: '   ' }
+          }
+        ]
+      }).ok
+    ).toBe(false);
+  });
+
+  it('rejects software WebGPU renderers unless allowSoftwareWebGpu is true', () => {
+    const softwareRenderers = [
+      'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)',
+      'llvmpipe (LLVM 15.0.7, 256 bits)',
+      'Gallium 0.4 on softpipe',
+      'lavapipe',
+      'Microsoft Basic Render Driver'
+    ];
+
+    for (const renderer of softwareRenderers) {
+      const swWorker: DeviceCapabilities = {
+        ...gpuWorker,
+        gpuRenderer: renderer
+      };
+      expect(isSoftwareGpuRenderer(renderer)).toBe(true);
+
+      const rejected = matchesRequirements(swWorker, { webgpu: true });
+      expect(rejected.ok).toBe(false);
+      expect(rejected.reasons.some((r) => r.toLowerCase().includes('software'))).toBe(true);
+      expect(scoreWorkerFit(swWorker, { webgpu: true })).toBe(-1);
+
+      const explicitFalse = matchesRequirements(swWorker, {
+        webgpu: true,
+        allowSoftwareWebGpu: false
+      });
+      expect(explicitFalse.ok).toBe(false);
+
+      const allowed = matchesRequirements(swWorker, {
+        webgpu: true,
+        allowSoftwareWebGpu: true
+      });
+      expect(allowed).toEqual({ ok: true, reasons: [] });
+      expect(
+        scoreWorkerFit(swWorker, { webgpu: true, allowSoftwareWebGpu: true })
+      ).toBeGreaterThan(0);
+
+      // Non-WebGPU tasks are not blocked by software gpuRenderer.
+      expect(matchesRequirements(swWorker, { minCores: 4 })).toEqual({
+        ok: true,
+        reasons: []
+      });
+    }
+
+    expect(isSoftwareGpuRenderer(gpuWorker.gpuRenderer)).toBe(false);
+    expect(matchesRequirements(gpuWorker, { webgpu: true })).toEqual({
+      ok: true,
+      reasons: []
+    });
+  });
+
+  it('enforces asset byte budgets in scoreWorkerFit via optional assets parameter', () => {
+    const constrainedWorker: DeviceCapabilities = {
+      ...gpuWorker,
+      maxAssetBytes: 32 * 1024 * 1024
+    };
+    const unboundedWorker: DeviceCapabilities = {
+      ...gpuWorker
+    };
+    delete unboundedWorker.maxAssetBytes;
+
+    const oversizedAsset = [
+      { id: 'model', url: '/assets/model.onnx', sizeBytes: 40 * 1024 * 1024 }
+    ];
+    const cumulativeOverflowAssets = [
+      { id: 'a1', url: '/assets/a1.bin', sizeBytes: 25 * 1024 * 1024 },
+      { id: 'a2', url: '/assets/a2.bin', sizeBytes: 25 * 1024 * 1024 },
+      { id: 'a3', url: '/assets/a3.bin', sizeBytes: 25 * 1024 * 1024 }
+    ];
+    const fittingAssets = [
+      { id: 'a1', url: '/assets/a1.bin', sizeBytes: 24 * 1024 * 1024 },
+      { id: 'a2', url: '/assets/a2.bin', sizeBytes: 24 * 1024 * 1024 }
+    ];
+
+    expect(scoreWorkerFit(constrainedWorker, { webgpu: true }, undefined, oversizedAsset)).toBe(-1);
+    expect(
+      scoreWorkerFit(constrainedWorker, { webgpu: true }, undefined, cumulativeOverflowAssets)
+    ).toBe(-1);
+    expect(
+      scoreWorkerFit(constrainedWorker, { webgpu: true }, undefined, fittingAssets)
+    ).toBeGreaterThan(0);
+    expect(
+      scoreWorkerFit(unboundedWorker, { webgpu: true }, undefined, oversizedAsset)
+    ).toBeGreaterThan(0);
+  });
+
+  it('validates, trims, deduplicates, and caps dependsOn on JobSpec', () => {
+    const valid = validateJobSpec({
+      id: 'job-child',
+      name: 'dependent-job',
+      dependsOn: ['  job-a  ', 'job-b', 'job-a', '  job-c  '],
+      tasks: [{ executor: 'builtin-demo', payload: {} }]
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.value.dependsOn).toEqual(['job-a', 'job-b', 'job-c']);
+    }
+
+    const maxDeps = Array.from({ length: 1024 }, (_, i) => `dep-${i}`);
+    expect(
+      validateJobSpec({
+        name: 'deps-1024',
+        dependsOn: maxDeps,
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(true);
+
+    expect(
+      validateJobSpec({
+        name: 'deps-1025',
+        dependsOn: [...maxDeps, 'dep-1024'],
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(false);
+
+    expect(
+      validateJobSpec({
+        name: 'deps-not-array',
+        dependsOn: 'job-a',
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(false);
+
+    expect(
+      validateJobSpec({
+        name: 'deps-blank',
+        dependsOn: ['job-a', '   '],
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(false);
+
+    expect(
+      validateJobSpec({
+        id: 'self-job',
+        name: 'deps-self',
+        dependsOn: [' self-job '],
+        tasks: [{ executor: 'builtin-demo', payload: {} }]
+      }).ok
+    ).toBe(false);
+  });
+
+  it('supports whenIdle and mode on WorkerReloadResponse and worker.reload GridEvent', () => {
+    const reloadRes: WorkerReloadResponse = {
+      ok: true,
+      workerId: 'w-1',
+      reason: 'update',
+      whenIdle: true,
+      mode: 'hard',
+      buildVersion: '0.1.0-abc',
+      deliveredAt: 1000
+    };
+    const reloadEvent: GridEvent = {
+      type: 'worker.reload',
+      timestamp: 1000,
+      data: {
+        workerId: 'w-1',
+        reason: 'update',
+        whenIdle: true,
+        mode: 'soft',
+        buildVersion: '0.1.0-abc'
+      }
+    };
+
+    expect(reloadRes.whenIdle).toBe(true);
+    expect(reloadRes.mode).toBe('hard');
+    expect(reloadEvent.type).toBe('worker.reload');
+    if (reloadEvent.type === 'worker.reload') {
+      expect(reloadEvent.data.whenIdle).toBe(true);
+      expect(reloadEvent.data.mode).toBe('soft');
+    }
   });
 });

@@ -1,5 +1,6 @@
-import { createReadStream } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, type Dirent } from 'node:fs';
+import { mkdir, open, readdir, realpath, rename, stat, unlink } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 
@@ -37,6 +38,270 @@ export interface ServeStaticOptions {
   disableValidators?: boolean;
   /** Apply sandbox CSP header to active untrusted content (.html, .htm, .svg). */
   sandboxActiveContent?: boolean;
+  /** Override ETag header value (e.g. quoted SHA-256 for CAS assets). */
+  etag?: string;
+  /** Override Content-Type header value. */
+  contentType?: string;
+}
+
+export const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
+export class UploadPayloadTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`Upload exceeds maximum allowed size of ${maxBytes} bytes`);
+    this.name = 'UploadPayloadTooLargeError';
+  }
+}
+
+export interface StoredCasAssetResult {
+  sha256: string;
+  bytes: number;
+  deduplicated: boolean;
+}
+
+export interface StoredTaskArtifactResult {
+  bytes: number;
+  sha256: string;
+}
+
+export interface ListedTaskArtifact {
+  name: string;
+  bytes: number;
+}
+
+export function isValidSha256Hex(value: string): boolean {
+  return SHA256_HEX_RE.test(value);
+}
+
+/**
+ * Validates an artifact filename strictly against traversal, separators,
+ * null bytes, control characters, and reserved temporary prefixes.
+ */
+export function sanitizeArtifactName(
+  rawName: string
+): { ok: true; name: string } | { ok: false; error: string } {
+  if (typeof rawName !== 'string' || rawName.length === 0) {
+    return { ok: false, error: 'Artifact filename must be a non-empty string' };
+  }
+  if (rawName.length > 255) {
+    return { ok: false, error: 'Artifact filename must be <= 255 characters' };
+  }
+  if (
+    rawName === '.' ||
+    rawName === '..' ||
+    rawName.includes('..') ||
+    rawName.includes('/') ||
+    rawName.includes('\\') ||
+    rawName.includes('\0')
+  ) {
+    return {
+      ok: false,
+      error: 'Artifact filename must not contain path separators, "..", or null bytes'
+    };
+  }
+  if (/[\x00-\x1f\x7f<>:"|?*]/.test(rawName)) {
+    return {
+      ok: false,
+      error: 'Artifact filename contains invalid or control characters'
+    };
+  }
+  if (rawName.startsWith('.tmp-')) {
+    return {
+      ok: false,
+      error: 'Artifact filename must not use reserved ".tmp-" prefix'
+    };
+  }
+  return { ok: true, name: rawName };
+}
+
+/**
+ * Maps a task ID to a safe single directory segment inside `<artifactsDir>`.
+ */
+export function resolveSafeTaskIdSegment(taskId: string): string {
+  if (
+    /^[A-Za-z0-9._-]+$/.test(taskId) &&
+    taskId !== '.' &&
+    !taskId.includes('..') &&
+    !taskId.startsWith('.tmp-') &&
+    taskId.length <= 128
+  ) {
+    return taskId;
+  }
+  const digest = createHash('sha256').update(taskId, 'utf8').digest('hex').slice(0, 32);
+  return `task-${digest}`;
+}
+
+async function streamRequestToHashedTempFile(
+  req: IncomingMessage,
+  destDir: string,
+  maxBytes: number
+): Promise<{ tmpPath: string; bytes: number; sha256: string }> {
+  const contentLengthHeader = req.headers['content-length'];
+  if (contentLengthHeader !== undefined) {
+    const rawLen = Array.isArray(contentLengthHeader)
+      ? contentLengthHeader[0]
+      : contentLengthHeader;
+    if (typeof rawLen === 'string' && rawLen.trim().length > 0) {
+      const declared = Number(rawLen.trim());
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        throw new UploadPayloadTooLargeError(maxBytes);
+      }
+    }
+  }
+
+  await mkdir(destDir, { recursive: true });
+  const tmpPath = path.join(destDir, `.tmp-${randomUUID()}`);
+  const fh = await open(tmpPath, 'wx');
+  const hasher = createHash('sha256');
+  let bytes = 0;
+  let success = false;
+
+  try {
+    for await (const chunk of req) {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
+      bytes += buf.length;
+      if (bytes > maxBytes) {
+        throw new UploadPayloadTooLargeError(maxBytes);
+      }
+      if (buf.length > 0) {
+        hasher.update(buf);
+        let offset = 0;
+        while (offset < buf.length) {
+          const { bytesWritten } = await fh.write(buf, offset, buf.length - offset);
+          if (bytesWritten <= 0) {
+            throw new Error('Failed to write uploaded chunk to temporary file');
+          }
+          offset += bytesWritten;
+        }
+      }
+    }
+    if (req.destroyed && !req.complete) {
+      throw new Error('Upload request stream aborted before completion');
+    }
+    await fh.close();
+    success = true;
+    return {
+      tmpPath,
+      bytes,
+      sha256: hasher.digest('hex')
+    };
+  } finally {
+    if (!success) {
+      await fh.close().catch(() => undefined);
+      await unlink(tmpPath).catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Streams a binary payload into `<assetsDir>/cas/<sha256>` atomically while
+ * computing SHA-256 and deduplicating identical content.
+ */
+export async function storeContentAddressedAsset(
+  req: IncomingMessage,
+  assetsDir: string,
+  maxBytes: number
+): Promise<StoredCasAssetResult> {
+  const casDir = path.join(assetsDir, 'cas');
+  const { tmpPath, bytes, sha256 } = await streamRequestToHashedTempFile(
+    req,
+    casDir,
+    maxBytes
+  );
+  const targetPath = path.join(casDir, sha256);
+
+  try {
+    const existing = await stat(targetPath);
+    if (existing.isFile()) {
+      await unlink(tmpPath).catch(() => undefined);
+      return { sha256, bytes, deduplicated: true };
+    }
+  } catch {
+    // Target does not exist yet; proceed with atomic rename.
+  }
+
+  try {
+    await rename(tmpPath, targetPath);
+    return { sha256, bytes, deduplicated: false };
+  } catch (err) {
+    await unlink(tmpPath).catch(() => undefined);
+    try {
+      const existing = await stat(targetPath);
+      if (existing.isFile()) {
+        return { sha256, bytes, deduplicated: true };
+      }
+    } catch {
+      // Ignore secondary stat error and rethrow the original failure.
+    }
+    throw err;
+  }
+}
+
+/**
+ * Streams a task output artifact into `<artifactsDir>/<safeTaskId>/<safeName>` atomically.
+ */
+export async function storeTaskArtifact(
+  req: IncomingMessage,
+  artifactsDir: string,
+  taskId: string,
+  safeName: string,
+  maxBytes: number
+): Promise<StoredTaskArtifactResult> {
+  const safeTaskId = resolveSafeTaskIdSegment(taskId);
+  const taskDir = path.join(artifactsDir, safeTaskId);
+  const { tmpPath, bytes, sha256 } = await streamRequestToHashedTempFile(
+    req,
+    taskDir,
+    maxBytes
+  );
+  const targetPath = path.join(taskDir, safeName);
+
+  try {
+    await rename(tmpPath, targetPath);
+    return { bytes, sha256 };
+  } catch (err) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw err;
+  }
+}
+
+/**
+ * Lists persisted artifacts for `taskId` inside `<artifactsDir>/<safeTaskId>`.
+ */
+export async function listTaskArtifacts(
+  artifactsDir: string,
+  taskId: string
+): Promise<ListedTaskArtifact[]> {
+  const safeTaskId = resolveSafeTaskIdSegment(taskId);
+  const taskDir = path.join(artifactsDir, safeTaskId);
+  let entries: Dirent[];
+  try {
+    entries = await readdir(taskDir, { withFileTypes: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') {
+      return [];
+    }
+    throw err;
+  }
+
+  const results: ListedTaskArtifact[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.name.startsWith('.tmp-')) {
+      continue;
+    }
+    try {
+      const info = await stat(path.join(taskDir, entry.name));
+      if (info.isFile()) {
+        results.push({ name: entry.name, bytes: info.size });
+      }
+    } catch {
+      // Skip files removed concurrently.
+    }
+  }
+
+  results.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return results;
 }
 
 export type StaticServeResult = 'served' | 'not_found' | 'forbidden' | 'bad_request';
@@ -219,8 +484,8 @@ export async function serveStaticFile(
   }
 
   const { filePath, size, mtimeMs } = resolved;
-  const mimeType = getMimeType(filePath);
-  const etag = makeEtag(size, mtimeMs);
+  const mimeType = options.contentType ?? getMimeType(filePath);
+  const etag = options.etag ?? makeEtag(size, mtimeMs);
   const ext = path.extname(filePath).toLowerCase();
   const defaultCache =
     ext === '.html' || ext === '.htm' ? 'no-cache' : 'public, max-age=3600';
@@ -322,6 +587,7 @@ function streamFile(
         res.removeHeader('Pragma');
         res.removeHeader('Expires');
         res.removeHeader('Content-Security-Policy');
+        res.removeHeader('X-TabGrid-Sha256');
         res.statusCode = 500;
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('X-Content-Type-Options', 'nosniff');

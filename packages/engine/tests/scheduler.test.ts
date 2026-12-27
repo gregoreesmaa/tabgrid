@@ -30,7 +30,10 @@ import {
   VolunteerNode,
   type VolunteerState
 } from '../src/scheduler.js';
-import { TelemetryTracker } from '../src/telemetry.js';
+import {
+  TelemetryTracker,
+  resetBrowserBatteryCache
+} from '../src/telemetry.js';
 import {
   runTaskWithTimeout,
   TaskAbortedError,
@@ -3315,5 +3318,399 @@ describe('iOS/iPadOS Safari Anti-Crash Memory & Asset Guard', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('Resilience: command reconnect grace, low-battery auto-pause, WebGPU quarantine, and hard reload', () => {
+  const originalNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  afterEach(() => {
+    resetBrowserBatteryCache();
+    if (originalNavigatorDescriptor) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigatorDescriptor);
+    } else {
+      delete (globalThis as Record<string, unknown>).navigator;
+    }
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('keeps active command lanes alive within commandReconnectGraceMs on brief disconnect and submits result after reconnect', async () => {
+    vi.useFakeTimers();
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const cmdTask = makeTask({
+        id: 't-cmd-1',
+        key: 'train-iter',
+        executor: 'command',
+        timeoutMs: 300_000
+      });
+      const cmdDeferred = createDeferred<unknown>();
+      let cmdSignal: AbortSignal | undefined;
+
+      const mock = createMockClient([makeLease(cmdTask, 'tok-cmd-1'), null]);
+      mock.heartbeat
+        .mockResolvedValueOnce({ worker: makeWorker('w-1'), leaseExpiresAt: 120_000, rttMs: 10 })
+        .mockRejectedValueOnce(new TypeError('coordinator restarting'))
+        .mockRejectedValueOnce(new TypeError('coordinator restarting'))
+        .mockResolvedValue({ worker: makeWorker('w-1'), leaseExpiresAt: 180_000, rttMs: 12 });
+
+      mock.pingHealth
+        .mockResolvedValueOnce({ ok: false, rttMs: 0 })
+        .mockResolvedValueOnce({ ok: true, rttMs: 12 });
+
+      const node = new VolunteerNode({
+        client: mock.client,
+        useWakeLock: false,
+        busyHeartbeatMs: 1_000,
+        maxMissedHeartbeats: 2,
+        reconnectBaseMs: 500,
+        reconnectMaxMs: 2_000,
+        commandReconnectGraceMs: 120_000,
+        probeFn: async () => makeCapabilities({ commandExec: true }),
+        registry: new ExecutorRegistry().register({
+          kind: 'command',
+          execute: async (ctx) => {
+            cmdSignal = ctx.signal;
+            return cmdDeferred.promise;
+          }
+        })
+      });
+
+      await node.subscribe();
+      await flushMicrotasks();
+      expect(node.getActiveTasks().map((t) => t.id)).toEqual(['t-cmd-1']);
+
+      // 1st heartbeat succeeds, 2nd & 3rd fail -> enters reconnecting, but command lane is NOT aborted!
+      await vi.advanceTimersByTimeAsync(3_000);
+      await flushMicrotasks();
+
+      expect(node.getState()).toBe('reconnecting');
+      expect(cmdSignal?.aborted).toBe(false);
+      expect(node.getActiveTasks().map((t) => t.id)).toEqual(['t-cmd-1']);
+      expect(mock.failTask).not.toHaveBeenCalled();
+
+      // Command even finishes while reconnecting: waits cleanly for reconnect before reporting completeTask!
+      cmdDeferred.resolve({ exitCode: 0, stdout: 'epoch-1-ok' });
+      await flushMicrotasks();
+      expect(mock.completeTask).not.toHaveBeenCalled();
+
+      // 1st reconnect fails at 500ms, 2nd succeeds at 1000ms -> submits buffered completion!
+      await vi.advanceTimersByTimeAsync(500);
+      await flushMicrotasks();
+      expect(node.getState()).toBe('reconnecting');
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await flushMicrotasks(20);
+
+      expect(node.getState()).toBe('running');
+      expect(cmdSignal?.aborted).toBe(false);
+      expect(mock.completeTask).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workerId: 'w-1',
+          leaseToken: 'tok-cmd-1',
+          result: { exitCode: 0, stdout: 'epoch-1-ok' }
+        }),
+        't-cmd-1'
+      );
+
+      await node.stopNow();
+    } finally {
+      randomSpy.mockRestore();
+    }
+  });
+
+  it('aborts surviving command lanes if disconnect exceeds commandReconnectGraceMs', async () => {
+    vi.useFakeTimers();
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const cmdTask = makeTask({
+        id: 't-cmd-expire',
+        key: 'train-long',
+        executor: 'command',
+        timeoutMs: 300_000
+      });
+      let cmdSignal: AbortSignal | undefined;
+
+      const mock = createMockClient([makeLease(cmdTask, 'tok-cmd-exp'), null]);
+      mock.heartbeat.mockRejectedValue(new TypeError('network down'));
+      mock.pingHealth.mockResolvedValue({ ok: false, rttMs: 0 });
+
+      const node = new VolunteerNode({
+        client: mock.client,
+        useWakeLock: false,
+        busyHeartbeatMs: 500,
+        maxMissedHeartbeats: 1,
+        reconnectBaseMs: 2_000,
+        reconnectMaxMs: 2_000,
+        commandReconnectGraceMs: 5_000,
+        probeFn: async () => makeCapabilities({ commandExec: true }),
+        registry: new ExecutorRegistry().register({
+          kind: 'command',
+          execute: async (ctx) => {
+            cmdSignal = ctx.signal;
+            return new Promise(() => {});
+          }
+        })
+      });
+
+      await node.subscribe();
+      await flushMicrotasks();
+
+      await vi.advanceTimersByTimeAsync(500);
+      await flushMicrotasks();
+      expect(node.getState()).toBe('reconnecting');
+      expect(cmdSignal?.aborted).toBe(false);
+
+      // Still alive at 4,999ms into grace period.
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(cmdSignal?.aborted).toBe(false);
+
+      // Grace expires at 5,000ms -> aborted cleanly without failTask.
+      await vi.advanceTimersByTimeAsync(1);
+      await flushMicrotasks();
+      expect(cmdSignal?.aborted).toBe(true);
+      expect(mock.failTask).not.toHaveBeenCalled();
+
+      await node.stopNow();
+    } finally {
+      randomSpy.mockRestore();
+    }
+  });
+
+  it('auto-pauses unplugged mobile/browser workers below 20% battery and resumes automatically when plugged in', async () => {
+    resetBrowserBatteryCache();
+    const listeners = new Map<string, Set<() => void>>();
+    const batteryManager = {
+      level: 0.45,
+      charging: false,
+      addEventListener(type: string, fn: () => void) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatch(type: string) {
+        for (const fn of [...(listeners.get(type) ?? [])]) {
+          fn();
+        }
+      }
+    };
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { getBattery: vi.fn().mockResolvedValue(batteryManager) },
+      configurable: true,
+      writable: true
+    });
+
+    const t1 = makeTask({ id: 't-bat-1', key: 'bat-1' });
+    const t2 = makeTask({ id: 't-bat-2', key: 'bat-2' });
+    const claimQueue: Array<LeaseGrant | null> = [makeLease(t1, 'tok-bat-1'), null];
+    const mock = createMockClient(claimQueue);
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities({ platform: 'ios' }),
+      registry: new ExecutorRegistry().register({
+        kind: 'builtin-demo',
+        execute: async (ctx) => ({ id: ctx.task.id })
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks(20);
+    expect(node.getState()).toBe('running');
+    expect(node.isLowBatteryPaused()).toBe(false);
+    expect(mock.completeTask).toHaveBeenCalledTimes(1);
+
+    // Unplugged battery drops to 18% (< 20% default) -> auto-pauses and refuses new task claims.
+    mock.claimTask.mockClear();
+    batteryManager.level = 0.18;
+    batteryManager.charging = false;
+    batteryManager.dispatch('levelchange');
+    await flushMicrotasks();
+
+    expect(node.getState()).toBe('paused');
+    expect(node.isLowBatteryPaused()).toBe(true);
+    expect(node.getSnapshot().lowBatteryPaused).toBe(true);
+
+    claimQueue.push(makeLease(t2, 'tok-bat-2'), null);
+    mock.emitEvent({
+      type: 'job.created',
+      timestamp: Date.now(),
+      data: { id: 'j-bat' } as never
+    });
+    await flushMicrotasks(20);
+    expect(mock.claimTask).not.toHaveBeenCalled();
+
+    // Plug in charger -> automatically resumes and claims t2!
+    batteryManager.charging = true;
+    batteryManager.dispatch('chargingchange');
+    await flushMicrotasks(20);
+
+    expect(node.isLowBatteryPaused()).toBe(false);
+    expect(node.getState()).toBe('running');
+    expect(mock.claimTask).toHaveBeenCalled();
+    expect(mock.completeTask).toHaveBeenCalledTimes(2);
+
+    // Manual pause while low-battery paused prevents auto-resume when plugged in.
+    batteryManager.charging = false;
+    batteryManager.level = 0.12;
+    batteryManager.dispatch('levelchange');
+    await flushMicrotasks();
+    expect(node.isLowBatteryPaused()).toBe(true);
+    node.pause();
+    batteryManager.charging = true;
+    batteryManager.dispatch('chargingchange');
+    await flushMicrotasks();
+    expect(node.isLowBatteryPaused()).toBe(false);
+    expect(node.getState()).toBe('paused');
+
+    await node.stopNow();
+  });
+
+  it('quarantines WebGPU (webgpu=false + webgpu_quarantined log) on requestAdapter null or >= 2 device.lost errors in 60s', async () => {
+    // 1. Immediate quarantine when navigator.gpu.requestAdapter() returns null.
+    const tNull = makeTask({
+      id: 't-gpu-null',
+      key: 'gpu-null',
+      executor: 'webgpu-compute',
+      requirements: { webgpu: true }
+    });
+    const mock1 = createMockClient([makeLease(tNull, 'tok-null'), null]);
+    const node1 = new VolunteerNode({
+      client: mock1.client,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities({ webgpu: true, shaderF16: true, gpuGflops: 900 }),
+      registry: new ExecutorRegistry().register({
+        kind: 'webgpu-compute',
+        execute: async () => {
+          throw new Error('WebGPU is unavailable: failed to acquire a compatible GPU adapter.');
+        }
+      })
+    });
+
+    await node1.subscribe();
+    await flushMicrotasks(20);
+
+    expect(node1.isWebgpuQuarantined()).toBe(true);
+    expect(node1.getSnapshot().webgpuQuarantined).toBe(true);
+    expect(node1.getCapabilities()?.webgpu).toBe(false);
+    expect(node1.getCapabilities()?.shaderF16).toBe(false);
+    expect(
+      node1
+        .getLogBufferEntries()
+        .some((e) => e.level === 'error' && e.line.includes('webgpu_quarantined'))
+    ).toBe(true);
+    expect(mock1.heartbeat).toHaveBeenCalledWith(
+      'w-1',
+      expect.objectContaining({
+        capabilities: expect.objectContaining({ webgpu: false })
+      })
+    );
+    await node1.stopNow();
+
+    // 2. Repeated unexpected device.lost (>= 2 in 60s) triggers quarantine; single or >60s-apart does not.
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const tLost1 = makeTask({ id: 't-lost-1', executor: 'webgpu-compute' });
+    const tLost2 = makeTask({ id: 't-lost-2', executor: 'webgpu-compute' });
+    const tLost3 = makeTask({ id: 't-lost-3', executor: 'webgpu-compute' });
+    const claimQueue: Array<LeaseGrant | null> = [makeLease(tLost1, 'tok-l1'), null];
+    const mock2 = createMockClient(claimQueue);
+
+    const node2 = new VolunteerNode({
+      client: mock2.client,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities({ webgpu: true, shaderF16: true, gpuGflops: 800 }),
+      registry: new ExecutorRegistry().register({
+        kind: 'webgpu-compute',
+        execute: async () => {
+          throw new Error('GPUDevice was lost');
+        }
+      })
+    });
+
+    await node2.subscribe();
+    await flushMicrotasks(20);
+    expect(node2.isWebgpuQuarantined()).toBe(false);
+    expect(node2.getCapabilities()?.webgpu).toBe(true);
+
+    // Advance 70s (> 60s window): 2nd device.lost alone stays unquarantined because 1st aged out.
+    vi.advanceTimersByTime(70_000);
+    claimQueue.push(makeLease(tLost2, 'tok-l2'), null);
+    mock2.emitEvent({ type: 'job.created', timestamp: Date.now(), data: {} as never });
+    await flushMicrotasks(20);
+    expect(node2.isWebgpuQuarantined()).toBe(false);
+
+    // Advance 10s (within 60s window): 3rd device.lost triggers quarantine!
+    vi.advanceTimersByTime(10_000);
+    claimQueue.push(makeLease(tLost3, 'tok-l3'), null);
+    mock2.emitEvent({ type: 'job.created', timestamp: Date.now(), data: {} as never });
+    await flushMicrotasks(20);
+
+    expect(node2.isWebgpuQuarantined()).toBe(true);
+    expect(node2.getCapabilities()?.webgpu).toBe(false);
+    expect(
+      node2
+        .getLogBufferEntries()
+        .some((e) => e.level === 'error' && e.line.includes('webgpu_quarantined'))
+    ).toBe(true);
+
+    await node2.stopNow();
+  });
+
+  it('forwards mode: "hard" on worker.reload and triggers hard reload escape hatch when requested', async () => {
+    const reloadSpy = vi.fn();
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      location: { reload: reloadSpy }
+    });
+
+    const mock1 = createMockClient([]);
+    const onReloadRequest = vi.fn();
+    const nodeWithHandler = new VolunteerNode({
+      client: mock1.client,
+      useWakeLock: false,
+      onReloadRequest,
+      probeFn: async () => makeCapabilities()
+    });
+    await nodeWithHandler.subscribe();
+    mock1.emitEvent({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { workerId: 'w-1', reason: 'gpu-poisoned', mode: 'hard' } as never
+    });
+    expect(onReloadRequest).toHaveBeenCalledWith({
+      workerId: 'w-1',
+      reason: 'gpu-poisoned',
+      mode: 'hard'
+    });
+    expect(reloadSpy).not.toHaveBeenCalled();
+    await nodeWithHandler.stopNow();
+
+    // Without onReloadRequest/onHardReload, mode: 'hard' drains and invokes window.location.reload().
+    const mock2 = createMockClient([]);
+    const nodeStandalone = new VolunteerNode({
+      client: mock2.client,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities()
+    });
+    await nodeStandalone.subscribe();
+    mock2.emitEvent({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { reason: 'force-hard', mode: 'hard' } as never
+    });
+    await flushMicrotasks(20);
+    expect(nodeStandalone.getState()).toBe('idle');
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -49,6 +49,13 @@ export class ConflictError extends Error {
   }
 }
 
+export class ValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ValidationError';
+  }
+}
+
 export interface DeleteJobOptions {
   force?: boolean;
 }
@@ -81,6 +88,7 @@ export interface GridStoreOptions {
   workerOfflineMs?: number;
   staleOfflineWorkerRetentionMs?: number;
   recentTasksLimit?: number;
+  startupGraceMs?: number;
   onEvent?: (event: GridEvent) => void;
 }
 
@@ -132,10 +140,12 @@ export interface DiagnosticsQueryOptions {
 interface JobRow {
   id: string;
   name: string;
+  owner: string | null;
   description: string | null;
   metadata_json: string | null;
   status: JobStatus;
   priority: number;
+  depends_on_json: string | null;
   total_tasks: number;
   pending_tasks: number;
   leased_tasks: number;
@@ -247,6 +257,21 @@ interface DiagnosticEventRow {
 const DEFAULT_LEASE_MS = 60_000;
 const DEFAULT_WORKER_OFFLINE_MS = 90_000;
 const DEFAULT_STALE_OFFLINE_WORKER_RETENTION_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_STARTUP_GRACE_MS = 60_000;
+const IOS_UA_PATTERN = /iPhone|iPad|iPod/i;
+const IPHONE_UA_PATTERN = /iPhone|iPod/i;
+const SOFTWARE_WEBGPU_RENDERER_PATTERN = /swiftshader|llvmpipe|softpipe|lavapipe/i;
+const IOS_MAX_ASSET_BYTES = 32 * 1024 * 1024;
+const SOFTWARE_WEBGPU_MAX_ASSET_BYTES = 48 * 1024 * 1024;
+const IOS_IPAD_MEMORY_CAP_GB = 1.0;
+const IOS_IPHONE_MEMORY_CAP_GB = 0.75;
+const ALLOWED_WORKER_STATUSES: ReadonlySet<WorkerStatus> = new Set<WorkerStatus>([
+  'online',
+  'busy',
+  'draining',
+  'reconnecting',
+  'offline'
+]);
 const DEFAULT_TASK_MAX_ATTEMPTS = 3;
 const DEFAULT_TASK_TIMEOUT_MS = 300_000;
 const DEFAULT_RECENT_TASKS_LIMIT = 100;
@@ -340,6 +365,39 @@ function mergeAssets(defaults?: AssetRef[], overrides?: AssetRef[]): AssetRef[] 
   return kept.slice(0, MAX_ASSETS);
 }
 
+function inferWorkerCapabilities(
+  capabilities: DeviceCapabilities,
+  userAgent?: string
+): DeviceCapabilities {
+  const next: DeviceCapabilities = {
+    ...capabilities,
+    tags: [...capabilities.tags]
+  };
+  const ua = userAgent ?? '';
+  const isIos =
+    IOS_UA_PATTERN.test(ua) || next.platform.trim().toLowerCase() === 'ios';
+  if (isIos) {
+    if (next.maxAssetBytes === undefined) {
+      next.maxAssetBytes = IOS_MAX_ASSET_BYTES;
+    }
+    const memCap = IPHONE_UA_PATTERN.test(ua)
+      ? IOS_IPHONE_MEMORY_CAP_GB
+      : IOS_IPAD_MEMORY_CAP_GB;
+    next.memoryGb =
+      next.memoryGb > 0 ? Math.min(next.memoryGb, memCap) : memCap;
+    if (!next.tags.some((t) => t.trim().toLowerCase() === 'ios')) {
+      next.tags.push('ios');
+    }
+  }
+  if (
+    SOFTWARE_WEBGPU_RENDERER_PATTERN.test(next.gpuRenderer) &&
+    next.maxAssetBytes === undefined
+  ) {
+    next.maxAssetBytes = SOFTWARE_WEBGPU_MAX_ASSET_BYTES;
+  }
+  return next;
+}
+
 function mapJobRow(row: JobRow): JobRecord {
   const record: JobRecord = {
     id: row.id,
@@ -355,11 +413,20 @@ function mapJobRow(row: JobRow): JobRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
+  if (row.owner !== null) {
+    record.owner = row.owner;
+  }
   if (row.description !== null) {
     record.description = row.description;
   }
   if (row.metadata_json !== null) {
     record.metadata = JSON.parse(row.metadata_json) as Record<string, unknown>;
+  }
+  if (row.depends_on_json !== null) {
+    const deps = JSON.parse(row.depends_on_json) as string[];
+    if (Array.isArray(deps) && deps.length > 0) {
+      record.dependsOn = deps;
+    }
   }
   if (row.finished_at !== null) {
     record.finishedAt = row.finished_at;
@@ -681,6 +748,20 @@ function checkpointProgressOrZero(checkpointJson: string | null): number {
   }
 }
 
+function parseAssetsJson(assetsJson: string | null): readonly AssetRef[] | undefined {
+  if (!assetsJson || assetsJson === '[]') {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(assetsJson) as unknown;
+    return Array.isArray(parsed) && parsed.length > 0
+      ? (parsed as readonly AssetRef[])
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function heartbeatIntervalFor(leaseDurationMs: number): number {
   const safeLease = Math.max(2, Math.floor(leaseDurationMs));
   const candidate = Math.max(50, Math.min(15_000, Math.floor(safeLease / 3)));
@@ -724,7 +805,8 @@ export function scoreCoordinatorWorkerFit(
   caps: DeviceCapabilities,
   req: TaskRequirements | undefined,
   workerTagsSet: ReadonlySet<string>,
-  executor?: ExecutorKind
+  executor?: ExecutorKind,
+  assets?: readonly AssetRef[]
 ): number {
   if ((executor === 'command' || req?.requireCommand === true) && caps.commandExec !== true) {
     return -1;
@@ -735,7 +817,7 @@ export function scoreCoordinatorWorkerFit(
   ) {
     return -1;
   }
-  const baseScore = scoreWorkerFit(caps, req, workerTagsSet);
+  const baseScore = scoreWorkerFit(caps, req, workerTagsSet, assets);
   if (baseScore < 0) {
     return -1;
   }
@@ -757,6 +839,7 @@ export class GridStore {
   private readonly workerOfflineMs: number;
   private readonly staleOfflineWorkerRetentionMs: number;
   private readonly recentTasksLimit: number;
+  readonly startupGraceUntilMs: number;
   private readonly onEvent?: (event: GridEvent) => void;
   private closed = false;
 
@@ -767,6 +850,13 @@ export class GridStore {
     this.staleOfflineWorkerRetentionMs =
       opts.staleOfflineWorkerRetentionMs ?? DEFAULT_STALE_OFFLINE_WORKER_RETENTION_MS;
     this.recentTasksLimit = opts.recentTasksLimit ?? DEFAULT_RECENT_TASKS_LIMIT;
+    const defaultStartupGraceMs =
+      dbPath === ':memory:' ? 0 : DEFAULT_STARTUP_GRACE_MS;
+    const startupGraceMs =
+      opts.startupGraceMs !== undefined && Number.isFinite(opts.startupGraceMs)
+        ? Math.max(0, opts.startupGraceMs)
+        : defaultStartupGraceMs;
+    this.startupGraceUntilMs = Date.now() + startupGraceMs;
     this.onEvent = opts.onEvent;
   }
 
@@ -915,7 +1005,12 @@ export class GridStore {
       )
       .get(jobId) as unknown as TaskCountsRow;
 
-    const status = computeJobStatus(counts, forceCancelled);
+    const status =
+      !forceCancelled &&
+      existing.total_tasks === 0 &&
+      !this.isJobDependenciesSatisfied(existing.depends_on_json)
+        ? 'pending'
+        : computeJobStatus(counts, forceCancelled);
     const finishedAt = isTerminalJobStatus(status)
       ? (existing.finished_at ?? now)
       : null;
@@ -949,6 +1044,234 @@ export class GridStore {
     return updated ? mapJobRow(updated) : null;
   }
 
+  private isJobDependenciesSatisfied(dependsOnJson: string | null): boolean {
+    if (dependsOnJson === null) {
+      return true;
+    }
+    let deps: string[];
+    try {
+      deps = JSON.parse(dependsOnJson) as string[];
+    } catch {
+      return true;
+    }
+    if (!Array.isArray(deps) || deps.length === 0) {
+      return true;
+    }
+    const placeholders = deps.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(`SELECT id, status FROM jobs WHERE id IN (${placeholders})`)
+      .all(...deps) as unknown as Array<{ id: string; status: JobStatus }>;
+    const byId = new Map(rows.map((r) => [r.id, r.status]));
+    for (const depId of deps) {
+      const status = byId.get(depId);
+      // Missing rows only happen if an already-completed upstream job was pruned;
+      // active deletions and failed/cancelled upstreams cascade-cancel dependents.
+      if (status !== undefined && status !== 'completed') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private cascadeCancelDependents(
+    rootJobId: string,
+    rootStatus: 'failed' | 'cancelled',
+    now: number,
+    events: GridEvent[]
+  ): void {
+    const queue: Array<{ id: string; status: 'failed' | 'cancelled' }> = [
+      { id: rootJobId, status: rootStatus }
+    ];
+    const visited = new Set<string>([rootJobId]);
+
+    while (queue.length > 0) {
+      const upstream = queue.shift()!;
+      const candidates = this.db
+        .prepare(
+          `SELECT * FROM jobs
+           WHERE status IN ('pending', 'running') AND depends_on_json IS NOT NULL
+           ORDER BY created_at ASC, rowid ASC`
+        )
+        .all() as unknown as JobRow[];
+
+      for (const downRow of candidates) {
+        if (visited.has(downRow.id)) {
+          continue;
+        }
+        let deps: string[];
+        try {
+          deps = JSON.parse(downRow.depends_on_json!) as string[];
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(deps) || !deps.includes(upstream.id)) {
+          continue;
+        }
+        visited.add(downRow.id);
+
+        const cancelError = `Upstream dependency ${upstream.id} ${upstream.status}`;
+        const cancellable = this.db
+          .prepare(
+            `SELECT id, job_id, worker_id, lease_token, status
+             FROM tasks
+             WHERE job_id = ? AND status IN ('pending', 'leased')`
+          )
+          .all(downRow.id) as unknown as Array<{
+            id: string;
+            job_id: string;
+            worker_id: string | null;
+            lease_token: string | null;
+            status: TaskStatus;
+          }>;
+
+        const releasedWorkers = new Set<string>();
+        for (const task of cancellable) {
+          if (
+            task.status === 'leased' &&
+            task.worker_id !== null &&
+            task.lease_token !== null
+          ) {
+            const updated = this.db
+              .prepare(
+                `UPDATE workers
+                 SET status = CASE
+                       WHEN status IN ('offline', 'draining') THEN status
+                       ELSE 'online'
+                     END,
+                     active_task_id = NULL,
+                     active_lease_token = NULL
+                 WHERE id = ? AND active_lease_token = ?`
+              )
+              .run(task.worker_id, task.lease_token);
+            if (Number(updated.changes) > 0) {
+              releasedWorkers.add(task.worker_id);
+            }
+          }
+          events.push({
+            type: 'task.cancelled',
+            timestamp: now,
+            data: { taskId: task.id, jobId: task.job_id }
+          });
+        }
+
+        this.db
+          .prepare(
+            `UPDATE tasks
+             SET status = 'cancelled',
+                 worker_id = NULL,
+                 lease_token = NULL,
+                 lease_expires_at = NULL,
+                 error = ?,
+                 updated_at = ?,
+                 finished_at = ?
+             WHERE job_id = ? AND status IN ('pending', 'leased')`
+          )
+          .run(cancelError, now, now, downRow.id);
+
+        for (const workerId of releasedWorkers) {
+          const remaining = this.findAnyLeasedTask(workerId, now);
+          if (remaining && remaining.lease_token !== null) {
+            this.db
+              .prepare(
+                `UPDATE workers
+                 SET status = CASE
+                       WHEN status IN ('offline', 'draining') THEN status
+                       ELSE 'busy'
+                     END,
+                     active_task_id = ?,
+                     active_lease_token = ?
+                 WHERE id = ?`
+              )
+              .run(remaining.id, remaining.lease_token, workerId);
+          }
+          const workerRow = this.readWorkerRow(workerId);
+          if (workerRow) {
+            events.push({
+              type: 'worker.updated',
+              timestamp: now,
+              data: mapWorkerRow(workerRow)
+            });
+          }
+        }
+
+        const cancelledJob = this.recomputeJob(downRow.id, now, true);
+        if (cancelledJob) {
+          events.push({ type: 'job.updated', timestamp: now, data: cancelledJob });
+        }
+        queue.push({ id: downRow.id, status: 'cancelled' });
+      }
+    }
+  }
+
+  private propagateJobTransition(
+    prevStatus: JobStatus,
+    updatedJob: JobRecord,
+    now: number,
+    events: GridEvent[]
+  ): void {
+    if (prevStatus === updatedJob.status || !isTerminalJobStatus(updatedJob.status)) {
+      return;
+    }
+
+    if (updatedJob.status === 'completed') {
+      const pendingDagRows = this.db
+        .prepare(
+          `SELECT * FROM jobs
+           WHERE status = 'pending' AND depends_on_json IS NOT NULL
+           ORDER BY priority DESC, created_at ASC`
+        )
+        .all() as unknown as JobRow[];
+
+      for (const row of pendingDagRows) {
+        let deps: string[];
+        try {
+          deps = JSON.parse(row.depends_on_json!) as string[];
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(deps) || !deps.includes(updatedJob.id)) {
+          continue;
+        }
+        if (this.isJobDependenciesSatisfied(row.depends_on_json)) {
+          if (row.total_tasks === 0) {
+            this.recomputeJobAndEmit(row.id, now, events);
+          } else {
+            events.push({
+              type: 'job.updated',
+              timestamp: now,
+              data: mapJobRow(row)
+            });
+          }
+        }
+      }
+      return;
+    }
+
+    if (updatedJob.status === 'failed' || updatedJob.status === 'cancelled') {
+      this.cascadeCancelDependents(updatedJob.id, updatedJob.status, now, events);
+    }
+  }
+
+  private recomputeJobAndEmit(
+    jobId: string,
+    now: number,
+    events: GridEvent[],
+    forceCancelled: boolean = false
+  ): JobRecord | null {
+    const existing = this.readJobRow(jobId);
+    if (!existing) {
+      return null;
+    }
+    const prevStatus = existing.status;
+    const updatedJob = this.recomputeJob(jobId, now, forceCancelled);
+    if (!updatedJob) {
+      return null;
+    }
+    events.push({ type: 'job.updated', timestamp: now, data: updatedJob });
+    this.propagateJobTransition(prevStatus, updatedJob, now, events);
+    return updatedJob;
+  }
+
   registerWorker(input: {
     id?: string;
     name?: string;
@@ -961,7 +1284,11 @@ export class GridStore {
     const worker = this.runInTransaction(() => {
       const id = input.id?.trim() || `wrk_${randomUUID()}`;
       const existing = this.readWorkerRow(id);
-      const capabilitiesJson = JSON.stringify(input.capabilities);
+      const normalizedCapabilities = inferWorkerCapabilities(
+        input.capabilities,
+        input.userAgent ?? existing?.user_agent ?? undefined
+      );
+      const capabilitiesJson = JSON.stringify(normalizedCapabilities);
 
       if (existing) {
         const primaryLive =
@@ -1136,10 +1463,20 @@ export class GridStore {
         }
       }
 
-      const nextStatus: WorkerStatus = hasLiveLease ? 'busy' : 'online';
+      const nextStatus: WorkerStatus =
+        existing.status === 'draining'
+          ? 'draining'
+          : hasLiveLease
+            ? 'busy'
+            : 'online';
       const nextCapsJson =
         opts.capabilities !== undefined
-          ? JSON.stringify(opts.capabilities)
+          ? JSON.stringify(
+              inferWorkerCapabilities(
+                opts.capabilities,
+                existing.user_agent ?? undefined
+              )
+            )
           : existing.capabilities_json;
       const telemetryJson =
         opts.telemetry !== undefined ? JSON.stringify(opts.telemetry) : undefined;
@@ -1363,6 +1700,70 @@ export class GridStore {
     return this.setWorkerOfflineWithEvents(workerId)?.worker ?? null;
   }
 
+  setWorkerStatus(workerId: string, status: WorkerStatus): WorkerRecord | null {
+    return this.setWorkerStatusWithEvents(workerId, status)?.worker ?? null;
+  }
+
+  setWorkerStatusWithEvents(
+    workerId: string,
+    status: WorkerStatus
+  ): { worker: WorkerRecord; events: GridEvent[] } | null {
+    if (!ALLOWED_WORKER_STATUSES.has(status)) {
+      throw new Error(`Invalid worker status: "${String(status)}"`);
+    }
+    if (status === 'offline') {
+      return this.setWorkerOfflineWithEvents(workerId);
+    }
+
+    const now = Date.now();
+    const events: GridEvent[] = [];
+
+    const worker = this.runInTransaction(() => {
+      const existing = this.readWorkerRow(workerId);
+      if (!existing) {
+        return null;
+      }
+
+      if (existing.status === 'offline' && status === 'draining') {
+        throw new ConflictError(
+          `Worker "${workerId}" is offline and cannot be drained`
+        );
+      }
+
+      if (existing.status === 'offline' && status === 'online') {
+        this.db
+          .prepare(
+            `UPDATE workers
+             SET status = ?, last_heartbeat_at = ?
+             WHERE id = ?`
+          )
+          .run(status, now, workerId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE workers
+             SET status = ?
+             WHERE id = ?`
+          )
+          .run(status, workerId);
+      }
+
+      const updated = mapWorkerRow(this.readWorkerRow(workerId)!);
+      events.push({
+        type: 'worker.updated',
+        timestamp: now,
+        data: updated
+      });
+      return updated;
+    });
+
+    if (!worker) {
+      return null;
+    }
+    this.emitAll(events);
+    return { worker, events };
+  }
+
   setWorkerOfflineWithEvents(
     workerId: string
   ): { worker: WorkerRecord; events: GridEvent[] } | null {
@@ -1399,10 +1800,7 @@ export class GridStore {
         .run(failedCount, workerId);
 
       for (const jobId of affectedJobs) {
-        const updatedJob = this.recomputeJob(jobId, now);
-        if (updatedJob) {
-          events.push({ type: 'job.updated', timestamp: now, data: updatedJob });
-        }
+        this.recomputeJobAndEmit(jobId, now, events);
       }
 
       events.push({
@@ -1426,7 +1824,7 @@ export class GridStore {
       .prepare(
         `SELECT * FROM workers
          ORDER BY
-           CASE status WHEN 'busy' THEN 0 WHEN 'online' THEN 1 ELSE 2 END,
+           CASE status WHEN 'busy' THEN 0 WHEN 'online' THEN 1 WHEN 'draining' THEN 2 ELSE 3 END,
            last_heartbeat_at DESC,
            id ASC`
       )
@@ -1500,10 +1898,7 @@ export class GridStore {
       this.db.prepare('DELETE FROM workers WHERE id = ?').run(workerId);
 
       for (const jobId of affectedJobs) {
-        const updatedJob = this.recomputeJob(jobId, now);
-        if (updatedJob) {
-          events.push({ type: 'job.updated', timestamp: now, data: updatedJob });
-        }
+        this.recomputeJobAndEmit(jobId, now, events);
       }
 
       if (existing.status !== 'offline') {
@@ -1539,6 +1934,15 @@ export class GridStore {
   }
 
   createJob(spec: JobSpec): { job: JobRecord; tasks: TaskRecord[] } {
+    const { job, tasks } = this.createJobWithEvents(spec);
+    return { job, tasks };
+  }
+
+  createJobWithEvents(spec: JobSpec): {
+    job: JobRecord;
+    tasks: TaskRecord[];
+    events: GridEvent[];
+  } {
     const now = Date.now();
     const events: GridEvent[] = [];
 
@@ -1546,27 +1950,82 @@ export class GridStore {
       const jobId = spec.id?.trim() || `job_${randomUUID()}`;
       const jobPriority = spec.priority ?? 0;
       const totalTasks = spec.tasks.length;
-      const initialStatus: JobStatus = totalTasks === 0 ? 'completed' : 'pending';
-      const finishedAt = totalTasks === 0 ? now : null;
+
+      const normalizedDeps: string[] = [];
+      let blockedUpstream: { id: string; status: 'failed' | 'cancelled' } | undefined;
+      let hasUnsatisfiedUpstream = false;
+      if (spec.dependsOn !== undefined) {
+        if (!Array.isArray(spec.dependsOn)) {
+          throw new ValidationError('job.dependsOn must be an array of non-empty strings');
+        }
+        const seenDeps = new Set<string>();
+        for (let i = 0; i < spec.dependsOn.length; i++) {
+          const rawDep = spec.dependsOn[i];
+          if (typeof rawDep !== 'string' || rawDep.trim().length === 0) {
+            throw new ValidationError(`job.dependsOn[${i}] must be a non-empty string`);
+          }
+          const depId = rawDep.trim();
+          if (depId === jobId) {
+            throw new ValidationError(`Job "${jobId}" cannot depend on itself`);
+          }
+          if (!seenDeps.has(depId)) {
+            seenDeps.add(depId);
+            normalizedDeps.push(depId);
+          }
+        }
+        for (const depId of normalizedDeps) {
+          const depRow = this.readJobRow(depId);
+          if (!depRow) {
+            throw new ValidationError(`Unknown upstream dependency job "${depId}"`);
+          }
+          if (depRow.status !== 'completed') {
+            hasUnsatisfiedUpstream = true;
+          }
+          if (
+            !blockedUpstream &&
+            (depRow.status === 'failed' || depRow.status === 'cancelled')
+          ) {
+            blockedUpstream = { id: depRow.id, status: depRow.status };
+          }
+        }
+      }
+
+      const dependsOnJson =
+        normalizedDeps.length > 0 ? JSON.stringify(normalizedDeps) : null;
+      const immediatelyCancelled = blockedUpstream !== undefined;
+      const initialStatus: JobStatus = immediatelyCancelled
+        ? 'cancelled'
+        : totalTasks === 0 && !hasUnsatisfiedUpstream
+          ? 'completed'
+          : 'pending';
+      const pendingTasks = immediatelyCancelled ? 0 : totalTasks;
+      const cancelledTasks = immediatelyCancelled ? totalTasks : 0;
+      const finishedAt =
+        immediatelyCancelled || (totalTasks === 0 && !hasUnsatisfiedUpstream)
+          ? now
+          : null;
 
       try {
         this.db
           .prepare(
             `INSERT INTO jobs (
-               id, name, description, metadata_json, status, priority,
-               total_tasks, pending_tasks, leased_tasks, completed_tasks,
+               id, name, owner, description, metadata_json, status, priority,
+               depends_on_json, total_tasks, pending_tasks, leased_tasks, completed_tasks,
                failed_tasks, cancelled_tasks, created_at, updated_at, finished_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)`
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`
           )
           .run(
             jobId,
             spec.name,
+            spec.owner?.trim() || null,
             spec.description ?? null,
             spec.metadata !== undefined ? JSON.stringify(spec.metadata) : null,
             initialStatus,
             jobPriority,
+            dependsOnJson,
             totalTasks,
-            totalTasks,
+            pendingTasks,
+            cancelledTasks,
             now,
             now,
             finishedAt
@@ -1578,13 +2037,19 @@ export class GridStore {
         throw err;
       }
 
+      const taskStatus: TaskStatus = immediatelyCancelled ? 'cancelled' : 'pending';
+      const taskError = blockedUpstream
+        ? `Upstream dependency ${blockedUpstream.id} ${blockedUpstream.status}`
+        : null;
+      const taskFinishedAt = immediatelyCancelled ? now : null;
+
       const insertTask = this.db.prepare(
         `INSERT INTO tasks (
            id, job_id, task_key, seq, executor, entrypoint,
            payload_json, assets_json, requirements_json,
            status, priority, attempts, max_attempts, timeout_ms,
-           progress, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, ?, ?, 0, ?, ?)`
+           progress, error, created_at, updated_at, finished_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?)`
       );
 
       for (let i = 0; i < spec.tasks.length; i++) {
@@ -1611,11 +2076,14 @@ export class GridStore {
             JSON.stringify(taskSpec.payload),
             JSON.stringify(assets),
             requirements !== undefined ? JSON.stringify(requirements) : null,
+            taskStatus,
             priority,
             maxAttempts,
             timeoutMs,
+            taskError,
             now,
-            now
+            now,
+            taskFinishedAt
           );
         } catch (err) {
           if (err instanceof Error && /UNIQUE constraint failed|PRIMARY KEY/i.test(err.message)) {
@@ -1632,11 +2100,20 @@ export class GridStore {
       const tasks = taskRows.map(mapTaskRow);
 
       events.push({ type: 'job.created', timestamp: now, data: job });
+      if (immediatelyCancelled) {
+        for (const t of tasks) {
+          events.push({
+            type: 'task.cancelled',
+            timestamp: now,
+            data: { taskId: t.id, jobId: t.jobId }
+          });
+        }
+      }
       return { job, tasks };
     });
 
     this.emitAll(events);
-    return created;
+    return { ...created, events };
   }
 
   listJobs(): JobRecord[] {
@@ -1663,6 +2140,213 @@ export class GridStore {
   getTask(taskId: string): TaskRecord | null {
     const row = this.readTaskRow(taskId);
     return row ? mapTaskRow(row) : null;
+  }
+
+  retryTask(taskId: string): TaskRecord | null {
+    return this.retryTaskWithEvents(taskId)?.task ?? null;
+  }
+
+  retryTaskWithEvents(
+    taskId: string
+  ): { task: TaskRecord; job: JobRecord | null; events: GridEvent[] } | null {
+    const now = Date.now();
+    const events: GridEvent[] = [];
+
+    const outcome = this.runInTransaction(() => {
+      const existing = this.readTaskRow(taskId);
+      if (!existing) {
+        return null;
+      }
+      if (existing.status !== 'failed' && existing.status !== 'cancelled') {
+        throw new ConflictError(
+          `Task "${taskId}" is ${existing.status} and cannot be retried`
+        );
+      }
+
+      const parentJob = this.readJobRow(existing.job_id);
+      if (parentJob && parentJob.depends_on_json !== null) {
+        let deps: string[];
+        try {
+          deps = JSON.parse(parentJob.depends_on_json) as string[];
+        } catch {
+          deps = [];
+        }
+        if (Array.isArray(deps) && deps.length > 0) {
+          const placeholders = deps.map(() => '?').join(', ');
+          const depRows = this.db
+            .prepare(`SELECT id, status FROM jobs WHERE id IN (${placeholders})`)
+            .all(...deps) as unknown as Array<{ id: string; status: JobStatus }>;
+          for (const depRow of depRows) {
+            if (depRow.status === 'failed' || depRow.status === 'cancelled') {
+              throw new ConflictError(
+                `Task "${taskId}" cannot be retried while upstream dependency "${depRow.id}" is ${depRow.status}`
+              );
+            }
+          }
+        }
+      }
+
+      const nextMaxAttempts =
+        existing.attempts >= existing.max_attempts
+          ? Math.max(existing.max_attempts, existing.attempts + 1)
+          : existing.max_attempts;
+      const resumeProgress = checkpointProgressOrZero(existing.checkpoint_json);
+
+      this.db
+        .prepare(
+          `UPDATE tasks
+           SET status = 'pending',
+               worker_id = NULL,
+               lease_token = NULL,
+               lease_expires_at = NULL,
+               max_attempts = ?,
+               progress = ?,
+               progress_message = CASE WHEN checkpoint_json IS NOT NULL THEN progress_message ELSE NULL END,
+               goal_json = CASE WHEN checkpoint_json IS NOT NULL THEN goal_json ELSE NULL END,
+               result_json = NULL,
+               error = NULL,
+               updated_at = ?,
+               started_at = NULL,
+               finished_at = NULL,
+               duration_ms = NULL
+           WHERE id = ? AND status IN ('failed', 'cancelled')`
+        )
+        .run(nextMaxAttempts, resumeProgress, now, taskId);
+
+      events.push({
+        type: 'task.requeued',
+        timestamp: now,
+        data: {
+          taskId: existing.id,
+          jobId: existing.job_id,
+          reason: 'manual_retry'
+        }
+      });
+
+      const updatedJob = this.recomputeJobAndEmit(existing.job_id, now, events);
+      const updatedTask = mapTaskRow(this.readTaskRow(taskId)!);
+      return {
+        task: updatedTask,
+        job: updatedJob
+      };
+    });
+
+    if (!outcome) {
+      return null;
+    }
+    this.emitAll(events);
+    return { ...outcome, events };
+  }
+
+  cancelTask(taskId: string): TaskRecord | null {
+    return this.cancelTaskWithEvents(taskId)?.task ?? null;
+  }
+
+  cancelTaskWithEvents(
+    taskId: string
+  ): { task: TaskRecord; job: JobRecord | null; events: GridEvent[] } | null {
+    const now = Date.now();
+    const events: GridEvent[] = [];
+
+    const outcome = this.runInTransaction(() => {
+      const existing = this.readTaskRow(taskId);
+      if (!existing) {
+        return null;
+      }
+      if (existing.status === 'cancelled') {
+        return {
+          task: mapTaskRow(existing),
+          job: this.getJob(existing.job_id)
+        };
+      }
+      if (existing.status === 'completed' || existing.status === 'failed') {
+        throw new ConflictError(
+          `Task "${taskId}" is already ${existing.status} and cannot be cancelled`
+        );
+      }
+
+      let releasedWorkerId: string | undefined;
+      if (
+        existing.status === 'leased' &&
+        existing.worker_id !== null &&
+        existing.lease_token !== null
+      ) {
+        const updated = this.db
+          .prepare(
+            `UPDATE workers
+             SET status = CASE
+                   WHEN status IN ('offline', 'draining') THEN status
+                   ELSE 'online'
+                 END,
+                 active_task_id = NULL,
+                 active_lease_token = NULL
+             WHERE id = ? AND active_lease_token = ?`
+          )
+          .run(existing.worker_id, existing.lease_token);
+        if (Number(updated.changes) > 0) {
+          releasedWorkerId = existing.worker_id;
+        }
+      }
+
+      this.db
+        .prepare(
+          `UPDATE tasks
+           SET status = 'cancelled',
+               worker_id = NULL,
+               lease_token = NULL,
+               lease_expires_at = NULL,
+               updated_at = ?,
+               finished_at = ?
+           WHERE id = ? AND status IN ('pending', 'leased')`
+        )
+        .run(now, now, taskId);
+
+      events.push({
+        type: 'task.cancelled',
+        timestamp: now,
+        data: { taskId: existing.id, jobId: existing.job_id }
+      });
+
+      if (releasedWorkerId !== undefined) {
+        const remaining = this.findAnyLeasedTask(releasedWorkerId, now);
+        if (remaining && remaining.lease_token !== null) {
+          this.db
+            .prepare(
+              `UPDATE workers
+               SET status = CASE
+                     WHEN status IN ('offline', 'draining') THEN status
+                     ELSE 'busy'
+                   END,
+                   active_task_id = ?,
+                   active_lease_token = ?
+               WHERE id = ?`
+            )
+            .run(remaining.id, remaining.lease_token, releasedWorkerId);
+        }
+        const workerRow = this.readWorkerRow(releasedWorkerId);
+        if (workerRow) {
+          events.push({
+            type: 'worker.updated',
+            timestamp: now,
+            data: mapWorkerRow(workerRow)
+          });
+        }
+      }
+
+      const updatedJob = this.recomputeJobAndEmit(existing.job_id, now, events);
+
+      const updatedTask = mapTaskRow(this.readTaskRow(taskId)!);
+      return {
+        task: updatedTask,
+        job: updatedJob
+      };
+    });
+
+    if (!outcome) {
+      return null;
+    }
+    this.emitAll(events);
+    return { ...outcome, events };
   }
 
   cancelJob(jobId: string): JobRecord | null {
@@ -1704,7 +2388,10 @@ export class GridStore {
           const updated = this.db
             .prepare(
               `UPDATE workers
-               SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'online' END,
+               SET status = CASE
+                     WHEN status IN ('offline', 'draining') THEN status
+                     ELSE 'online'
+                   END,
                    active_task_id = NULL,
                    active_lease_token = NULL
                WHERE id = ? AND active_lease_token = ?`
@@ -1740,7 +2427,10 @@ export class GridStore {
           this.db
             .prepare(
               `UPDATE workers
-               SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'busy' END,
+               SET status = CASE
+                     WHEN status IN ('offline', 'draining') THEN status
+                     ELSE 'busy'
+                   END,
                    active_task_id = ?,
                    active_lease_token = ?
                WHERE id = ?`
@@ -1757,8 +2447,7 @@ export class GridStore {
         }
       }
 
-      const updatedJob = this.recomputeJob(jobId, now, true)!;
-      events.push({ type: 'job.updated', timestamp: now, data: updatedJob });
+      const updatedJob = this.recomputeJobAndEmit(jobId, now, events, true)!;
       return updatedJob;
     });
 
@@ -1818,7 +2507,10 @@ export class GridStore {
             const updated = this.db
               .prepare(
                 `UPDATE workers
-                 SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'online' END,
+                 SET status = CASE
+                       WHEN status IN ('offline', 'draining') THEN status
+                       ELSE 'online'
+                     END,
                      active_task_id = NULL,
                      active_lease_token = NULL
                  WHERE id = ? AND active_lease_token = ?`
@@ -1836,6 +2528,10 @@ export class GridStore {
         }
       }
 
+      if (isActive) {
+        this.cascadeCancelDependents(existing.id, 'cancelled', now, events);
+      }
+
       this.db.prepare('DELETE FROM jobs WHERE id = ?').run(jobId);
 
       for (const workerId of releasedWorkers) {
@@ -1844,7 +2540,10 @@ export class GridStore {
           this.db
             .prepare(
               `UPDATE workers
-               SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'busy' END,
+               SET status = CASE
+                     WHEN status IN ('offline', 'draining') THEN status
+                     ELSE 'busy'
+                   END,
                    active_task_id = ?,
                    active_lease_token = ?
                WHERE id = ?`
@@ -1931,7 +2630,7 @@ export class GridStore {
 
     const grant = this.runInTransaction(() => {
       const workerRow = this.readWorkerRow(workerId);
-      if (!workerRow || workerRow.status === 'offline') {
+      if (!workerRow || workerRow.status === 'offline' || workerRow.status === 'draining') {
         return null;
       }
 
@@ -1956,53 +2655,78 @@ export class GridStore {
       if (preferredId) {
         const preferred = this.readTaskRow(preferredId);
         if (preferred && preferred.status === 'pending') {
-          const requirements =
-            preferred.requirements_json !== null
-              ? (JSON.parse(preferred.requirements_json) as TaskRequirements)
-              : undefined;
-          if (
-            (allowGpu ||
-              !isCoordinatorGpuTask({ executor: preferred.executor, requirements })) &&
-            scoreCoordinatorWorkerFit(
-              capabilities,
-              requirements,
-              workerTagsSet,
-              preferred.executor
-            ) >= 0
-          ) {
-            bestRow = preferred;
+          const preferredJob = this.readJobRow(preferred.job_id);
+          const unblocked =
+            preferredJob !== undefined &&
+            this.isJobDependenciesSatisfied(preferredJob.depends_on_json);
+          if (unblocked) {
+            const requirements =
+              preferred.requirements_json !== null
+                ? (JSON.parse(preferred.requirements_json) as TaskRequirements)
+                : undefined;
+            const assets = parseAssetsJson(preferred.assets_json);
+            if (
+              (allowGpu ||
+                !isCoordinatorGpuTask({ executor: preferred.executor, requirements })) &&
+              scoreCoordinatorWorkerFit(
+                capabilities,
+                requirements,
+                workerTagsSet,
+                preferred.executor,
+                assets
+              ) >= 0
+            ) {
+              bestRow = preferred;
+            }
           }
         }
       }
 
       if (!bestRow) {
         const candidateStmt = this.db.prepare(
-          `SELECT id, priority, executor, requirements_json FROM tasks
-           WHERE status = 'pending'
-           ORDER BY priority DESC, created_at ASC, seq ASC`
+          `SELECT t.id, t.job_id, t.priority, t.executor, t.assets_json, t.requirements_json, j.depends_on_json
+           FROM tasks t
+           JOIN jobs j ON j.id = t.job_id
+           WHERE t.status = 'pending'
+           ORDER BY t.priority DESC, t.created_at ASC, t.seq ASC`
         );
 
         let bestCandidateId: string | undefined;
         let bestScore = -1;
         let matchedPriority: number | undefined;
         const scoreCache = new Map<string, number>();
+        const unblockedJobCache = new Map<string, boolean>();
 
         for (const row of candidateStmt.iterate() as IterableIterator<{
           id: string;
+          job_id: string;
           priority: number;
           executor: ExecutorKind;
+          assets_json: string | null;
           requirements_json: string | null;
+          depends_on_json: string | null;
         }>) {
           if (matchedPriority !== undefined && row.priority < matchedPriority) {
             break;
           }
-          const cacheKey = `${row.executor}\0${row.requirements_json ?? ''}`;
+          if (row.depends_on_json !== null) {
+            let unblocked = unblockedJobCache.get(row.job_id);
+            if (unblocked === undefined) {
+              unblocked = this.isJobDependenciesSatisfied(row.depends_on_json);
+              unblockedJobCache.set(row.job_id, unblocked);
+            }
+            if (!unblocked) {
+              continue;
+            }
+          }
+          const cacheKey = `${row.executor}\0${row.requirements_json ?? ''}\0${row.assets_json ?? ''}`;
           let score = scoreCache.get(cacheKey);
           if (score === undefined) {
             const requirements =
               row.requirements_json !== null
                 ? (JSON.parse(row.requirements_json) as TaskRequirements)
                 : undefined;
+            const assets = parseAssetsJson(row.assets_json);
             if (
               !allowGpu &&
               isCoordinatorGpuTask({ executor: row.executor, requirements })
@@ -2013,7 +2737,8 @@ export class GridStore {
                 capabilities,
                 requirements,
                 workerTagsSet,
-                row.executor
+                row.executor,
+                assets
               );
             }
             scoreCache.set(cacheKey, score);
@@ -2229,18 +2954,19 @@ export class GridStore {
         this.db
           .prepare(
             `UPDATE workers
-             SET status = 'busy',
+             SET status = CASE WHEN status = 'draining' THEN 'draining' ELSE 'busy' END,
                  active_task_id = ?,
                  active_lease_token = ?,
                  last_heartbeat_at = ?
              WHERE id = ?`
           )
           .run(activeTaskId, activeLeaseToken, now, sub.workerId);
-        if (workerRow.status !== 'busy') {
+        const updatedWorkerRow = this.readWorkerRow(sub.workerId)!;
+        if (updatedWorkerRow.status !== workerRow.status) {
           events.push({
             type: 'worker.updated',
             timestamp: now,
-            data: mapWorkerRow(this.readWorkerRow(sub.workerId)!)
+            data: mapWorkerRow(updatedWorkerRow)
           });
         }
       }
@@ -2273,6 +2999,12 @@ export class GridStore {
   }
 
   completeTask(sub: TaskResultSubmission): TaskRecord | null {
+    return this.completeTaskWithEvents(sub)?.task ?? null;
+  }
+
+  completeTaskWithEvents(
+    sub: TaskResultSubmission
+  ): { task: TaskRecord; events: GridEvent[] } | null {
     const now = Date.now();
     const events: GridEvent[] = [];
 
@@ -2318,32 +3050,39 @@ export class GridStore {
 
       if (workerRow) {
         const clearsActive = workerRow.active_lease_token === sub.leaseToken;
+        const preserveDraining = workerRow.status === 'draining';
         if (clearsActive) {
           const remaining = this.findAnyLeasedTask(sub.workerId, now);
           if (remaining && remaining.lease_token !== null) {
             this.db
               .prepare(
                 `UPDATE workers
-                 SET status = 'busy',
+                 SET status = ?,
                      active_task_id = ?,
                      active_lease_token = ?,
                      completed_tasks = completed_tasks + 1,
                      last_heartbeat_at = ?
                  WHERE id = ?`
               )
-              .run(remaining.id, remaining.lease_token, now, sub.workerId);
+              .run(
+                preserveDraining ? 'draining' : 'busy',
+                remaining.id,
+                remaining.lease_token,
+                now,
+                sub.workerId
+              );
           } else {
             this.db
               .prepare(
                 `UPDATE workers
-                 SET status = 'online',
+                 SET status = ?,
                      active_task_id = NULL,
                      active_lease_token = NULL,
                      completed_tasks = completed_tasks + 1,
                      last_heartbeat_at = ?
                  WHERE id = ?`
               )
-              .run(now, sub.workerId);
+              .run(preserveDraining ? 'draining' : 'online', now, sub.workerId);
           }
         } else {
           const primaryLive =
@@ -2352,8 +3091,11 @@ export class GridStore {
             this.readLeasedTaskByToken(sub.workerId, workerRow.active_lease_token, now)?.id ===
               workerRow.active_task_id;
           const remaining = primaryLive ? undefined : this.findAnyLeasedTask(sub.workerId, now);
-          const nextStatus: WorkerStatus =
-            primaryLive || (remaining && remaining.lease_token !== null) ? 'busy' : 'online';
+          const nextStatus: WorkerStatus = preserveDraining
+            ? 'draining'
+            : primaryLive || (remaining && remaining.lease_token !== null)
+              ? 'busy'
+              : 'online';
           const nextActiveTaskId = primaryLive
             ? workerRow.active_task_id
             : remaining?.lease_token
@@ -2381,7 +3123,6 @@ export class GridStore {
         });
       }
 
-      const updatedJob = this.recomputeJob(leased.job_id, now);
       const updatedTask = mapTaskRow(this.readTaskRow(leased.id)!);
 
       events.push({
@@ -2394,18 +3135,25 @@ export class GridStore {
           ...(durationMs !== null ? { durationMs } : {})
         }
       });
-      if (updatedJob) {
-        events.push({ type: 'job.updated', timestamp: now, data: updatedJob });
-      }
+      this.recomputeJobAndEmit(leased.job_id, now, events);
 
       return updatedTask;
     });
 
+    if (!task) {
+      return null;
+    }
     this.emitAll(events);
-    return task;
+    return { task, events };
   }
 
   failTask(sub: TaskFailureSubmission): TaskRecord | null {
+    return this.failTaskWithEvents(sub)?.task ?? null;
+  }
+
+  failTaskWithEvents(
+    sub: TaskFailureSubmission
+  ): { task: TaskRecord; events: GridEvent[] } | null {
     const now = Date.now();
     const events: GridEvent[] = [];
 
@@ -2469,32 +3217,39 @@ export class GridStore {
 
       if (workerRow) {
         const clearsActive = workerRow.active_lease_token === sub.leaseToken;
+        const preserveDraining = workerRow.status === 'draining';
         if (clearsActive) {
           const remaining = this.findAnyLeasedTask(sub.workerId, now);
           if (remaining && remaining.lease_token !== null) {
             this.db
               .prepare(
                 `UPDATE workers
-                 SET status = 'busy',
+                 SET status = ?,
                      active_task_id = ?,
                      active_lease_token = ?,
                      failed_tasks = failed_tasks + 1,
                      last_heartbeat_at = ?
                  WHERE id = ?`
               )
-              .run(remaining.id, remaining.lease_token, now, sub.workerId);
+              .run(
+                preserveDraining ? 'draining' : 'busy',
+                remaining.id,
+                remaining.lease_token,
+                now,
+                sub.workerId
+              );
           } else {
             this.db
               .prepare(
                 `UPDATE workers
-                 SET status = 'online',
+                 SET status = ?,
                      active_task_id = NULL,
                      active_lease_token = NULL,
                      failed_tasks = failed_tasks + 1,
                      last_heartbeat_at = ?
                  WHERE id = ?`
               )
-              .run(now, sub.workerId);
+              .run(preserveDraining ? 'draining' : 'online', now, sub.workerId);
           }
         } else {
           const primaryLive =
@@ -2503,8 +3258,11 @@ export class GridStore {
             this.readLeasedTaskByToken(sub.workerId, workerRow.active_lease_token, now)?.id ===
               workerRow.active_task_id;
           const remaining = primaryLive ? undefined : this.findAnyLeasedTask(sub.workerId, now);
-          const nextStatus: WorkerStatus =
-            primaryLive || (remaining && remaining.lease_token !== null) ? 'busy' : 'online';
+          const nextStatus: WorkerStatus = preserveDraining
+            ? 'draining'
+            : primaryLive || (remaining && remaining.lease_token !== null)
+              ? 'busy'
+              : 'online';
           const nextActiveTaskId = primaryLive
             ? workerRow.active_task_id
             : remaining?.lease_token
@@ -2532,7 +3290,6 @@ export class GridStore {
         });
       }
 
-      const updatedJob = this.recomputeJob(leased.job_id, now);
       const updatedTask = mapTaskRow(this.readTaskRow(leased.id)!);
 
       events.push({
@@ -2557,15 +3314,16 @@ export class GridStore {
           }
         });
       }
-      if (updatedJob) {
-        events.push({ type: 'job.updated', timestamp: now, data: updatedJob });
-      }
+      this.recomputeJobAndEmit(leased.job_id, now, events);
 
       return updatedTask;
     });
 
+    if (!task) {
+      return null;
+    }
     this.emitAll(events);
-    return task;
+    return { task, events };
   }
 
   reapExpired(): {
@@ -2585,19 +3343,22 @@ export class GridStore {
     events: GridEvent[];
   } {
     const now = Date.now();
+    const inStartupGrace = now < this.startupGraceUntilMs;
     const events: GridEvent[] = [];
 
     const outcome = this.runInTransaction(() => {
-      const expiredRows = this.db
-        .prepare(
-          `SELECT * FROM tasks
-           WHERE status = 'leased'
-             AND (
-               (lease_expires_at IS NOT NULL AND lease_expires_at < ?)
-               OR (started_at IS NOT NULL AND timeout_ms IS NOT NULL AND started_at + timeout_ms < ?)
-             )`
-        )
-        .all(now, now) as unknown as TaskRow[];
+      const expiredRows = inStartupGrace
+        ? []
+        : (this.db
+            .prepare(
+              `SELECT * FROM tasks
+               WHERE status = 'leased'
+                 AND (
+                   (lease_expires_at IS NOT NULL AND lease_expires_at < ?)
+                   OR (started_at IS NOT NULL AND timeout_ms IS NOT NULL AND started_at + timeout_ms < ?)
+                 )`
+            )
+            .all(now, now) as unknown as TaskRow[]);
 
       const expiredTasks: string[] = [];
       const affectedJobs = new Set<string>();
@@ -2698,7 +3459,10 @@ export class GridStore {
             ? this.db
                 .prepare(
                   `UPDATE workers
-                   SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'busy' END,
+                   SET status = CASE
+                         WHEN status IN ('offline', 'draining') THEN status
+                         ELSE 'busy'
+                       END,
                        active_task_id = ?,
                        active_lease_token = ?,
                        failed_tasks = failed_tasks + ?
@@ -2714,7 +3478,10 @@ export class GridStore {
             : this.db
                 .prepare(
                   `UPDATE workers
-                   SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'online' END,
+                   SET status = CASE
+                         WHEN status IN ('offline', 'draining') THEN status
+                         ELSE 'online'
+                       END,
                        active_task_id = NULL,
                        active_lease_token = NULL,
                        failed_tasks = failed_tasks + ?
@@ -2737,12 +3504,14 @@ export class GridStore {
       }
 
       const offlineCutoff = now - this.workerOfflineMs;
-      const staleWorkers = this.db
-        .prepare(
-          `SELECT * FROM workers
-           WHERE status != 'offline' AND last_heartbeat_at < ?`
-        )
-        .all(offlineCutoff) as unknown as WorkerRow[];
+      const staleWorkers = inStartupGrace
+        ? []
+        : (this.db
+            .prepare(
+              `SELECT * FROM workers
+               WHERE status != 'offline' AND last_heartbeat_at < ?`
+            )
+            .all(offlineCutoff) as unknown as WorkerRow[]);
 
       const offlineWorkers: string[] = [];
       for (const stale of staleWorkers) {
@@ -2807,10 +3576,7 @@ export class GridStore {
       }
 
       for (const jobId of affectedJobs) {
-        const updatedJob = this.recomputeJob(jobId, now);
-        if (updatedJob) {
-          events.push({ type: 'job.updated', timestamp: now, data: updatedJob });
-        }
+        this.recomputeJobAndEmit(jobId, now, events);
       }
 
       const prunedWorkers =
@@ -2898,7 +3664,7 @@ export class GridStore {
       .prepare(
         `SELECT * FROM workers
          ORDER BY
-           CASE status WHEN 'busy' THEN 0 WHEN 'online' THEN 1 ELSE 2 END,
+           CASE status WHEN 'busy' THEN 0 WHEN 'online' THEN 1 WHEN 'draining' THEN 2 ELSE 3 END,
            last_heartbeat_at DESC,
            id ASC
          LIMIT ?`

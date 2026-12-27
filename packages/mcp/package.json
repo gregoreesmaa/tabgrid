@@ -1,0 +1,59 @@
+{
+  "name": "@tabgrid/mcp",
+  "version": "0.1.0",
+  "description": "Lightweight Model Context Protocol (MCP) stdio server for TabGrid.",
+  "type": "module",
+  "author": "Gregor Eesmaa",
+  "license": "MIT",
+  "private": true,
+  "homepage": "https://github.com/gregoreesmaa/tabgrid#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gregoreesmaa/tabgrid.git",
+    "directory": "packages/mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/gregoreesmaa/tabgrid/issues"
+  },
+  "keywords": [
+    "distributed-computing",
+    "mcp",
+    "model-context-protocol",
+    "webgpu",
+    "wasm",
+    "volunteer-computing",
+    "lan-cluster",
+    "typescript"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "tabgrid-mcp": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run tests"
+  },
+  "peerDependencies": {
+    "@types/node": ">=24.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@types/node": {
+      "optional": true
+    }
+  }
+}

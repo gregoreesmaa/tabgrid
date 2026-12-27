@@ -370,8 +370,10 @@ describe('GridStore historical metrics', () => {
   it('persists task_executions across GridStore reopen on a file-backed SQLite database', () => {
     const dir = mkdtempSync(join(tmpdir(), 'tabgrid-metrics-'));
     const dbPath = join(dir, 'history.db');
+    let disk1: GridStore | undefined;
+    let disk2: GridStore | undefined;
     try {
-      const disk1 = new GridStore(dbPath, { defaultLeaseMs: 5_000 });
+      disk1 = new GridStore(dbPath, { defaultLeaseMs: 5_000, startupGraceMs: 0 });
       const w = disk1.registerWorker({
         id: 'w-persist',
         name: 'Persist Node',
@@ -393,9 +395,10 @@ describe('GridStore historical metrics', () => {
       vi.advanceTimersByTime(6_000);
       disk1.reapExpired();
       disk1.close();
+      disk1 = undefined;
 
       // Reopen on disk and confirm historical records survived intact.
-      const disk2 = new GridStore(dbPath);
+      disk2 = new GridStore(dbPath);
       const metrics = disk2.getMetrics();
       expect(metrics.summary.totalExecutions).toBe(2);
       expect(metrics.summary.completed).toBe(1);
@@ -410,8 +413,11 @@ describe('GridStore historical metrics', () => {
       expect(metrics.recent[1]?.status).toBe('completed');
       expect(metrics.recent[1]?.durationMs).toBe(150);
       disk2.close();
+      disk2 = undefined;
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      disk1?.close();
+      disk2?.close();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

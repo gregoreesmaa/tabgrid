@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import type { JobRecord, TaskRecord } from '@tabgrid/protocol';
+import type { MlMetricPoint } from '../state/gridStore';
 import {
   formatDuration,
   formatPercent,
@@ -9,6 +10,11 @@ import {
 import type { DemoJobKind } from '../utils/format';
 import { MandelbrotMosaic, type MandelbrotTile } from './MandelbrotMosaic';
 import { LiveTelemetryDrawer, type LiveInspectTarget } from './LiveTelemetryDrawer';
+import {
+  MetricSparkline,
+  buildLossSparklineSeries,
+  type MetricSparklineSeries
+} from './MetricSparkline';
 
 export interface JobsPanelProps {
   jobs: JobRecord[];
@@ -16,10 +22,41 @@ export interface JobsPanelProps {
   onlineWorkerCount?: number;
   coordinatorUrl?: string;
   authToken?: string;
+  mlMetricsHistory?: Record<string, MlMetricPoint[]>;
   onLaunchDemo: (kind: DemoJobKind) => void;
   onOpenEnqueueModal: () => void;
   onCancelJob: (jobId: string) => void;
+  onPruneCompletedJobs?: () => void | Promise<unknown>;
+  onCancelTask?: (taskId: string, jobId: string) => void | Promise<unknown>;
+  onRetryTask?: (taskId: string, jobId: string) => void | Promise<unknown>;
   onFetchJobResults: (jobId: string) => Promise<TaskRecord[]>;
+}
+
+const STORAGE_KEY_AUTH_TOKEN = 'tabgrid.authToken';
+
+function readAuthToken(explicitToken?: string): string {
+  const trimmed = explicitToken?.trim() ?? '';
+  if (trimmed.length > 0) {
+    return trimmed;
+  }
+  try {
+    return typeof window !== 'undefined'
+      ? (window.sessionStorage.getItem(STORAGE_KEY_AUTH_TOKEN) ?? '').trim()
+      : '';
+  } catch {
+    return '';
+  }
+}
+
+function normalizeBaseUrl(raw?: string): string {
+  return (raw ?? '').trim().replace(/\/+$/, '');
+}
+
+function buildJsonHeaders(explicitToken?: string): HeadersInit {
+  const token = readAuthToken(explicitToken);
+  return token
+    ? { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+    : { 'Content-Type': 'application/json' };
 }
 
 function jobBadgeClasses(status: JobRecord['status']): { pill: string; dot: string } {
@@ -420,18 +457,30 @@ const GHOST_DANGER_BTN =
 const PRIMARY_BTN =
   'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-secondary px-3 py-1.5 text-xs font-medium text-slate-950 shadow-xs transition-colors hover:bg-secondary/90 light:text-white disabled:cursor-not-allowed disabled:opacity-50';
 
+const TASK_ACTION_BTN =
+  'cursor-pointer rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] font-medium text-muted transition-colors hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50';
+
+const TASK_CANCEL_BTN =
+  'cursor-pointer rounded border border-transparent bg-transparent px-1.5 py-0.5 text-[10px] font-medium text-err/90 transition-colors hover:border-err/25 hover:bg-err/[0.08] hover:text-err disabled:cursor-not-allowed disabled:opacity-50';
+
 const TASK_CHIP_COLLAPSE_LIMIT = 12;
 
 export function JobsPanel(props: JobsPanelProps) {
   const [expandedJobId, setExpandedJobId] = createSignal<string | null>(null);
   const [inspectedTarget, setInspectedTarget] = createSignal<LiveInspectTarget | null>(null);
   const [expandedTasksMap, setExpandedTasksMap] = createSignal<Record<string, boolean>>({});
+  const [expandedActionTasksMap, setExpandedActionTasksMap] = createSignal<Record<string, boolean>>({});
   const [loadingResultsId, setLoadingResultsId] = createSignal<string | null>(null);
   const [resultsMap, setResultsMap] = createSignal<Record<string, TaskRecord[]>>({});
   const [resultsErrorMap, setResultsErrorMap] = createSignal<Record<string, string | null>>({});
   const [copiedJobId, setCopiedJobId] = createSignal<string | null>(null);
+  const [pruningJobs, setPruningJobs] = createSignal(false);
+  const [pruneError, setPruneError] = createSignal<string | null>(null);
+  const [busyTaskIds, setBusyTaskIds] = createSignal<ReadonlySet<string>>(new Set());
+  const [inspectingJobIds, setInspectingJobIds] = createSignal<ReadonlySet<string>>(new Set());
   const [nowMs, setNowMs] = createSignal(Date.now());
   const resultsRequestSeq = new Map<string, number>();
+  let inspectReqSeq = 0;
   let copiedResetTimer: ReturnType<typeof setTimeout> | undefined;
 
   onCleanup(() => {
@@ -462,6 +511,15 @@ export function JobsPanel(props: JobsPanelProps) {
         job.status === 'running' &&
         job.completedTasks > 0 &&
         job.totalTasks > job.completedTasks
+    )
+  );
+
+  const hasTerminalJobs = createMemo(() =>
+    props.jobs.some(
+      (job) =>
+        job.status === 'completed' ||
+        job.status === 'failed' ||
+        job.status === 'cancelled'
     )
   );
 
@@ -506,6 +564,19 @@ export function JobsPanel(props: JobsPanelProps) {
       }
       return next;
     });
+    setExpandedActionTasksMap((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((key) => liveIds.has(key))) {
+        return prev;
+      }
+      const next: Record<string, boolean> = {};
+      for (const key of keys) {
+        if (liveIds.has(key)) {
+          next[key] = prev[key] ?? false;
+        }
+      }
+      return next;
+    });
     for (const key of resultsRequestSeq.keys()) {
       if (!liveIds.has(key)) {
         resultsRequestSeq.delete(key);
@@ -514,6 +585,16 @@ export function JobsPanel(props: JobsPanelProps) {
     const expanded = expandedJobId();
     if (expanded !== null && !liveIds.has(expanded)) {
       setExpandedJobId(null);
+    }
+  });
+
+  createEffect(() => {
+    const target = inspectedTarget();
+    if (!target || target.kind !== 'task' || !target.jobId) {
+      return;
+    }
+    if (!props.jobs.some((job) => job.id === target.jobId)) {
+      setInspectedTarget(null);
     }
   });
 
@@ -603,33 +684,157 @@ export function JobsPanel(props: JobsPanelProps) {
   }
 
   async function inspectJobLiveLogs(job: JobRecord) {
-    let tasks = resultsMap()[job.id];
-    if (!tasks || tasks.length === 0) {
-      try {
-        tasks = await props.onFetchJobResults(job.id);
-        setResultsMap((prev) => ({ ...prev, [job.id]: tasks! }));
-      } catch (error) {
-        setResultsErrorMap((prev) => ({
-          ...prev,
-          [job.id]:
-            error instanceof Error ? error.message : 'Failed to load job tasks'
-        }));
-        return;
-      }
-    }
-    const targetTask =
-      tasks.find((t) => t.status === 'leased') ??
-      tasks.find((t) => t.status === 'completed' || t.status === 'failed') ??
-      tasks[0];
-    if (!targetTask) {
+    if (inspectingJobIds().has(job.id)) {
       return;
     }
-    setInspectedTarget({
-      kind: 'task',
-      taskId: targetTask.id,
-      taskKey: targetTask.key,
-      jobName: job.name
+    const seq = ++inspectReqSeq;
+    setInspectingJobIds((prev) => {
+      const next = new Set(prev);
+      next.add(job.id);
+      return next;
     });
+    setResultsErrorMap((prev) => ({ ...prev, [job.id]: null }));
+    try {
+      const tasks = await props.onFetchJobResults(job.id);
+      if (!props.jobs.some((j) => j.id === job.id)) {
+        return;
+      }
+      setResultsMap((prev) => ({ ...prev, [job.id]: tasks }));
+      if (seq !== inspectReqSeq) {
+        return;
+      }
+      const targetTask =
+        tasks.find((t) => t.status === 'leased') ??
+        tasks.find((t) => t.status === 'completed' || t.status === 'failed') ??
+        tasks[0];
+      if (!targetTask) {
+        return;
+      }
+      setInspectedTarget({
+        kind: 'task',
+        taskId: targetTask.id,
+        taskKey: targetTask.key,
+        jobName: job.name,
+        jobId: job.id
+      });
+    } catch (error) {
+      setResultsErrorMap((prev) => ({
+        ...prev,
+        [job.id]:
+          error instanceof Error ? error.message : 'Failed to load job tasks'
+      }));
+    } finally {
+      setInspectingJobIds((prev) => {
+        const next = new Set(prev);
+        next.delete(job.id);
+        return next;
+      });
+    }
+  }
+
+  async function refreshExpandedJobTasks(jobId: string): Promise<void> {
+    if (expandedJobId() !== jobId) {
+      return;
+    }
+    const reqId = (resultsRequestSeq.get(jobId) ?? 0) + 1;
+    resultsRequestSeq.set(jobId, reqId);
+    try {
+      const tasks = await props.onFetchJobResults(jobId);
+      if (resultsRequestSeq.get(jobId) === reqId) {
+        setResultsMap((prev) => ({ ...prev, [jobId]: tasks }));
+      }
+    } catch {
+      // Keep existing task rows if refresh fails.
+    }
+  }
+
+  async function handlePruneCompletedJobs(): Promise<void> {
+    if (pruningJobs()) {
+      return;
+    }
+    setPruneError(null);
+    setPruningJobs(true);
+    try {
+      if (props.onPruneCompletedJobs) {
+        await props.onPruneCompletedJobs();
+        return;
+      }
+      const baseUrl = normalizeBaseUrl(props.coordinatorUrl);
+      const res = await fetch(`${baseUrl}/api/jobs/prune`, {
+        method: 'POST',
+        headers: buildJsonHeaders(props.authToken),
+        body: JSON.stringify({})
+      });
+      if (!res.ok) {
+        setPruneError(`Failed to clear completed jobs (HTTP ${res.status}).`);
+      }
+    } catch (error) {
+      setPruneError(
+        error instanceof Error ? error.message : 'Failed to clear completed jobs.'
+      );
+    } finally {
+      setPruningJobs(false);
+    }
+  }
+
+  async function handleTaskAction(
+    task: TaskRecord,
+    action: 'cancel' | 'retry'
+  ): Promise<void> {
+    if (busyTaskIds().has(task.id)) {
+      return;
+    }
+    setBusyTaskIds((prev) => {
+      const next = new Set(prev);
+      next.add(task.id);
+      return next;
+    });
+    setResultsErrorMap((prev) => ({ ...prev, [task.jobId]: null }));
+    try {
+      let ok = true;
+      const callback = action === 'cancel' ? props.onCancelTask : props.onRetryTask;
+      if (callback) {
+        const res = await callback(task.id, task.jobId);
+        if (res === false) {
+          ok = false;
+        }
+      } else {
+        const baseUrl = normalizeBaseUrl(props.coordinatorUrl);
+        const res = await fetch(
+          `${baseUrl}/api/tasks/${encodeURIComponent(task.id)}/${action}`,
+          {
+            method: 'POST',
+            headers: buildJsonHeaders(props.authToken),
+            body: JSON.stringify({})
+          }
+        );
+        if (!res.ok) {
+          ok = false;
+          setResultsErrorMap((prev) => ({
+            ...prev,
+            [task.jobId]:
+              res.status === 404
+                ? `Coordinator does not support ${action === 'cancel' ? 'cancelling' : 'retrying'} individual tasks yet (HTTP 404).`
+                : `Failed to ${action} task (HTTP ${res.status}).`
+          }));
+        }
+      }
+      if (ok) {
+        await refreshExpandedJobTasks(task.jobId);
+      }
+    } catch (error) {
+      setResultsErrorMap((prev) => ({
+        ...prev,
+        [task.jobId]:
+          error instanceof Error ? error.message : `Failed to ${action} task`
+      }));
+    } finally {
+      setBusyTaskIds((prev) => {
+        const next = new Set(prev);
+        next.delete(task.id);
+        return next;
+      });
+    }
   }
 
   return (
@@ -648,6 +853,17 @@ export function JobsPanel(props: JobsPanelProps) {
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
+          <Show when={hasTerminalJobs()}>
+            <button
+              type="button"
+              class={GHOST_BTN}
+              disabled={props.busyAction || pruningJobs()}
+              data-testid="jobs-prune-btn"
+              onClick={() => void handlePruneCompletedJobs()}
+            >
+              {pruningJobs() ? 'Clearing...' : 'Clear Completed'}
+            </button>
+          </Show>
           <button
             type="button"
             class={GHOST_BTN}
@@ -674,6 +890,17 @@ export function JobsPanel(props: JobsPanelProps) {
           </button>
         </div>
       </div>
+
+      <Show when={pruneError()}>
+        {(err) => (
+          <div
+            class="rounded-xl border border-err/25 bg-err/[0.08] px-3.5 py-2 text-xs text-err"
+            role="alert"
+          >
+            {err()}
+          </div>
+        )}
+      </Show>
 
       <Show when={props.onlineWorkerCount === 0}>
         <div
@@ -710,6 +937,21 @@ export function JobsPanel(props: JobsPanelProps) {
                   const duration = () => jobDurationMs(job(), nowMs());
                   const eta = () => computeJobRateEta(job(), nowMs());
                   const mlSummary = () => extractMlTrainingSummary(job(), resultsMap()[jobId]);
+                  const isActiveJob = () =>
+                    job().status === 'running' || job().status === 'pending';
+                  const jobHistory = () => props.mlMetricsHistory?.[jobId] ?? [];
+                  const inlineLossSeries = createMemo<MetricSparklineSeries[]>(() =>
+                    buildLossSparklineSeries(jobHistory())
+                  );
+                  const latestHistoryStep = () => {
+                    const pts = jobHistory();
+                    for (let i = pts.length - 1; i >= 0; i -= 1) {
+                      if (pts[i]!.step !== undefined) {
+                        return pts[i]!.step;
+                      }
+                    }
+                    return mlSummary()?.step;
+                  };
                   const badge = () => jobBadgeClasses(job().status);
                   const resultsPanelId = `job-results-${jobId}`;
 
@@ -740,10 +982,11 @@ export function JobsPanel(props: JobsPanelProps) {
                             <button
                               type="button"
                               class={GHOST_BTN}
+                              disabled={inspectingJobIds().has(jobId)}
                               data-testid="job-live-logs-btn"
                               onClick={() => void inspectJobLiveLogs(job())}
                             >
-                              Live Logs
+                              {inspectingJobIds().has(jobId) ? 'Loading...' : 'Live Logs'}
                             </button>
                           </Show>
                           <Show when={canCancel()}>
@@ -886,6 +1129,17 @@ export function JobsPanel(props: JobsPanelProps) {
                             </strong>
                           </div>
                         </div>
+
+                        <Show when={isActiveJob() && inlineLossSeries().length > 0}>
+                          <div data-testid="job-ml-sparkline">
+                            <MetricSparkline
+                              compact={true}
+                              height={32}
+                              step={latestHistoryStep()}
+                              series={inlineLossSeries()}
+                            />
+                          </div>
+                        </Show>
                       </div>
 
                       <div
@@ -965,6 +1219,17 @@ export function JobsPanel(props: JobsPanelProps) {
                                 const checkpointedTasks = createMemo(() =>
                                   tasks().filter((t) => Boolean(t.checkpoint || t.resumedFromCheckpoint))
                                 );
+                                const actionableTasks = createMemo(() =>
+                                  tasks().filter(
+                                    (t) =>
+                                      !t.checkpoint &&
+                                      !t.resumedFromCheckpoint &&
+                                      (t.status === 'pending' ||
+                                        t.status === 'leased' ||
+                                        t.status === 'failed' ||
+                                        t.status === 'cancelled')
+                                  )
+                                );
                                 const showAllTasks = () => Boolean(expandedTasksMap()[jobId]);
                                 const hasHiddenTasks = () =>
                                   checkpointedTasks().length > TASK_CHIP_COLLAPSE_LIMIT;
@@ -972,6 +1237,15 @@ export function JobsPanel(props: JobsPanelProps) {
                                   showAllTasks()
                                     ? checkpointedTasks()
                                     : checkpointedTasks().slice(0, TASK_CHIP_COLLAPSE_LIMIT)
+                                );
+                                const showAllActionTasks = () =>
+                                  Boolean(expandedActionTasksMap()[jobId]);
+                                const hasHiddenActionTasks = () =>
+                                  actionableTasks().length > TASK_CHIP_COLLAPSE_LIMIT;
+                                const visibleActionableTasks = createMemo(() =>
+                                  showAllActionTasks()
+                                    ? actionableTasks()
+                                    : actionableTasks().slice(0, TASK_CHIP_COLLAPSE_LIMIT)
                                 );
                                 return (
                                   <>
@@ -1028,21 +1302,48 @@ export function JobsPanel(props: JobsPanelProps) {
                                                   resumed
                                                 </span>
                                               </Show>
-                                              <button
-                                                type="button"
-                                                class="ml-auto cursor-pointer rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] font-medium text-muted transition-colors hover:border-border-strong hover:text-ink"
-                                                data-testid="task-live-logs-btn"
-                                                onClick={() =>
-                                                  setInspectedTarget({
-                                                    kind: 'task',
-                                                    taskId: task.id,
-                                                    taskKey: task.key,
-                                                    jobName: job().name
-                                                  })
-                                                }
-                                              >
-                                                Live Logs
-                                              </button>
+                                              <div class="ml-auto flex items-center gap-1.5">
+                                                <button
+                                                  type="button"
+                                                  class={TASK_ACTION_BTN}
+                                                  data-testid="task-live-logs-btn"
+                                                  onClick={() =>
+                                                    setInspectedTarget({
+                                                      kind: 'task',
+                                                      taskId: task.id,
+                                                      taskKey: task.key,
+                                                      jobName: job().name,
+                                                      jobId: job().id
+                                                    })
+                                                  }
+                                                >
+                                                  Live Logs
+                                                </button>
+                                                <Show when={task.status === 'pending' || task.status === 'leased'}>
+                                                  <button
+                                                    type="button"
+                                                    class={TASK_CANCEL_BTN}
+                                                    data-testid="task-cancel-btn"
+                                                    aria-label={`Cancel task ${task.key}`}
+                                                    disabled={props.busyAction || busyTaskIds().has(task.id)}
+                                                    onClick={() => void handleTaskAction(task, 'cancel')}
+                                                  >
+                                                    Cancel
+                                                  </button>
+                                                </Show>
+                                                <Show when={task.status === 'failed' || task.status === 'cancelled'}>
+                                                  <button
+                                                    type="button"
+                                                    class={TASK_ACTION_BTN}
+                                                    data-testid="task-retry-btn"
+                                                    aria-label={`Retry task ${task.key}`}
+                                                    disabled={props.busyAction || busyTaskIds().has(task.id)}
+                                                    onClick={() => void handleTaskAction(task, 'retry')}
+                                                  >
+                                                    Retry
+                                                  </button>
+                                                </Show>
+                                              </div>
                                             </div>
                                           )}
                                         </For>
@@ -1076,27 +1377,85 @@ export function JobsPanel(props: JobsPanelProps) {
                                       </div>
                                     </Show>
 
-                                    <Show when={tasks().some((t) => t.status === 'leased')}>
-                                      <div class="flex flex-wrap items-center gap-1.5">
-                                        <For each={tasks().filter((t) => t.status === 'leased')}>
-                                          {(leasedTask) => (
-                                            <button
-                                              type="button"
-                                              class={GHOST_BTN}
-                                              data-testid="task-live-logs-btn"
-                                              onClick={() =>
-                                                setInspectedTarget({
-                                                  kind: 'task',
-                                                  taskId: leasedTask.id,
-                                                  taskKey: leasedTask.key,
-                                                  jobName: job().name
-                                                })
-                                              }
+                                    <Show when={actionableTasks().length > 0}>
+                                      <div class="tg-task-actions flex flex-col gap-1.5">
+                                        <For each={visibleActionableTasks()}>
+                                          {(task) => (
+                                            <div
+                                              class="tg-task-action-row tg-row-enter flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-subtle/60 px-3 py-1.5 text-xs transition-colors duration-200 ease-out"
+                                              data-task-id={task.id}
                                             >
-                                              Live Logs: {leasedTask.key}
-                                            </button>
+                                              <span class="font-mono font-medium text-ink">
+                                                {task.key}
+                                              </span>
+                                              <span class="rounded-md border border-border/70 bg-elevated/70 px-1.5 py-0.5 text-[10.5px] text-muted">
+                                                {task.status}
+                                              </span>
+                                              <div class="ml-auto flex items-center gap-1.5">
+                                                <Show when={task.status === 'leased'}>
+                                                  <button
+                                                    type="button"
+                                                    class={TASK_ACTION_BTN}
+                                                    data-testid="task-live-logs-btn"
+                                                    aria-label={`Live logs for task ${task.key}`}
+                                                    onClick={() =>
+                                                      setInspectedTarget({
+                                                        kind: 'task',
+                                                        taskId: task.id,
+                                                        taskKey: task.key,
+                                                        jobName: job().name,
+                                                        jobId: job().id
+                                                      })
+                                                    }
+                                                  >
+                                                    Live Logs
+                                                  </button>
+                                                </Show>
+                                                <Show when={task.status === 'pending' || task.status === 'leased'}>
+                                                  <button
+                                                    type="button"
+                                                    class={TASK_CANCEL_BTN}
+                                                    data-testid="task-cancel-btn"
+                                                    aria-label={`Cancel task ${task.key}`}
+                                                    disabled={props.busyAction || busyTaskIds().has(task.id)}
+                                                    onClick={() => void handleTaskAction(task, 'cancel')}
+                                                  >
+                                                    Cancel
+                                                  </button>
+                                                </Show>
+                                                <Show when={task.status === 'failed' || task.status === 'cancelled'}>
+                                                  <button
+                                                    type="button"
+                                                    class={TASK_ACTION_BTN}
+                                                    data-testid="task-retry-btn"
+                                                    aria-label={`Retry task ${task.key}`}
+                                                    disabled={props.busyAction || busyTaskIds().has(task.id)}
+                                                    onClick={() => void handleTaskAction(task, 'retry')}
+                                                  >
+                                                    Retry
+                                                  </button>
+                                                </Show>
+                                              </div>
+                                            </div>
                                           )}
                                         </For>
+                                        <Show when={hasHiddenActionTasks()}>
+                                          <button
+                                            type="button"
+                                            class={`self-start ${GHOST_BTN}`}
+                                            aria-expanded={showAllActionTasks()}
+                                            onClick={() =>
+                                              setExpandedActionTasksMap((prev) => ({
+                                                ...prev,
+                                                [jobId]: !prev[jobId]
+                                              }))
+                                            }
+                                          >
+                                            {showAllActionTasks()
+                                              ? 'Show fewer tasks'
+                                              : `Show all ${actionableTasks().length} actionable tasks`}
+                                          </button>
+                                        </Show>
                                       </div>
                                     </Show>
 
@@ -1140,6 +1499,12 @@ export function JobsPanel(props: JobsPanelProps) {
           target={inspectedTarget()}
           coordinatorUrl={props.coordinatorUrl}
           authToken={props.authToken}
+          mlMetricsHistory={
+            inspectedTarget()?.kind === 'task' &&
+            (inspectedTarget() as { jobId?: string }).jobId
+              ? props.mlMetricsHistory?.[(inspectedTarget() as { jobId?: string }).jobId!]
+              : undefined
+          }
           onClose={() => setInspectedTarget(null)}
         />
       </Show>

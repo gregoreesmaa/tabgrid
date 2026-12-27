@@ -841,6 +841,10 @@ export function App() {
             connected={store.sseConnected()}
             coordinatorUrl={store.coordinatorUrl()}
             authToken={store.authToken()}
+            onRemoveOfflineWorker={store.removeOfflineWorker}
+            onPruneOfflineWorkers={store.pruneOfflineWorkers}
+            onDrainWorker={(id, whenIdle) => store.drainWorker(id, whenIdle)}
+            onHardReloadWorker={(id) => store.hardReloadWorker(id)}
           />
 
           <CollapsibleDrawer label="Join via Terminal" meta="No clone">
@@ -867,9 +871,13 @@ export function App() {
             onlineWorkerCount={onlineWorkerCount()}
             coordinatorUrl={store.coordinatorUrl()}
             authToken={store.authToken()}
+            mlMetricsHistory={store.mlMetricsHistory()}
             onLaunchDemo={(kind) => void store.launchDemoJob(kind)}
             onOpenEnqueueModal={() => setEnqueueOpen(true)}
             onCancelJob={(jobId) => void store.cancelJob(jobId)}
+            onPruneCompletedJobs={() => store.pruneCompletedJobs()}
+            onCancelTask={(taskId, jobId) => store.cancelTask(taskId, jobId)}
+            onRetryTask={(taskId, jobId) => store.retryTask(taskId, jobId)}
             onFetchJobResults={store.fetchJobResults}
           />
         </div>

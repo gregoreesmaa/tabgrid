@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal, createUniqueId } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId } from 'solid-js';
 import type { DeviceCapabilities, WorkerRecord } from '@tabgrid/protocol';
 import {
   deduplicateFleetWorkers,
@@ -21,11 +21,17 @@ export interface FleetPanelProps {
   authToken?: string;
   onRemoveOfflineWorker?: (workerId: string) => void | Promise<unknown>;
   onPruneOfflineWorkers?: () => void | Promise<unknown>;
+  onDrainWorker?: (workerId: string, whenIdle?: boolean) => void | Promise<unknown>;
+  onHardReloadWorker?: (workerId: string) => void | Promise<unknown>;
 }
 
 const STORAGE_KEY_AUTH_TOKEN = 'tabgrid.authToken';
 
-function readStandaloneAuthToken(): string {
+function readStandaloneAuthToken(explicitToken?: string): string {
+  const trimmed = explicitToken?.trim() ?? '';
+  if (trimmed.length > 0) {
+    return trimmed;
+  }
   try {
     return typeof window !== 'undefined'
       ? (window.sessionStorage.getItem(STORAGE_KEY_AUTH_TOKEN) ?? '').trim()
@@ -35,9 +41,13 @@ function readStandaloneAuthToken(): string {
   }
 }
 
-function buildStandaloneHeaders(): HeadersInit | undefined {
-  const token = readStandaloneAuthToken();
+function buildStandaloneHeaders(explicitToken?: string): HeadersInit | undefined {
+  const token = readStandaloneAuthToken(explicitToken);
   return token ? { Authorization: `Bearer ${token}` } : undefined;
+}
+
+function normalizeCoordinatorUrl(raw?: string): string {
+  return (raw ?? '').trim().replace(/\/+$/, '');
 }
 
 function workerBadgeClass(status: WorkerRecord['status']): string {
@@ -46,6 +56,8 @@ function workerBadgeClass(status: WorkerRecord['status']): string {
       return 'border-emerald-500/25 bg-emerald-500/[0.08] text-emerald-300 light:text-emerald-700';
     case 'busy':
       return 'border-indigo-500/25 bg-indigo-500/[0.08] text-indigo-300 light:text-indigo-700';
+    case 'draining':
+      return 'border-amber-500/25 bg-amber-500/[0.08] text-amber-300 light:text-amber-700';
     case 'reconnecting':
       return 'border-amber-500/25 bg-amber-500/[0.08] text-amber-300 light:text-amber-700';
     case 'offline':
@@ -60,6 +72,8 @@ function workerDotColor(status: WorkerRecord['status']): string {
       return '#10b981';
     case 'busy':
       return '#6366f1';
+    case 'draining':
+      return '#f59e0b';
     case 'reconnecting':
       return '#fbbf24';
     case 'offline':
@@ -304,8 +318,11 @@ export function FleetPanel(props: FleetPanelProps) {
   const [offlineOpen, setOfflineOpen] = createSignal<boolean>(false);
   const [dismissedOfflineIds, setDismissedOfflineIds] = createSignal<ReadonlySet<string>>(new Set());
   const [removingIds, setRemovingIds] = createSignal<ReadonlySet<string>>(new Set());
+  const [drainingIds, setDrainingIds] = createSignal<ReadonlySet<string>>(new Set());
+  const [reloadingIds, setReloadingIds] = createSignal<ReadonlySet<string>>(new Set());
   const [pruningOffline, setPruningOffline] = createSignal<boolean>(false);
   const [offlineNote, setOfflineNote] = createSignal<string | null>(null);
+  const [actionNote, setActionNote] = createSignal<string | null>(null);
 
   const uniquePrefix = createUniqueId();
   const radarPanelId = `${uniquePrefix}-fleet-radar`;
@@ -315,6 +332,16 @@ export function FleetPanel(props: FleetPanelProps) {
   const activeWorkers = createMemo(() =>
     deduplicatedWorkers().filter((worker) => worker.status !== 'offline')
   );
+
+  createEffect(() => {
+    const target = inspectedTarget();
+    if (!target || target.kind !== 'worker') {
+      return;
+    }
+    if (!activeWorkers().some((worker) => worker.id === target.workerId)) {
+      setInspectedTarget(null);
+    }
+  });
   const offlineWorkers = createMemo(() => {
     const dismissed = dismissedOfflineIds();
     return deduplicatedWorkers().filter(
@@ -439,9 +466,10 @@ export function FleetPanel(props: FleetPanelProps) {
         await props.onRemoveOfflineWorker(workerId);
         return;
       }
-      const res = await fetch(`/api/workers/${encodeURIComponent(workerId)}`, {
+      const baseUrl = normalizeCoordinatorUrl(props.coordinatorUrl);
+      const res = await fetch(`${baseUrl}/api/workers/${encodeURIComponent(workerId)}`, {
         method: 'DELETE',
-        headers: buildStandaloneHeaders()
+        headers: buildStandaloneHeaders(props.authToken)
       });
       if (res.ok) {
         setDismissedOfflineIds((prev) => {
@@ -477,9 +505,15 @@ export function FleetPanel(props: FleetPanelProps) {
         return;
       }
       const currentOfflineIds = offlineWorkers().map((worker) => worker.id);
-      const res = await fetch('/api/workers/prune', {
+      const baseUrl = normalizeCoordinatorUrl(props.coordinatorUrl);
+      const token = readStandaloneAuthToken(props.authToken);
+      const headers: HeadersInit = token
+        ? { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+        : { 'Content-Type': 'application/json' };
+      const res = await fetch(`${baseUrl}/api/workers/prune`, {
         method: 'POST',
-        headers: buildStandaloneHeaders()
+        headers,
+        body: JSON.stringify({})
       });
       if (res.ok) {
         setDismissedOfflineIds((prev) => {
@@ -501,6 +535,128 @@ export function FleetPanel(props: FleetPanelProps) {
     }
   }
 
+  async function readResponseErrorMessage(res: Response, fallback: string): Promise<string> {
+    try {
+      const body = (await res.json()) as { error?: unknown };
+      if (typeof body?.error === 'string' && body.error.trim().length > 0) {
+        return body.error.trim();
+      }
+    } catch {
+      // Use fallback message.
+    }
+    return fallback;
+  }
+
+  async function handleDrainWorker(workerId: string): Promise<void> {
+    if (drainingIds().has(workerId)) {
+      return;
+    }
+    setActionNote(null);
+    setDrainingIds((prev) => {
+      const next = new Set(prev);
+      next.add(workerId);
+      return next;
+    });
+    try {
+      if (props.onDrainWorker) {
+        const res = await props.onDrainWorker(workerId, true);
+        if (res === false) {
+          setActionNote(`Failed to drain worker ${workerId.slice(0, 12)}.`);
+        }
+        return;
+      }
+      const baseUrl = normalizeCoordinatorUrl(props.coordinatorUrl);
+      const token = readStandaloneAuthToken(props.authToken);
+      const headers: HeadersInit = token
+        ? { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+        : { 'Content-Type': 'application/json' };
+      let res = await fetch(`${baseUrl}/api/workers/${encodeURIComponent(workerId)}/drain`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ whenIdle: true })
+      });
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        res = await fetch(`${baseUrl}/api/workers/reload`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ workerId, whenIdle: true })
+        });
+      }
+      if (!res.ok) {
+        setActionNote(
+          await readResponseErrorMessage(res, `Could not drain worker (HTTP ${res.status}).`)
+        );
+      }
+    } catch (error) {
+      setActionNote(
+        error instanceof Error && error.message
+          ? error.message
+          : 'Could not reach coordinator to drain worker.'
+      );
+    } finally {
+      setDrainingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(workerId);
+        return next;
+      });
+    }
+  }
+
+  async function handleHardReloadWorker(workerId: string): Promise<void> {
+    if (reloadingIds().has(workerId)) {
+      return;
+    }
+    setActionNote(null);
+    setReloadingIds((prev) => {
+      const next = new Set(prev);
+      next.add(workerId);
+      return next;
+    });
+    try {
+      if (props.onHardReloadWorker) {
+        const res = await props.onHardReloadWorker(workerId);
+        if (res === false) {
+          setActionNote(`Failed to hard reload worker ${workerId.slice(0, 12)}.`);
+        }
+        return;
+      }
+      const baseUrl = normalizeCoordinatorUrl(props.coordinatorUrl);
+      const token = readStandaloneAuthToken(props.authToken);
+      const headers: HeadersInit = token
+        ? { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+        : { 'Content-Type': 'application/json' };
+      const res = await fetch(`${baseUrl}/api/workers/reload`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          workerId,
+          mode: 'hard',
+          reason: 'operator-hard-reload'
+        })
+      });
+      if (!res.ok) {
+        setActionNote(
+          await readResponseErrorMessage(
+            res,
+            `Could not hard reload worker (HTTP ${res.status}).`
+          )
+        );
+      }
+    } catch (error) {
+      setActionNote(
+        error instanceof Error && error.message
+          ? error.message
+          : 'Could not reach coordinator to hard reload worker.'
+      );
+    } finally {
+      setReloadingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(workerId);
+        return next;
+      });
+    }
+  }
+
   return (
     <section
       class="flex flex-col gap-5 rounded-2xl border border-border bg-surface/95 p-5 shadow-[var(--tg-shadow-panel)] animate-[var(--animate-panel-in)] sm:p-6"
@@ -517,6 +673,17 @@ export function FleetPanel(props: FleetPanelProps) {
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
+          <Show when={offlineWorkers().length > 0}>
+            <button
+              type="button"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-[11px] font-medium text-muted transition-colors duration-200 hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={pruningOffline()}
+              data-testid="fleet-header-prune-btn"
+              onClick={() => void handlePruneOfflineWorkers()}
+            >
+              {pruningOffline() ? 'Pruning...' : `Prune Offline (${offlineWorkers().length})`}
+            </button>
+          </Show>
           <button
             type="button"
             class={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors duration-200 ${
@@ -565,6 +732,18 @@ export function FleetPanel(props: FleetPanelProps) {
           </span>
         </div>
       </header>
+
+      <Show when={actionNote()}>
+        {(note) => (
+          <div
+            role="alert"
+            data-testid="fleet-action-note"
+            class="rounded-xl border border-err/25 bg-err/[0.08] px-3.5 py-2 text-xs text-err"
+          >
+            {note()}
+          </div>
+        )}
+      </Show>
 
       <div class="fleet-summary grid grid-cols-2 sm:grid-cols-3 gap-px overflow-hidden rounded-xl border border-border bg-border lg:flex lg:flex-nowrap lg:gap-0 lg:divide-x lg:divide-border lg:bg-subtle/40">
         <div class="flex min-w-0 flex-1 items-baseline justify-between gap-2 bg-surface/95 px-3.5 py-2.5 lg:bg-transparent">
@@ -771,6 +950,8 @@ export function FleetPanel(props: FleetPanelProps) {
                           <td class="col-start-2 row-start-1 justify-self-end md:table-cell md:px-4 md:py-3.5 md:align-top">
                             <span
                               class={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize whitespace-nowrap transition-colors duration-300 ${workerBadgeClass(worker().status)}`}
+                              data-testid="worker-status-pill"
+                              data-status={worker().status}
                             >
                               <span
                                 class="h-1.5 w-1.5 rounded-full transition-colors duration-300"
@@ -938,27 +1119,59 @@ export function FleetPanel(props: FleetPanelProps) {
                                 </div>
                               </Show>
                               <Show when={worker().status !== 'offline'}>
-                                <button
-                                  type="button"
-                                  class="cursor-pointer rounded-md border border-border bg-surface px-2 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink"
-                                  data-testid="inspect-worker-btn"
-                                  aria-label={`Inspect live telemetry for ${worker().name || workerId}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const current = inspectedTarget();
-                                    if (current?.kind === 'worker' && current.workerId === workerId) {
-                                      setInspectedTarget(null);
-                                    } else {
-                                      setInspectedTarget({
-                                        kind: 'worker',
-                                        workerId,
-                                        workerName: worker().name || workerId
-                                      });
+                                <div class="flex flex-wrap items-center gap-1">
+                                  <button
+                                    type="button"
+                                    class="cursor-pointer rounded-md border border-border bg-surface px-2 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink"
+                                    data-testid="inspect-worker-btn"
+                                    aria-label={`Inspect live telemetry for ${worker().name || workerId}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const current = inspectedTarget();
+                                      if (current?.kind === 'worker' && current.workerId === workerId) {
+                                        setInspectedTarget(null);
+                                      } else {
+                                        setInspectedTarget({
+                                          kind: 'worker',
+                                          workerId,
+                                          workerName: worker().name || workerId
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    Inspect
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="cursor-pointer rounded-md border border-border bg-surface px-2 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                                    data-testid="drain-worker-btn"
+                                    aria-label={`Drain worker ${worker().name || workerId}`}
+                                    disabled={
+                                      worker().status === 'draining' || drainingIds().has(workerId)
                                     }
-                                  }}
-                                >
-                                  Inspect
-                                </button>
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDrainWorker(workerId);
+                                    }}
+                                  >
+                                    {worker().status === 'draining' || drainingIds().has(workerId)
+                                      ? 'Draining'
+                                      : 'Drain'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="cursor-pointer rounded-md border border-border bg-surface px-2 py-0.5 text-[10.5px] font-medium text-warn/90 transition-colors hover:border-warn/30 hover:bg-warn/[0.08] hover:text-warn disabled:cursor-not-allowed disabled:opacity-50"
+                                    data-testid="hard-reload-worker-btn"
+                                    aria-label={`Hard reload worker ${worker().name || workerId}`}
+                                    disabled={reloadingIds().has(workerId)}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleHardReloadWorker(workerId);
+                                    }}
+                                  >
+                                    {reloadingIds().has(workerId) ? 'Reloading...' : 'Hard Reload'}
+                                  </button>
+                                </div>
                               </Show>
                             </div>
                           </td>
@@ -1018,6 +1231,12 @@ export function FleetPanel(props: FleetPanelProps) {
               </button>
             </Show>
           </div>
+
+          <Show when={offlineNote() && !offlineOpen()}>
+            <p role="status" class="text-[11px] text-amber-300 light:text-amber-700">
+              {offlineNote()}
+            </p>
+          </Show>
 
           <Show when={offlineOpen()}>
             <div

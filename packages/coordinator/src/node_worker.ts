@@ -1,5 +1,5 @@
-import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -7,7 +7,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import {
+  isGpuTask,
   TABGRID_RESTART_EXIT_CODE,
+  type AssetRef,
   type CommandOutputFileHash,
   type CommandProvenance,
   type DeviceCapabilities,
@@ -125,6 +127,32 @@ export interface PythonMlStackInfo {
   hasMlx: boolean;
 }
 
+export interface DetectedPythonMlEnvironment {
+  executable: string;
+  version?: string;
+  torch: string | boolean;
+  mps: boolean;
+  cuda: boolean;
+  mlx: string | boolean;
+  onnxruntime: string | boolean;
+  frameworks: MlFramework[];
+  hasMlx: boolean;
+  capability: NonNullable<DeviceCapabilities['python']>;
+}
+
+export interface DetectPythonMlEnvironmentOptions {
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  pathExistsFn?: (filePath: string) => boolean;
+  execFileFn?: (
+    file: string,
+    args: string[],
+    options: { timeout?: number; windowsHide?: boolean },
+    callback: (err: Error | null, stdout: string, stderr: string) => void
+  ) => void;
+  timeoutMs?: number;
+}
+
 export interface BenchmarkNodeCpuOptions {
   threads?: number;
   benchmarkMs?: number;
@@ -145,6 +173,7 @@ export interface ProbeNodeCapabilitiesOptions {
   probeNvidiaGpu?: () => Promise<NvidiaGpuInfo | null>;
   probeAppleSiliconGpu?: () => Promise<AppleSiliconGpuInfo | null>;
   probePythonMlStack?: () => Promise<PythonMlStackInfo | null>;
+  detectPythonMlEnvironment?: () => Promise<DetectedPythonMlEnvironment | null>;
   benchmarkCpuMultiCore?: (opts?: BenchmarkNodeCpuOptions) => Promise<number>;
   benchmarkNativeGpu?: (backend: 'cuda' | 'mps' | 'mlx') => Promise<number>;
   gpuBenchmarkCachePath?: string | null;
@@ -346,7 +375,8 @@ const VALID_PYTHON_ML_FRAMEWORKS: ReadonlySet<string> = new Set<MlFramework>([
   'pytorch',
   'pytorch-cuda',
   'pytorch-mps',
-  'mlx'
+  'mlx',
+  'onnxruntime'
 ]);
 
 /**
@@ -398,11 +428,245 @@ const PYTHON_ML_PROBE_SCRIPT = [
   'print(json.dumps(out))'
 ].join('\n');
 
+const PYTHON_ENV_PROBE_SCRIPT = [
+  'import importlib.util, json, platform, sys',
+  'out = {',
+  "  'executable': sys.executable or '',",
+  "  'version': platform.python_version(),",
+  "  'torch': False,",
+  "  'mps': False,",
+  "  'cuda': False,",
+  "  'mlx': False,",
+  "  'onnxruntime': False",
+  '}',
+  "if importlib.util.find_spec('torch') is not None:",
+  '  try:',
+  '    import torch',
+  "    out['torch'] = getattr(torch, '__version__', True) or True",
+  "    out['cuda'] = bool(getattr(torch, 'cuda', None) and torch.cuda.is_available())",
+  "    mps = getattr(getattr(torch, 'backends', None), 'mps', None)",
+  "    out['mps'] = bool(mps and mps.is_available())",
+  '  except Exception:',
+  "    out['torch'] = True",
+  "if importlib.util.find_spec('mlx') is not None:",
+  '  try:',
+  '    import mlx',
+  "    out['mlx'] = getattr(mlx, '__version__', True) or True",
+  '  except Exception:',
+  "    out['mlx'] = True",
+  "if importlib.util.find_spec('onnxruntime') is not None:",
+  '  try:',
+  '    import onnxruntime as ort',
+  "    out['onnxruntime'] = getattr(ort, '__version__', True) or True",
+  '  except Exception:',
+  "    out['onnxruntime'] = True",
+  'print(json.dumps(out))'
+].join('\n');
+
+function normalizePythonPkgValue(raw: unknown): string | boolean {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : false;
+  }
+  return Boolean(raw);
+}
+
+/**
+ * Parses JSON output from `PYTHON_ENV_PROBE_SCRIPT` into a validated
+ * `DetectedPythonMlEnvironment` structure. Returns null on malformed output.
+ */
+export function parsePythonEnvProbeOutput(
+  output: string,
+  fallbackExecutable: string
+): DetectedPythonMlEnvironment | null {
+  const trimmed = output.trim();
+  if (!trimmed) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const rec = parsed as Record<string, unknown>;
+  const executable =
+    typeof rec.executable === 'string' && rec.executable.trim().length > 0
+      ? rec.executable.trim()
+      : fallbackExecutable;
+  const version =
+    typeof rec.version === 'string' && rec.version.trim().length > 0
+      ? rec.version.trim()
+      : undefined;
+  const torch = normalizePythonPkgValue(rec.torch);
+  const mps = Boolean(rec.mps);
+  const cuda = Boolean(rec.cuda);
+  const mlx = normalizePythonPkgValue(rec.mlx);
+  const onnxruntime = normalizePythonPkgValue(rec.onnxruntime);
+
+  const frameworks: MlFramework[] = [];
+  if (torch) {
+    frameworks.push('pytorch');
+    if (cuda) {
+      frameworks.push('pytorch-cuda');
+    }
+    if (mps) {
+      frameworks.push('pytorch-mps');
+    }
+  }
+  if (mlx) {
+    frameworks.push('mlx');
+  }
+  if (onnxruntime) {
+    frameworks.push('onnxruntime');
+  }
+
+  return {
+    executable,
+    ...(version !== undefined ? { version } : {}),
+    torch,
+    mps,
+    cuda,
+    mlx,
+    onnxruntime,
+    frameworks,
+    hasMlx: Boolean(mlx),
+    capability: {
+      path: executable,
+      ...(version !== undefined ? { version } : {}),
+      packages: {
+        torch,
+        mps,
+        cuda,
+        mlx,
+        onnxruntime
+      }
+    }
+  };
+}
+
+/**
+ * Discovers a Python ML runtime in priority order:
+ * `env.TABGRID_PYTHON`, `~/.tabgrid-venv/bin/python`,
+ * `~/.tabgrid-venv/Scripts/python.exe`, `python3`, `python`.
+ * Runs a single fast (< 5s) JSON probe script and gracefully falls back on
+ * error or timeout without ever throwing.
+ */
+export async function detectPythonMlEnvironment(
+  opts: DetectPythonMlEnvironmentOptions = {}
+): Promise<DetectedPythonMlEnvironment | null> {
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? os.homedir();
+  const totalBudgetMs =
+    opts.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? Math.min(4_900, Math.floor(opts.timeoutMs))
+      : 4_500;
+  const deadline = Date.now() + totalBudgetMs;
+  const pathExists =
+    opts.pathExistsFn ?? (opts.execFileFn ? () => true : fs.existsSync);
+  const execFn =
+    opts.execFileFn ??
+    ((
+      file: string,
+      args: string[],
+      execOpts: { timeout?: number; windowsHide?: boolean },
+      cb: (err: Error | null, stdout: string, stderr: string) => void
+    ) => {
+      execFile(file, args, execOpts, cb);
+    });
+
+  const rawCandidates = [
+    env.TABGRID_PYTHON?.trim(),
+    path.join(homeDir, '.tabgrid-venv', 'bin', 'python'),
+    path.join(homeDir, '.tabgrid-venv', 'Scripts', 'python.exe'),
+    'python3',
+    'python'
+  ];
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const c of rawCandidates) {
+    if (c && c.length > 0 && !seen.has(c)) {
+      seen.add(c);
+      candidates.push(c);
+    }
+  }
+
+  for (const bin of candidates) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      break;
+    }
+    const isFilesystemPath =
+      path.isAbsolute(bin) || bin.includes('/') || bin.includes('\\');
+    if (isFilesystemPath && !pathExists(bin)) {
+      continue;
+    }
+    const perCandidateTimeoutMs = Math.max(1, remainingMs);
+
+    const out = await new Promise<string | null>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      }, perCandidateTimeoutMs + 50);
+      timer.unref?.();
+
+      try {
+        execFn(
+          bin,
+          ['-c', PYTHON_ENV_PROBE_SCRIPT],
+          { timeout: perCandidateTimeoutMs, windowsHide: true },
+          (err, stdout) => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            if (err || typeof stdout !== 'string') {
+              resolve(null);
+              return;
+            }
+            resolve(stdout);
+          }
+        );
+      } catch {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(null);
+        }
+      }
+    });
+
+    if (out !== null) {
+      const parsed = parsePythonEnvProbeOutput(out, bin);
+      if (parsed) {
+        return parsed;
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Fast non-blocking probe for Python ML frameworks (`torch` / `mlx`).
- * Never throws or blocks longer than ~2s if Python is unavailable.
+ * Never throws or blocks longer than ~4.5s if Python is unavailable.
  */
 export async function probePythonMlStack(): Promise<PythonMlStackInfo> {
+  const detected = await detectPythonMlEnvironment();
+  if (detected) {
+    return {
+      frameworks: detected.frameworks,
+      hasMlx: detected.hasMlx
+    };
+  }
   const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
   for (const bin of candidates) {
     const out = await execFileStdout(bin, ['-c', PYTHON_ML_PROBE_SCRIPT], 2_000);
@@ -589,6 +853,214 @@ export function resetHostBatteryCache(): void {
   hostBatteryInFlight = null;
 }
 
+const DEFAULT_GPU_TELEMETRY_INTERVAL_MS = 15_000;
+
+export interface PeriodicGpuTelemetryCacheState {
+  lastSampledAt: number | null;
+  lastValue: LiveGpuVitals | undefined;
+  inFlight: Promise<LiveGpuVitals | undefined> | null;
+}
+
+export function createPeriodicGpuTelemetryCache(): PeriodicGpuTelemetryCacheState {
+  return {
+    lastSampledAt: null,
+    lastValue: undefined,
+    inFlight: null
+  };
+}
+
+let defaultPeriodicGpuCache: PeriodicGpuTelemetryCacheState =
+  createPeriodicGpuTelemetryCache();
+
+export function resetPeriodicGpuTelemetryCache(): void {
+  defaultPeriodicGpuCache = createPeriodicGpuTelemetryCache();
+}
+
+export interface SamplePeriodicGpuTelemetryOptions {
+  capabilities?: Pick<
+    DeviceCapabilities,
+    'nativeGpuBackends' | 'gpuVendor' | 'gpuRenderer' | 'unifiedMemoryMb' | 'tags'
+  > | null;
+  platform?: string;
+  arch?: string;
+  now?: () => number;
+  minIntervalMs?: number;
+  execNvidiaSmiFn?: () => Promise<string | null>;
+  readMemoryFn?: () => { freeBytes: number; totalBytes: number };
+  probeMacOsMemoryPressureFn?: () => Promise<string | undefined>;
+  forceRefresh?: boolean;
+  cacheState?: PeriodicGpuTelemetryCacheState;
+}
+
+/**
+ * Parses 3-column `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits`
+ * CSV output into `LiveGpuVitals`. Returns undefined on empty or malformed output.
+ */
+export function parseNvidiaSmiTelemetryOutput(
+  output: string,
+  gpuName?: string
+): LiveGpuVitals | undefined {
+  const firstLine = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) {
+    return undefined;
+  }
+  const parts = firstLine.split(',').map((part) => part.trim());
+  if (parts.length < 3) {
+    return undefined;
+  }
+  const rawUtil = parseOptionalMetric(parts[0]);
+  const vramUsedMb = parseOptionalMetric(parts[1]);
+  const vramTotalMb = parseOptionalMetric(parts[2]);
+  if (rawUtil === undefined && vramUsedMb === undefined && vramTotalMb === undefined) {
+    return undefined;
+  }
+  const gpuUtilPct =
+    rawUtil !== undefined ? Math.max(0, Math.min(100, rawUtil)) : undefined;
+  const trimmedName = gpuName?.trim();
+  return {
+    backend: 'cuda',
+    ...(trimmedName ? { name: trimmedName } : {}),
+    ...(gpuUtilPct !== undefined ? { gpuUtilPct } : {}),
+    ...(vramUsedMb !== undefined ? { vramUsedMb } : {}),
+    ...(vramTotalMb !== undefined ? { vramTotalMb } : {})
+  };
+}
+
+/**
+ * Lightweight, throttled (>= 15s cache) non-blocking GPU and unified-memory
+ * probe for periodic worker heartbeats. Never throws or blocks heartbeat delivery.
+ */
+export async function samplePeriodicGpuTelemetry(
+  opts: SamplePeriodicGpuTelemetryOptions = {}
+): Promise<LiveGpuVitals | undefined> {
+  const cache = opts.cacheState ?? defaultPeriodicGpuCache;
+  const nowFn = opts.now ?? Date.now;
+  const now = nowFn();
+  const minIntervalMs =
+    opts.minIntervalMs !== undefined && Number.isFinite(opts.minIntervalMs)
+      ? Math.max(0, opts.minIntervalMs)
+      : DEFAULT_GPU_TELEMETRY_INTERVAL_MS;
+
+  if (
+    !opts.forceRefresh &&
+    cache.lastSampledAt !== null &&
+    now - cache.lastSampledAt < minIntervalMs
+  ) {
+    return cache.lastValue ? { ...cache.lastValue } : undefined;
+  }
+
+  if (!opts.forceRefresh && cache.inFlight) {
+    const val = await cache.inFlight;
+    return val ? { ...val } : undefined;
+  }
+
+  const runProbe = async (): Promise<LiveGpuVitals | undefined> => {
+    const caps = opts.capabilities ?? undefined;
+    const platform = opts.platform ?? os.platform();
+    const arch = opts.arch ?? os.arch();
+    const hasCuda = nodeHasCudaCapabilities(caps);
+
+    if (hasCuda) {
+      try {
+        const execNvidia =
+          opts.execNvidiaSmiFn ??
+          (() =>
+            execFileStdout(
+              'nvidia-smi',
+              [
+                '--query-gpu=utilization.gpu,memory.used,memory.total',
+                '--format=csv,noheader,nounits'
+              ],
+              1_500
+            ));
+        const raw = await execNvidia();
+        if (raw) {
+          return parseNvidiaSmiTelemetryOutput(raw, caps?.gpuRenderer);
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    }
+
+    if (platform === 'darwin' && arch === 'arm64') {
+      try {
+        const mem = opts.readMemoryFn
+          ? opts.readMemoryFn()
+          : { freeBytes: os.freemem(), totalBytes: os.totalmem() };
+        if (
+          !Number.isFinite(mem.totalBytes) ||
+          mem.totalBytes <= 0 ||
+          !Number.isFinite(mem.freeBytes) ||
+          mem.freeBytes < 0
+        ) {
+          return undefined;
+        }
+        const totalMb = Math.round(mem.totalBytes / (1024 * 1024));
+        let freeMb = Math.round(mem.freeBytes / (1024 * 1024));
+        let freePct = Math.round((mem.freeBytes / mem.totalBytes) * 100);
+        let macPressure: string | undefined;
+        if (opts.probeMacOsMemoryPressureFn || !opts.readMemoryFn) {
+          const probePressure =
+            opts.probeMacOsMemoryPressureFn ?? (() => probeMacOsMemoryPressure(platform));
+          macPressure = await probePressure().catch(() => undefined);
+          if (macPressure && !opts.readMemoryFn) {
+            const pctMatch = /(\d{1,3})%\s*free/i.exec(macPressure);
+            if (pctMatch) {
+              const parsedPct = Number.parseInt(pctMatch[1]!, 10);
+              if (Number.isFinite(parsedPct) && parsedPct >= 0 && parsedPct <= 100) {
+                freePct = parsedPct;
+                freeMb = Math.round((totalMb * freePct) / 100);
+              }
+            }
+          }
+        }
+        const usedMb = Math.max(0, totalMb - freeMb);
+        const level = freePct < 15 ? 'critical' : freePct < 35 ? 'warn' : 'normal';
+        const backends = new Set(
+          (caps?.nativeGpuBackends ?? []).map((b) => String(b).toLowerCase())
+        );
+        const backend = backends.has('mlx')
+          ? 'mlx'
+          : backends.has('mps')
+            ? 'mps'
+            : 'metal';
+        return {
+          backend,
+          name: caps?.gpuRenderer || 'Apple Silicon GPU',
+          unifiedMemoryMb: caps?.unifiedMemoryMb ?? totalMb,
+          vramTotalMb: totalMb,
+          vramUsedMb: usedMb,
+          memoryPressure: macPressure ?? `${level} (${freePct}% free)`
+        };
+      } catch {
+        return undefined;
+      }
+    }
+
+    return undefined;
+  };
+
+  let promise!: Promise<LiveGpuVitals | undefined>;
+  promise = runProbe()
+    .catch(() => undefined)
+    .then((value) => {
+      if (cache.inFlight === promise) {
+        cache.lastSampledAt = nowFn();
+        cache.lastValue = value ? { ...value } : undefined;
+        cache.inFlight = null;
+      }
+      return value;
+    });
+
+  cache.inFlight = promise;
+  const result = await promise;
+  return result ? { ...result } : undefined;
+}
+
 export interface TerminalWorkerOptions {
   url: string;
   authToken?: string;
@@ -609,6 +1081,10 @@ export interface TerminalWorkerOptions {
   signal?: AbortSignal;
   stdout?: (s: string) => void;
   workerId?: string;
+  /** Disable persistent workerId storage and generate a fresh UUID for this run. */
+  ephemeralId?: boolean;
+  /** Optional directory override for persistent workerId files (defaults to `~/.tabgrid`). */
+  workerIdDir?: string;
   heartbeatIntervalMs?: number;
   busyHeartbeatMs?: number;
   maxMissedHeartbeats?: number;
@@ -637,6 +1113,14 @@ export interface TerminalWorkerOptions {
     pid: number,
     command?: string
   ) => Promise<LiveChildProcessVitals | undefined>;
+  /** Optional override for persistent disk asset cache directory (defaults to `~/.tabgrid/cache`). */
+  assetCacheDir?: string;
+  /** Optional override for persistent disk asset cache max bytes (defaults to 2048 MiB). */
+  assetCacheMaxBytes?: number;
+  /** Optional override for periodic heartbeat GPU telemetry sampling in tests. */
+  samplePeriodicGpuTelemetry?: () => Promise<LiveGpuVitals | undefined>;
+  /** Optional override for Python ML environment discovery in tests. */
+  detectPythonMlEnvironment?: () => Promise<DetectedPythonMlEnvironment | null>;
 }
 
 export interface CloudflareAccessCredentials {
@@ -1418,6 +1902,7 @@ const BLOCKED_ENV_OVERRIDES = new Set([
   'DYLD_LIBRARY_PATH',
   'DYLD_FRAMEWORK_PATH',
   'NODE_OPTIONS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
   'PYTHONPATH',
   'PYTHONSTARTUP',
   'PYTHONHOME',
@@ -1983,6 +2468,762 @@ function matchesCommandAllowlist(command: string, allowlist: readonly string[]):
   return false;
 }
 
+const STRIPPED_SECRET_ENV_KEYS = new Set([
+  'TABGRID_AUTH_TOKEN',
+  'TABGRID_TOKEN',
+  'CF_ACCESS_CLIENT_ID',
+  'CF_ACCESS_CLIENT_SECRET',
+  'HF_TOKEN',
+  'HUGGING_FACE_HUB_TOKEN',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'AWS_SECRET_ACCESS_KEY',
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'NODE_OPTIONS'
+]);
+const SECRET_ENV_KEY_PATTERN = /(SECRET|TOKEN|PASSWORD|API_KEY|PRIVATE_KEY)$/i;
+const ALLOWED_RUNTIME_ENV_KEYS = new Set([
+  'PATH',
+  'PATHEXT',
+  'HOME',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'SYSTEMROOT',
+  'SYSTEMDRIVE',
+  'WINDIR',
+  'COMSPEC',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'LANG',
+  'VIRTUAL_ENV',
+  'TABGRID_PYTHON',
+  'OS',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'PROGRAMDATA',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'COMMONPROGRAMFILES',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+  'USER',
+  'USERNAME',
+  'LOGNAME',
+  'SHELL',
+  'TERM',
+  'TZ',
+  'COLORTERM',
+  'FORCE_COLOR',
+  'NO_COLOR',
+  'CI',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'REQUESTS_CA_BUNDLE',
+  'HF_HOME',
+  'TORCH_HOME',
+  'PYTHONUNBUFFERED',
+  'PYTHONIOENCODING',
+  'PYTHONUTF8',
+  'NODE_EXTRA_CA_CERTS',
+  'TABGRID_URL',
+  'LD_LIBRARY_PATH',
+  'DYLD_LIBRARY_PATH',
+  'DYLD_FALLBACK_LIBRARY_PATH'
+]);
+const ALLOWED_RUNTIME_ENV_PREFIXES = [
+  'LC_',
+  'VIRTUAL_ENV_',
+  'CONDA_',
+  'CARGO_',
+  'RUSTUP_',
+  'CUDA_',
+  'PYTORCH_',
+  'OMP_',
+  'MKL_',
+  'NODE_',
+  'MLX_',
+  'UV_',
+  'XDG_'
+];
+
+export interface SanitizeCommandEnvOptions {
+  platform?: string;
+  arch?: string;
+  hasCuda?: boolean;
+  isGpuTask?: boolean;
+}
+
+function hasEnvKeyCaseInsensitive(
+  obj: Record<string, unknown> | undefined,
+  targetUpper: string
+): boolean {
+  if (!obj) {
+    return false;
+  }
+  for (const key of Object.keys(obj)) {
+    if (key.toUpperCase() === targetUpper) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getEnvValueCaseInsensitive(
+  env: NodeJS.ProcessEnv,
+  targetUpper: string
+): string | undefined {
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === targetUpper && value !== undefined) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function deleteEnvKeyCaseInsensitive(env: NodeJS.ProcessEnv, targetUpper: string): void {
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === targetUpper) {
+      delete env[key];
+    }
+  }
+}
+
+/**
+ * Checks whether the current worker capabilities indicate an NVIDIA CUDA GPU.
+ */
+export function nodeHasCudaCapabilities(
+  caps: Pick<DeviceCapabilities, 'nativeGpuBackends' | 'gpuVendor' | 'gpuRenderer' | 'tags'> | undefined
+): boolean {
+  if (!caps) {
+    return false;
+  }
+  if (caps.nativeGpuBackends?.some((b) => String(b).toLowerCase() === 'cuda')) {
+    return true;
+  }
+  if (caps.gpuVendor?.trim().toLowerCase() === 'nvidia') {
+    return true;
+  }
+  if (caps.tags?.some((t) => t.trim().toLowerCase() === 'cuda')) {
+    return true;
+  }
+  return /\bnvidia\b|\bgeforce\b|\brtx\b|\bgtx\b/i.test(caps.gpuRenderer ?? '');
+}
+
+/**
+ * Builds an allowlist-sanitized environment for `CommandExecutor` child processes:
+ * strips inherited secrets (`*_TOKEN`, `*_SECRET`, `*_API_KEY`, `NODE_TLS_REJECT_UNAUTHORIZED`, etc.)
+ * while keeping standard runtime variables, validates and merges explicit `payload.env`,
+ * and injects safe hardware memory/GPU defaults when not overridden by `payload.env`.
+ */
+export function buildSanitizedCommandEnv(
+  processEnv: NodeJS.ProcessEnv = process.env,
+  payloadEnv?: Record<string, unknown>,
+  opts: SanitizeCommandEnvOptions = {}
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+
+  for (const [key, value] of Object.entries(processEnv)) {
+    if (value === undefined || FORBIDDEN_ENV_KEYS.has(key)) {
+      continue;
+    }
+    const upperKey = key.toUpperCase();
+    if (STRIPPED_SECRET_ENV_KEYS.has(upperKey) || SECRET_ENV_KEY_PATTERN.test(key)) {
+      continue;
+    }
+    if (
+      ALLOWED_RUNTIME_ENV_KEYS.has(upperKey) ||
+      ALLOWED_RUNTIME_ENV_PREFIXES.some((prefix) => upperKey.startsWith(prefix))
+    ) {
+      env[key] =
+        upperKey === 'TABGRID_URL' ? sanitizeCoordinatorUrlForEnv(value) : value;
+    }
+  }
+
+  if (payloadEnv !== undefined) {
+    if (typeof payloadEnv !== 'object' || payloadEnv === null || Array.isArray(payloadEnv)) {
+      throw new Error('command payload "env" must be an object of string values');
+    }
+    for (const [k, v] of Object.entries(payloadEnv)) {
+      if (FORBIDDEN_ENV_KEYS.has(k)) {
+        continue;
+      }
+      const upperKey = k.toUpperCase();
+      if (BLOCKED_ENV_OVERRIDES.has(upperKey)) {
+        throw new Error(`command payload env.${k} is blocked for security reasons`);
+      }
+      if (typeof v !== 'string') {
+        throw new Error(`command payload env.${k} must be a string`);
+      }
+      deleteEnvKeyCaseInsensitive(env, upperKey);
+      env[k] = v;
+    }
+  }
+
+  const platform = opts.platform ?? process.platform;
+  const arch = opts.arch ?? process.arch;
+  if (platform === 'darwin' && arch === 'arm64') {
+    const hasPayloadHigh = hasEnvKeyCaseInsensitive(
+      payloadEnv,
+      'PYTORCH_MPS_HIGH_WATERMARK_RATIO'
+    );
+    const hasPayloadLow = hasEnvKeyCaseInsensitive(
+      payloadEnv,
+      'PYTORCH_MPS_LOW_WATERMARK_RATIO'
+    );
+    if (!hasPayloadHigh) {
+      deleteEnvKeyCaseInsensitive(env, 'PYTORCH_MPS_HIGH_WATERMARK_RATIO');
+      env.PYTORCH_MPS_HIGH_WATERMARK_RATIO = '0.6';
+      if (!hasPayloadLow) {
+        deleteEnvKeyCaseInsensitive(env, 'PYTORCH_MPS_LOW_WATERMARK_RATIO');
+        env.PYTORCH_MPS_LOW_WATERMARK_RATIO = '0.4';
+      }
+    } else if (!hasPayloadLow) {
+      deleteEnvKeyCaseInsensitive(env, 'PYTORCH_MPS_LOW_WATERMARK_RATIO');
+      const explicitHighRaw = getEnvValueCaseInsensitive(
+        env,
+        'PYTORCH_MPS_HIGH_WATERMARK_RATIO'
+      );
+      const parsedHigh =
+        explicitHighRaw !== undefined ? Number.parseFloat(explicitHighRaw) : Number.NaN;
+      if (Number.isFinite(parsedHigh) && parsedHigh > 0) {
+        if (parsedHigh > 0.4) {
+          env.PYTORCH_MPS_LOW_WATERMARK_RATIO = '0.4';
+        } else {
+          const clampedLow = Math.round(parsedHigh * 0.5 * 1000) / 1000;
+          if (clampedLow > 0 && clampedLow < parsedHigh) {
+            env.PYTORCH_MPS_LOW_WATERMARK_RATIO = String(clampedLow);
+          }
+        }
+      }
+    }
+  }
+
+  if (opts.hasCuda === true && opts.isGpuTask === false) {
+    if (!hasEnvKeyCaseInsensitive(payloadEnv, 'CUDA_VISIBLE_DEVICES')) {
+      deleteEnvKeyCaseInsensitive(env, 'CUDA_VISIBLE_DEVICES');
+      env.CUDA_VISIBLE_DEVICES = '';
+    }
+  }
+
+  return env;
+}
+
+export interface TerminateProcessTreeTarget {
+  pid?: number;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+export interface TerminateProcessTreeOptions {
+  platform?: string;
+  sigkillGraceMs?: number;
+  killProcess?: (pid: number, signal?: NodeJS.Signals | number) => void;
+  execTaskkill?: (pid: number, cb: (err: Error | null) => void) => void;
+}
+
+/**
+ * Terminates a child process and its descendant process tree cleanly:
+ * on POSIX kills the detached process group (`-pid`) with SIGTERM then SIGKILL;
+ * on Windows runs `taskkill /PID <pid> /T /F` (with `child.kill` fallback).
+ */
+export function terminateProcessTree(
+  child: TerminateProcessTreeTarget,
+  opts: TerminateProcessTreeOptions = {}
+): ReturnType<typeof setTimeout> | undefined {
+  const platform = opts.platform ?? process.platform;
+  const sigkillGraceMs = opts.sigkillGraceMs ?? DEFAULT_SIGKILL_GRACE_MS;
+  const killProcess = opts.killProcess ?? ((pid, sig) => process.kill(pid, sig));
+  const execTaskkill =
+    opts.execTaskkill ??
+    ((pid, cb) => {
+      execFile(
+        'taskkill',
+        ['/PID', String(pid), '/T', '/F'],
+        { windowsHide: true, timeout: 5_000 },
+        (err) => cb(err)
+      );
+    });
+  const pid = typeof child.pid === 'number' && child.pid > 0 ? child.pid : undefined;
+
+  if (platform === 'win32') {
+    let taskkillSucceeded = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (pid !== undefined) {
+      execTaskkill(pid, (err) => {
+        if (!err) {
+          taskkillSucceeded = true;
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+          return;
+        }
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Process may have already exited.
+        }
+      });
+    } else {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Process may have already exited.
+      }
+    }
+    if (taskkillSucceeded) {
+      return undefined;
+    }
+    timer = setTimeout(() => {
+      if (taskkillSucceeded) {
+        return;
+      }
+      if (pid !== undefined) {
+        execTaskkill(pid, () => {});
+      }
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore SIGKILL error if already dead.
+      }
+    }, sigkillGraceMs);
+    timer.unref?.();
+    return timer;
+  }
+
+  const sendPosixSignal = (signal: NodeJS.Signals): void => {
+    if (pid !== undefined) {
+      try {
+        killProcess(-pid, signal);
+        return;
+      } catch {
+        // Fallback to direct child signal if process group signal fails.
+      }
+    }
+    try {
+      child.kill(signal);
+    } catch {
+      // Process may have already exited.
+    }
+  };
+
+  sendPosixSignal('SIGTERM');
+  const timer = setTimeout(() => {
+    sendPosixSignal('SIGKILL');
+  }, sigkillGraceMs);
+  timer.unref?.();
+  return timer;
+}
+
+const DEFAULT_ASSET_CACHE_MAX_MB = 2048;
+const DEFAULT_MAX_STRUCTURED_RESULT_BYTES = 2 * 1024 * 1024;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const SHA256_HEX_64_RE = /^[a-f0-9]{64}$/i;
+const INLINE_EXEC_FLAGS = new Set(['-c', '-e', '-m', '--eval', '-p', '--print']);
+const EXPLICIT_SCRIPT_EXT_RE = /\.(py|mjs|cjs|js|ts|mts|cts|sh|bash|zsh|ps1|rb|pl|lua|r)$/i;
+
+/**
+ * Validates a cache or materialized asset filename, rejecting empty values,
+ * control characters, directory separators, and `..` path traversal.
+ */
+export function validateCacheFilename(filename: string): string {
+  if (typeof filename !== 'string') {
+    throw new Error('Asset filename must be a string');
+  }
+  const trimmed = filename.trim();
+  if (
+    trimmed.length === 0 ||
+    CONTROL_CHARS_RE.test(trimmed) ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    trimmed === '.' ||
+    path.basename(trimmed) !== trimmed
+  ) {
+    throw new Error(`Invalid asset filename "${filename}": path traversal or separators are not allowed`);
+  }
+  return trimmed;
+}
+
+function resolveAssetFetchUrl(rawUrl: string, baseUrl?: string): string {
+  if (typeof rawUrl !== 'string') {
+    throw new Error('Asset URL must be a string');
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || CONTROL_CHARS_RE.test(trimmed) || trimmed.includes('\\')) {
+    throw new Error(`Invalid asset URL: "${rawUrl}"`);
+  }
+  if (trimmed.startsWith('//')) {
+    throw new Error(`Asset URL "${trimmed}" cannot be protocol-relative`);
+  }
+  let parsed: URL;
+  try {
+    parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid asset URL: "${trimmed}"`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported asset URL scheme "${parsed.protocol}" (expected http: or https:)`);
+  }
+  return parsed.href;
+}
+
+function deriveSafeAssetFilenameFromUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl, 'http://localhost');
+    const base = path.posix.basename(u.pathname);
+    if (base && base !== '/' && base !== '.' && base !== '..' && !base.includes('..')) {
+      return base;
+    }
+  } catch {
+    // Fall back to default name.
+  }
+  return 'asset.bin';
+}
+
+export function sanitizeCoordinatorUrlForEnv(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.href.replace(/\/+$/, '');
+  } catch {
+    return trimmed;
+  }
+}
+
+export interface AssetDiskCacheOptions {
+  cacheDir?: string;
+  maxBytes?: number;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  baseUrl?: string;
+}
+
+export interface AssetDiskCacheGetOrFetchOptions {
+  url: string;
+  sha256?: string;
+  filename?: string;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export interface AssetDiskCacheResult {
+  filePath: string;
+  cacheKey: string;
+  hit: boolean;
+  sizeBytes: number;
+  sha256?: string;
+}
+
+/**
+ * Persistent content-addressed + LRU disk cache (default `~/.tabgrid/cache`,
+ * default max budget `2048 MB` or `TABGRID_ASSET_CACHE_MAX_MB`).
+ */
+export class AssetDiskCache {
+  readonly cacheDir: string;
+  readonly maxBytes: number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly baseUrl?: string;
+  private readonly inFlight = new Map<string, Promise<AssetDiskCacheResult>>();
+  private readonly activeLeases = new Map<string, number>();
+  private lruQueue: Promise<void> = Promise.resolve();
+
+  constructor(opts: AssetDiskCacheOptions = {}) {
+    const homeDir = opts.homeDir ?? os.homedir();
+    const env = opts.env ?? process.env;
+    this.cacheDir =
+      opts.cacheDir && opts.cacheDir.trim().length > 0
+        ? path.resolve(opts.cacheDir)
+        : path.join(homeDir, '.tabgrid', 'cache');
+
+    if (opts.maxBytes !== undefined && Number.isFinite(opts.maxBytes) && opts.maxBytes >= 0) {
+      this.maxBytes = Math.floor(opts.maxBytes);
+    } else {
+      const envMbRaw = env.TABGRID_ASSET_CACHE_MAX_MB?.trim();
+      const envMb = envMbRaw ? Number.parseFloat(envMbRaw) : Number.NaN;
+      const effectiveMb =
+        Number.isFinite(envMb) && envMb >= 0 ? envMb : DEFAULT_ASSET_CACHE_MAX_MB;
+      this.maxBytes = Math.floor(effectiveMb * 1024 * 1024);
+    }
+
+    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+    this.baseUrl = opts.baseUrl?.trim() ? opts.baseUrl.trim() : undefined;
+  }
+
+  acquirePath(filePath: string): void {
+    const normalized = path.resolve(filePath);
+    this.activeLeases.set(normalized, (this.activeLeases.get(normalized) ?? 0) + 1);
+  }
+
+  releasePath(filePath: string): void {
+    const normalized = path.resolve(filePath);
+    const current = this.activeLeases.get(normalized);
+    if (current === undefined) {
+      return;
+    }
+    if (current <= 1) {
+      this.activeLeases.delete(normalized);
+    } else {
+      this.activeLeases.set(normalized, current - 1);
+    }
+  }
+
+  async getOrFetch(opts: AssetDiskCacheGetOrFetchOptions): Promise<AssetDiskCacheResult> {
+    if (opts.filename !== undefined) {
+      validateCacheFilename(opts.filename);
+    }
+
+    let expectedSha256: string | undefined;
+    if (opts.sha256 !== undefined) {
+      const trimmedSha = opts.sha256.trim().toLowerCase();
+      if (!SHA256_HEX_64_RE.test(trimmedSha)) {
+        throw new Error(`Invalid sha256 digest "${opts.sha256}"`);
+      }
+      expectedSha256 = trimmedSha;
+    }
+
+    const resolvedUrl = resolveAssetFetchUrl(opts.url, this.baseUrl);
+    const cacheKey = expectedSha256
+      ? `sha256-${expectedSha256}`
+      : `url-${createHash('sha256').update(resolvedUrl).digest('hex')}`;
+    const targetPath = path.join(this.cacheDir, cacheKey);
+
+    let existingStat: fs.Stats | null = null;
+    try {
+      existingStat = await fs.promises.lstat(targetPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    if (existingStat !== null) {
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+        await fs.promises.unlink(targetPath).catch(() => {});
+        throw new Error(
+          `Refusing unsafe cache entry "${cacheKey}": target is not a regular file`
+        );
+      }
+      const now = new Date();
+      await fs.promises.utimes(targetPath, now, now).catch(() => {});
+      await this.enforceLruBudget(targetPath);
+      return {
+        filePath: targetPath,
+        cacheKey,
+        hit: true,
+        sizeBytes: existingStat.size,
+        ...(expectedSha256 !== undefined ? { sha256: expectedSha256 } : {})
+      };
+    }
+
+    const existing = this.inFlight.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = this.fetchAndStore(
+      resolvedUrl,
+      cacheKey,
+      targetPath,
+      expectedSha256,
+      opts.headers,
+      opts.signal
+    ).finally(() => {
+      if (this.inFlight.get(cacheKey) === promise) {
+        this.inFlight.delete(cacheKey);
+      }
+    });
+    this.inFlight.set(cacheKey, promise);
+    return promise;
+  }
+
+  private async fetchAndStore(
+    resolvedUrl: string,
+    cacheKey: string,
+    targetPath: string,
+    expectedSha256: string | undefined,
+    headers: Record<string, string> | undefined,
+    signal: AbortSignal | undefined
+  ): Promise<AssetDiskCacheResult> {
+    if (typeof this.fetchImpl !== 'function') {
+      throw new Error('fetch is not available for AssetDiskCache');
+    }
+    if (signal?.aborted) {
+      throwIfAborted(signal);
+    }
+
+    const res = await this.fetchImpl(resolvedUrl, {
+      ...(headers ? { headers } : {}),
+      ...(signal ? { signal } : {})
+    });
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(`Failed to fetch asset "${resolvedUrl}" (${res.status} ${res.statusText})`);
+    }
+
+    await fs.promises.mkdir(this.cacheDir, { recursive: true });
+    const tmpPath = path.join(
+      this.cacheDir,
+      `.${cacheKey}.${process.pid}.${randomUUID()}.tmp`
+    );
+
+    const hash = createHash('sha256');
+    let fh: fs.promises.FileHandle | null = null;
+    try {
+      fh = await fs.promises.open(tmpPath, 'wx');
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        try {
+          while (true) {
+            if (signal?.aborted) {
+              await reader.cancel().catch(() => {});
+              throwIfAborted(signal);
+            }
+            const { value, done } = await reader.read();
+            if (done) {
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              const chunk =
+                value instanceof Uint8Array
+                  ? value
+                  : new Uint8Array(value as ArrayBufferLike);
+              hash.update(chunk);
+              let offset = 0;
+              while (offset < chunk.byteLength) {
+                const { bytesWritten } = await fh.write(chunk, offset, chunk.byteLength - offset);
+                if (bytesWritten <= 0) {
+                  throw new Error('Short write while writing asset to disk cache');
+                }
+                offset += bytesWritten;
+              }
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } else {
+        if (signal?.aborted) {
+          throwIfAborted(signal);
+        }
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (signal?.aborted) {
+          throwIfAborted(signal);
+        }
+        hash.update(buf);
+        let offset = 0;
+        while (offset < buf.byteLength) {
+          const { bytesWritten } = await fh.write(buf, offset, buf.byteLength - offset);
+          if (bytesWritten <= 0) {
+            throw new Error('Short write while writing asset to disk cache');
+          }
+          offset += bytesWritten;
+        }
+      }
+      await fh.close();
+      fh = null;
+
+      const actualSha256 = hash.digest('hex');
+      if (expectedSha256 && actualSha256 !== expectedSha256) {
+        throw new Error(
+          `Asset SHA-256 mismatch for "${resolvedUrl}": expected ${expectedSha256}, got ${actualSha256}`
+        );
+      }
+
+      const st = await fs.promises.lstat(tmpPath);
+      await fs.promises.rename(tmpPath, targetPath);
+      const now = new Date();
+      await fs.promises.utimes(targetPath, now, now).catch(() => {});
+      await this.enforceLruBudget(targetPath);
+
+      return {
+        filePath: targetPath,
+        cacheKey,
+        hit: false,
+        sizeBytes: st.size,
+        sha256: actualSha256
+      };
+    } catch (err) {
+      if (fh !== null) {
+        await fh.close().catch(() => {});
+        fh = null;
+      }
+      await fs.promises.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  }
+
+  private enforceLruBudget(protectedPath: string): Promise<void> {
+    const run = this.lruQueue.then(
+      () => this.runEnforceLruBudget(protectedPath),
+      () => this.runEnforceLruBudget(protectedPath)
+    );
+    this.lruQueue = run.catch(() => {});
+    return run;
+  }
+
+  private async runEnforceLruBudget(protectedPath: string): Promise<void> {
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(this.cacheDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    const resolvedProtected = path.resolve(protectedPath);
+    const files: Array<{ filePath: string; size: number; mtimeMs: number }> = [];
+    let totalBytes = 0;
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.endsWith('.tmp')) {
+        continue;
+      }
+      const filePath = path.join(this.cacheDir, entry.name);
+      try {
+        const st = await fs.promises.lstat(filePath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          continue;
+        }
+        totalBytes += st.size;
+        files.push({ filePath, size: st.size, mtimeMs: st.mtimeMs });
+      } catch {
+        // Ignore files concurrently removed.
+      }
+    }
+
+    if (totalBytes <= this.maxBytes) {
+      return;
+    }
+
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const item of files) {
+      if (totalBytes <= this.maxBytes) {
+        break;
+      }
+      const resolvedItem = path.resolve(item.filePath);
+      const itemCacheKey = path.basename(item.filePath);
+      if (
+        resolvedItem === resolvedProtected ||
+        this.inFlight.has(itemCacheKey) ||
+        (this.activeLeases.get(resolvedItem) ?? 0) > 0
+      ) {
+        continue;
+      }
+      try {
+        await fs.promises.unlink(item.filePath);
+        totalBytes -= item.size;
+      } catch {
+        // Ignore removal errors.
+      }
+    }
+  }
+}
+
 export interface CommandExecutorOptions {
   /** Must be explicitly true to allow executing native OS commands (default false). */
   enabled?: boolean;
@@ -1992,6 +3233,12 @@ export interface CommandExecutorOptions {
   maxOutputTailBytes?: number;
   /** Delay before escalating SIGTERM to SIGKILL on abort/timeout (default 3000ms). */
   sigkillGraceMs?: number;
+  /** Coordinator base URL injected as TABGRID_URL (without auth tokens). */
+  coordinatorUrl?: string;
+  /** Persistent disk cache used to materialize task assets and scriptAsset. */
+  assetCache?: AssetDiskCache;
+  /** Retain per-task TABGRID_RESULT_DIR after completion (default false). */
+  retainResultDir?: boolean;
 }
 
 export interface CommandExecutionResult {
@@ -2001,6 +3248,94 @@ export interface CommandExecutionResult {
   durationMs: number;
   lastMetrics: Record<string, number>;
   provenance: CommandProvenance;
+  structuredResult?: unknown;
+}
+
+interface AssetMaterializationSpec {
+  asset: AssetRef;
+  filename: string;
+  isScript: boolean;
+}
+
+function isAssetRefLike(value: unknown): value is AssetRef & { filename?: string } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    typeof (value as { url?: unknown }).url === 'string' &&
+    (value as { url: string }).url.trim().length > 0
+  );
+}
+
+function resolveAssetEntryFilename(asset: AssetRef & { filename?: unknown }): string {
+  if (typeof asset.filename === 'string' && asset.filename.trim().length > 0) {
+    return validateCacheFilename(asset.filename);
+  }
+  if (typeof asset.id === 'string' && asset.id.trim().length > 0) {
+    return validateCacheFilename(asset.id);
+  }
+  return validateCacheFilename(deriveSafeAssetFilenameFromUrl(asset.url));
+}
+
+function hasExplicitScriptArg(
+  args: readonly string[],
+  scriptDestPath: string,
+  scriptFilename: string,
+  scriptAssetRaw: string | undefined
+): boolean {
+  if (args.length === 0) {
+    return false;
+  }
+  for (const arg of args) {
+    if (INLINE_EXEC_FLAGS.has(arg)) {
+      return true;
+    }
+    if (
+      arg === scriptDestPath ||
+      arg === scriptFilename ||
+      (scriptAssetRaw !== undefined && arg === scriptAssetRaw)
+    ) {
+      return true;
+    }
+    if (!arg.startsWith('-') && EXPLICIT_SCRIPT_EXT_RE.test(arg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function readStructuredResultFile(
+  resultDir: string,
+  appendLog?: ExecutorContext['appendLog']
+): Promise<unknown> {
+  const resultJsonPath = path.join(resultDir, 'result.json');
+  let st: fs.Stats;
+  try {
+    st = await fs.promises.lstat(resultJsonPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return undefined;
+    }
+    return undefined;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return undefined;
+  }
+  if (st.size > DEFAULT_MAX_STRUCTURED_RESULT_BYTES) {
+    appendLog?.(
+      'system',
+      'warn',
+      `Ignoring result.json (${st.size} bytes exceeds ${DEFAULT_MAX_STRUCTURED_RESULT_BYTES} byte limit)`
+    );
+    return undefined;
+  }
+  try {
+    const raw = await fs.promises.readFile(resultJsonPath, 'utf8');
+    return JSON.parse(raw) as unknown;
+  } catch {
+    appendLog?.('system', 'warn', 'Ignoring malformed JSON in TABGRID_RESULT_DIR/result.json');
+    return undefined;
+  }
 }
 
 /**
@@ -2013,6 +3348,9 @@ export class CommandExecutor implements TaskExecutor {
   private readonly allowedCommandPrefixes?: string[];
   private readonly maxOutputTailBytes: number;
   private readonly sigkillGraceMs: number;
+  private readonly coordinatorUrl?: string;
+  private readonly assetCache?: AssetDiskCache;
+  private readonly retainResultDir: boolean;
 
   constructor(opts: CommandExecutorOptions = {}) {
     this.enabled = opts.enabled === true;
@@ -2032,6 +3370,12 @@ export class CommandExecutor implements TaskExecutor {
       opts.sigkillGraceMs >= 0
         ? Math.floor(opts.sigkillGraceMs)
         : DEFAULT_SIGKILL_GRACE_MS;
+    this.coordinatorUrl =
+      opts.coordinatorUrl && opts.coordinatorUrl.trim().length > 0
+        ? sanitizeCoordinatorUrlForEnv(opts.coordinatorUrl)
+        : undefined;
+    this.assetCache = opts.assetCache;
+    this.retainResultDir = opts.retainResultDir === true;
   }
 
   async execute(ctx: ExecutorContext): Promise<CommandExecutionResult> {
@@ -2071,28 +3415,33 @@ export class CommandExecutor implements TaskExecutor {
         : undefined;
     const effectiveCwd = cwd ?? process.cwd();
 
-    let env: NodeJS.ProcessEnv = { ...process.env };
-    for (const key of Object.keys(env)) {
-      if (key.toUpperCase() === 'NODE_TLS_REJECT_UNAUTHORIZED') {
-        delete env[key];
-      }
+    if (payload.env !== undefined && (typeof payload.env !== 'object' || payload.env === null || Array.isArray(payload.env))) {
+      throw new Error('command payload "env" must be an object of string values');
     }
-    if (payload.env !== undefined) {
-      if (typeof payload.env !== 'object' || payload.env === null || Array.isArray(payload.env)) {
-        throw new Error('command payload "env" must be an object of string values');
+    const payloadEnv = payload.env as Record<string, unknown> | undefined;
+    const env = buildSanitizedCommandEnv(
+      process.env,
+      payloadEnv,
+      {
+        platform: process.platform,
+        arch: process.arch,
+        hasCuda: nodeHasCudaCapabilities(ctx.capabilities),
+        isGpuTask: isGpuTask(ctx.task)
       }
-      for (const [k, v] of Object.entries(payload.env as Record<string, unknown>)) {
-        if (FORBIDDEN_ENV_KEYS.has(k)) {
-          continue;
-        }
-        if (BLOCKED_ENV_OVERRIDES.has(k.toUpperCase())) {
-          throw new Error(`command payload env.${k} is blocked for security reasons`);
-        }
-        if (typeof v !== 'string') {
-          throw new Error(`command payload env.${k} must be a string`);
-        }
-        env[k] = v;
-      }
+    );
+
+    if (this.coordinatorUrl && !hasEnvKeyCaseInsensitive(payloadEnv, 'TABGRID_URL')) {
+      deleteEnvKeyCaseInsensitive(env, 'TABGRID_URL');
+      env.TABGRID_URL = this.coordinatorUrl;
+    }
+
+    const discoveredPython = ctx.capabilities?.python?.path?.trim();
+    if (
+      discoveredPython &&
+      !env.TABGRID_PYTHON &&
+      !hasEnvKeyCaseInsensitive(payloadEnv, 'TABGRID_PYTHON')
+    ) {
+      env.TABGRID_PYTHON = discoveredPython;
     }
 
     let verifyOutputs: string[] = [];
@@ -2137,330 +3486,473 @@ export class CommandExecutor implements TaskExecutor {
       new RegExp(metricPattern, 'i');
     }
 
-    const startedAt = Date.now();
-    const stdoutHash = createHash('sha256');
-    const stderrHash = createHash('sha256');
-    let stdoutTail = '';
-    let stderrTail = '';
-    let stdoutLineBuf = '';
-    let stderrLineBuf = '';
-    const lastMetrics: Record<string, number> = {};
-    let lastProgress = 0;
-    let lastStage: string | undefined;
-    let lastUnitLabel: string | undefined;
-    let lastUnitsDone: number | undefined;
-    let lastUnitsTotal: number | undefined;
-
-    const handleLine = (line: string, isStderr: boolean): void => {
-      const trimmed = line.trim();
-      if (!trimmed) {
+    const jobDefaultAssets = (
+      ctx as ExecutorContext & { job?: { defaultAssets?: unknown } }
+    ).job?.defaultAssets;
+    const assetById = new Map<string, AssetRef & { filename?: string }>();
+    const collectAssets = (list: unknown): void => {
+      if (!Array.isArray(list)) {
         return;
       }
-      ctx.appendLog?.(isStderr ? 'stderr' : 'stdout', 'info', trimmed);
-      const parsed = parseCommandMetricsLine(trimmed, metricPattern);
-      const metricEntries = Object.entries(parsed.metrics);
-      const hasGoalFields =
-        parsed.progress !== undefined ||
-        parsed.step !== undefined ||
-        parsed.totalSteps !== undefined ||
-        parsed.unitsDone !== undefined ||
-        parsed.unitsTotal !== undefined ||
-        parsed.stage !== undefined ||
-        parsed.message !== undefined;
-      if (metricEntries.length === 0 && !hasGoalFields) {
-        return;
-      }
-      for (const [k, v] of metricEntries) {
-        lastMetrics[k] = v;
-      }
-      if (parsed.progress !== undefined) {
-        lastProgress = parsed.progress;
-      }
-      if (parsed.stage !== undefined) {
-        lastStage = parsed.stage;
-      }
-      if (parsed.unitLabel !== undefined) {
-        lastUnitLabel = parsed.unitLabel;
-      }
-      if (parsed.unitsDone !== undefined) {
-        lastUnitsDone = parsed.unitsDone;
-      } else if (parsed.step !== undefined) {
-        lastUnitsDone = parsed.step;
-      }
-      if (parsed.unitsTotal !== undefined) {
-        lastUnitsTotal = parsed.unitsTotal;
-      } else if (parsed.totalSteps !== undefined) {
-        lastUnitsTotal = parsed.totalSteps;
-      }
-
-      const summaryParts: string[] = [];
-      if (lastUnitsDone !== undefined && lastUnitsTotal !== undefined) {
-        summaryParts.push(`step=${lastUnitsDone}/${lastUnitsTotal}`);
-      }
-      if (lastMetrics.loss !== undefined) {
-        summaryParts.push(`loss=${lastMetrics.loss}`);
-      }
-      if (lastMetrics.lr !== undefined) {
-        summaryParts.push(`lr=${lastMetrics.lr}`);
-      }
-      const message =
-        parsed.message !== undefined
-          ? parsed.message
-          : summaryParts.length > 0
-            ? summaryParts.join(' ')
-            : lastStage
-              ? lastStage
-              : trimmed.slice(0, 200);
-      ctx.reportProgress(lastProgress, message);
-      if (ctx.reportGoal) {
-        ctx.reportGoal({
-          progress: lastProgress,
-          ...(lastUnitsDone !== undefined ? { unitsDone: lastUnitsDone } : {}),
-          ...(lastUnitsTotal !== undefined ? { unitsTotal: lastUnitsTotal } : {}),
-          ...(lastUnitLabel !== undefined
-            ? { unitLabel: lastUnitLabel }
-            : lastUnitsDone !== undefined && lastUnitsTotal !== undefined
-              ? { unitLabel: 'steps' }
-              : {}),
-          ...(lastStage !== undefined ? { stage: lastStage } : {}),
-          message,
-          ...(Object.keys(lastMetrics).length > 0
-            ? { metrics: { ...lastMetrics } }
-            : {})
-        });
-      }
-    };
-
-    const MAX_LINE_BUFFER_BYTES = 65_536;
-    const consumeLines = (
-      lineBuf: string,
-      chunkStr: string,
-      isStderr: boolean
-    ): string => {
-      let nextBuf = lineBuf + chunkStr;
-      const lines = nextBuf.split(/\r\n|\n|\r/);
-      nextBuf = lines.pop() ?? '';
-      if (Buffer.byteLength(nextBuf, 'utf8') > MAX_LINE_BUFFER_BYTES) {
-        nextBuf = nextBuf.slice(-MAX_LINE_BUFFER_BYTES);
-        while (Buffer.byteLength(nextBuf, 'utf8') > MAX_LINE_BUFFER_BYTES) {
-          nextBuf = nextBuf.slice(-Math.floor(nextBuf.length / 2));
+      for (const item of list) {
+        if (isAssetRefLike(item)) {
+          const key = item.id?.trim() || item.cacheKey?.trim() || item.url;
+          assetById.set(key, item);
         }
       }
-      for (const line of lines) {
-        handleLine(line, isStderr);
-      }
-      return nextBuf;
     };
+    collectAssets(jobDefaultAssets);
+    collectAssets(ctx.task.assets);
+    collectAssets(payload.assets);
 
-    const feedChunk = (chunkStr: string, isStderr: boolean): void => {
-      if (isStderr) {
-        stderrTail = appendBoundedTail(stderrTail, chunkStr, this.maxOutputTailBytes);
-        stderrLineBuf = consumeLines(stderrLineBuf, chunkStr, true);
+    let scriptAssetRaw: string | undefined;
+    let scriptAssetSpec: (AssetRef & { filename?: string }) | undefined;
+    if (payload.scriptAsset !== undefined && payload.scriptAsset !== null) {
+      if (typeof payload.scriptAsset === 'string') {
+        const trimmedScript = payload.scriptAsset.trim();
+        if (trimmedScript.length === 0) {
+          throw new Error('command payload "scriptAsset" must be a non-empty string');
+        }
+        scriptAssetRaw = trimmedScript;
+        const matched =
+          assetById.get(trimmedScript) ??
+          Array.from(assetById.values()).find(
+            (a) => a.id === trimmedScript || a.cacheKey === trimmedScript
+          );
+        if (matched) {
+          scriptAssetSpec = matched;
+        } else if (
+          /^https?:\/\//i.test(trimmedScript) ||
+          trimmedScript.startsWith('/')
+        ) {
+          const derivedId = deriveSafeAssetFilenameFromUrl(trimmedScript);
+          scriptAssetSpec = { id: derivedId, url: trimmedScript };
+          assetById.set(derivedId, scriptAssetSpec);
+        } else {
+          throw new Error(
+            `command payload scriptAsset "${trimmedScript}" not found in task assets`
+          );
+        }
+      } else if (isAssetRefLike(payload.scriptAsset)) {
+        scriptAssetSpec = payload.scriptAsset;
+        const key = scriptAssetSpec.id?.trim() || scriptAssetSpec.url;
+        scriptAssetRaw = key;
+        assetById.set(key, scriptAssetSpec);
       } else {
-        stdoutTail = appendBoundedTail(stdoutTail, chunkStr, this.maxOutputTailBytes);
-        stdoutLineBuf = consumeLines(stdoutLineBuf, chunkStr, false);
+        throw new Error('command payload "scriptAsset" must be a non-empty string');
       }
-    };
+    }
 
-    return await new Promise<CommandExecutionResult>((resolve, reject) => {
-      let settled = false;
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
-      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-      let terminationReason: Error | null = null;
-      let timedOut = false;
-      let aborted = false;
-
-      const child = spawn(command, args, {
-        ...(cwd !== undefined ? { cwd } : {}),
-        env,
-        shell: false,
-        windowsHide: true
-      });
-
-      ctx.setLiveTaskProvider?.(() => ({
-        taskId: ctx.task.id,
-        stdoutTail,
-        stderrTail,
-        metrics: { ...lastMetrics },
-        ...(ctx.task.goal !== undefined ? { goal: ctx.task.goal } : {}),
-        ...(typeof child.pid === 'number'
-          ? { childPid: child.pid, childCommand: command }
-          : {})
-      }));
-
-      const terminateChild = (err: Error): void => {
-        if (terminationReason) {
-          return;
-        }
-        terminationReason = err;
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // Process may have already exited.
-        }
-        if (killTimer === undefined) {
-          killTimer = setTimeout(() => {
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              // Ignore SIGKILL error if already dead.
-            }
-          }, this.sigkillGraceMs);
-          killTimer.unref?.();
-        }
-      };
-
-      const onAbort = (): void => {
-        aborted = true;
-        const err =
-          ctx.signal.reason instanceof Error
-            ? ctx.signal.reason
-            : new Error('Command execution aborted');
-        terminateChild(err);
-      };
-
-      const cleanup = (): void => {
-        ctx.setLiveTaskProvider?.(null);
-        ctx.signal.removeEventListener('abort', onAbort);
-        if (killTimer !== undefined) {
-          clearTimeout(killTimer);
-          killTimer = undefined;
-        }
-        if (timeoutTimer !== undefined) {
-          clearTimeout(timeoutTimer);
-          timeoutTimer = undefined;
-        }
-      };
-
-      ctx.signal.addEventListener('abort', onAbort, { once: true });
-      if (ctx.signal.aborted) {
-        onAbort();
+    const materializations: AssetMaterializationSpec[] = [];
+    const seenFilenames = new Set<string>();
+    for (const asset of assetById.values()) {
+      const filename = resolveAssetEntryFilename(asset);
+      if (seenFilenames.has(filename)) {
+        throw new Error(`Duplicate asset filename "${filename}" in task`);
       }
+      seenFilenames.add(filename);
+      const isScript =
+        scriptAssetSpec !== undefined &&
+        (asset === scriptAssetSpec ||
+          (asset.id && asset.id === scriptAssetSpec.id) ||
+          asset.url === scriptAssetSpec.url);
+      materializations.push({ asset, filename, isScript });
+    }
 
-      if (payloadTimeoutMs !== undefined) {
-        timeoutTimer = setTimeout(() => {
-          timedOut = true;
-          terminateChild(
-            new Error(`Command "${command}" timed out after ${payloadTimeoutMs}ms`)
-          );
-        }, Math.min(payloadTimeoutMs, 0x7fffffff));
-        timeoutTimer.unref?.();
-      }
+    const resultDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'tabgrid-result-'));
+    env.TABGRID_RESULT_DIR = resultDir;
+    let assetsDir: string | undefined;
+    let assetCacheForRelease: AssetDiskCache | undefined;
+    const acquiredCachePaths: string[] = [];
 
-      child.stdout?.on('data', (chunk: Buffer | string) => {
-        stdoutHash.update(chunk);
-        feedChunk(typeof chunk === 'string' ? chunk : chunk.toString('utf8'), false);
-      });
+    try {
+      let effectiveArgs = [...args];
+      if (materializations.length > 0) {
+        assetsDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'tabgrid-assets-'));
+        const cache =
+          this.assetCache ?? new AssetDiskCache({ baseUrl: this.coordinatorUrl });
+        assetCacheForRelease = cache;
+        let scriptDestPath: string | undefined;
+        let scriptFilename: string | undefined;
 
-      child.stderr?.on('data', (chunk: Buffer | string) => {
-        stderrHash.update(chunk);
-        feedChunk(typeof chunk === 'string' ? chunk : chunk.toString('utf8'), true);
-      });
-
-      child.once('error', (err) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        cleanup();
-        reject(terminationReason ?? err);
-      });
-
-      child.once('close', (code, signal) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        cleanup();
-
-        if (stdoutLineBuf.length > 0) {
-          handleLine(stdoutLineBuf, false);
-          stdoutLineBuf = '';
-        }
-        if (stderrLineBuf.length > 0) {
-          handleLine(stderrLineBuf, true);
-          stderrLineBuf = '';
-        }
-
-        if (aborted || ctx.signal.aborted) {
-          reject(
-            terminationReason ??
-              (ctx.signal.reason instanceof Error
-                ? ctx.signal.reason
-                : new Error('Command execution aborted'))
-          );
-          return;
-        }
-
-        if (timedOut) {
-          reject(
-            terminationReason ??
-              new Error(`Command "${command}" timed out after ${payloadTimeoutMs}ms`)
-          );
-          return;
-        }
-
-        if (terminationReason) {
-          reject(terminationReason);
-          return;
-        }
-
-        const durationMs = Math.max(0, Date.now() - startedAt);
-        if (code !== 0) {
-          const exitDesc = code !== null ? `code ${code}` : `signal ${signal ?? 'unknown'}`;
-          const tail = stderrTail.trim().slice(-300);
-          reject(
-            new Error(
-              `Command "${command}" exited with ${exitDesc}${tail ? `: ${tail}` : ''}`
-            )
-          );
-          return;
-        }
-
-        const stdoutSha256 = stdoutHash.digest('hex');
-        const stderrSha256 = stderrHash.digest('hex');
-
-        void (async () => {
-          try {
-            const outputFileHashes = await hashVerifiedOutputs(verifyOutputs, effectiveCwd);
-            throwIfAborted(ctx.signal);
-            const gitInfo = await probeGitProvenance(effectiveCwd);
-            throwIfAborted(ctx.signal);
-            const provenance: CommandProvenance = {
-              command,
-              args: [...args],
-              cwd: effectiveCwd,
-              hostname: os.hostname(),
-              platform: os.platform(),
-              arch: os.arch(),
-              exitCode: code,
-              signal: signal ?? null,
-              timedOut,
-              aborted,
-              durationMs,
-              stdoutSha256,
-              stderrSha256,
-              gpuBackends: [...(ctx.capabilities?.nativeGpuBackends ?? [])],
-              gpuRenderer: ctx.capabilities?.gpuRenderer ?? '',
-              requestedBackend,
-              gitCommit: gitInfo.gitCommit,
-              gitDirty: gitInfo.gitDirty,
-              outputFileHashes
-            };
-            resolve({
-              exitCode: 0,
-              stdoutTail,
-              stderrTail,
-              durationMs,
-              lastMetrics,
-              provenance
-            });
-          } catch (err) {
-            reject(err instanceof Error ? err : new Error(String(err)));
+        for (const item of materializations) {
+          throwIfAborted(ctx.signal);
+          const fetched = await cache.getOrFetch({
+            url: item.asset.url,
+            sha256: item.asset.sha256,
+            filename: item.filename,
+            signal: ctx.signal
+          });
+          const destPath = path.join(assetsDir, item.filename);
+          if (!isPathInsideDir(assetsDir, destPath)) {
+            throw new Error(`Asset filename escapes per-task directory: ${item.filename}`);
           }
-        })();
+          if (item.isScript) {
+            await fs.promises.copyFile(fetched.filePath, destPath);
+            if (process.platform !== 'win32') {
+              await fs.promises.chmod(destPath, 0o755).catch(() => {});
+            }
+            scriptDestPath = destPath;
+            scriptFilename = item.filename;
+          } else {
+            cache.acquirePath(fetched.filePath);
+            acquiredCachePaths.push(fetched.filePath);
+            try {
+              await fs.promises.symlink(fetched.filePath, destPath);
+            } catch {
+              await fs.promises.copyFile(fetched.filePath, destPath);
+            }
+          }
+        }
+
+        env.TABGRID_ASSETS_DIR = assetsDir;
+        if (scriptDestPath && scriptFilename) {
+          env.TABGRID_SCRIPT_PATH = scriptDestPath;
+          if (
+            !hasExplicitScriptArg(
+              effectiveArgs,
+              scriptDestPath,
+              scriptFilename,
+              scriptAssetRaw
+            )
+          ) {
+            effectiveArgs = [scriptDestPath, ...effectiveArgs];
+          }
+        }
+      }
+
+      throwIfAborted(ctx.signal);
+
+      const startedAt = Date.now();
+      const stdoutHash = createHash('sha256');
+      const stderrHash = createHash('sha256');
+      let stdoutTail = '';
+      let stderrTail = '';
+      let stdoutLineBuf = '';
+      let stderrLineBuf = '';
+      const lastMetrics: Record<string, number> = {};
+      let lastProgress = 0;
+      let lastStage: string | undefined;
+      let lastUnitLabel: string | undefined;
+      let lastUnitsDone: number | undefined;
+      let lastUnitsTotal: number | undefined;
+
+      const handleLine = (line: string, isStderr: boolean): void => {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          return;
+        }
+        ctx.appendLog?.(isStderr ? 'stderr' : 'stdout', 'info', trimmed);
+        const parsed = parseCommandMetricsLine(trimmed, metricPattern);
+        const metricEntries = Object.entries(parsed.metrics);
+        const hasGoalFields =
+          parsed.progress !== undefined ||
+          parsed.step !== undefined ||
+          parsed.totalSteps !== undefined ||
+          parsed.unitsDone !== undefined ||
+          parsed.unitsTotal !== undefined ||
+          parsed.stage !== undefined ||
+          parsed.message !== undefined;
+        if (metricEntries.length === 0 && !hasGoalFields) {
+          return;
+        }
+        for (const [k, v] of metricEntries) {
+          lastMetrics[k] = v;
+        }
+        if (parsed.progress !== undefined) {
+          lastProgress = parsed.progress;
+        }
+        if (parsed.stage !== undefined) {
+          lastStage = parsed.stage;
+        }
+        if (parsed.unitLabel !== undefined) {
+          lastUnitLabel = parsed.unitLabel;
+        }
+        if (parsed.unitsDone !== undefined) {
+          lastUnitsDone = parsed.unitsDone;
+        } else if (parsed.step !== undefined) {
+          lastUnitsDone = parsed.step;
+        }
+        if (parsed.unitsTotal !== undefined) {
+          lastUnitsTotal = parsed.unitsTotal;
+        } else if (parsed.totalSteps !== undefined) {
+          lastUnitsTotal = parsed.totalSteps;
+        }
+
+        const summaryParts: string[] = [];
+        if (lastUnitsDone !== undefined && lastUnitsTotal !== undefined) {
+          summaryParts.push(`step=${lastUnitsDone}/${lastUnitsTotal}`);
+        }
+        if (lastMetrics.loss !== undefined) {
+          summaryParts.push(`loss=${lastMetrics.loss}`);
+        }
+        if (lastMetrics.lr !== undefined) {
+          summaryParts.push(`lr=${lastMetrics.lr}`);
+        }
+        const message =
+          parsed.message !== undefined
+            ? parsed.message
+            : summaryParts.length > 0
+              ? summaryParts.join(' ')
+              : lastStage
+                ? lastStage
+                : trimmed.slice(0, 200);
+        ctx.reportProgress(lastProgress, message);
+        if (ctx.reportGoal) {
+          ctx.reportGoal({
+            progress: lastProgress,
+            ...(lastUnitsDone !== undefined ? { unitsDone: lastUnitsDone } : {}),
+            ...(lastUnitsTotal !== undefined ? { unitsTotal: lastUnitsTotal } : {}),
+            ...(lastUnitLabel !== undefined
+              ? { unitLabel: lastUnitLabel }
+              : lastUnitsDone !== undefined && lastUnitsTotal !== undefined
+                ? { unitLabel: 'steps' }
+                : {}),
+            ...(lastStage !== undefined ? { stage: lastStage } : {}),
+            message,
+            ...(Object.keys(lastMetrics).length > 0
+              ? { metrics: { ...lastMetrics } }
+              : {})
+          });
+        }
+      };
+
+      const MAX_LINE_BUFFER_BYTES = 65_536;
+      const consumeLines = (
+        lineBuf: string,
+        chunkStr: string,
+        isStderr: boolean
+      ): string => {
+        let nextBuf = lineBuf + chunkStr;
+        const lines = nextBuf.split(/\r\n|\n|\r/);
+        nextBuf = lines.pop() ?? '';
+        if (Buffer.byteLength(nextBuf, 'utf8') > MAX_LINE_BUFFER_BYTES) {
+          nextBuf = nextBuf.slice(-MAX_LINE_BUFFER_BYTES);
+          while (Buffer.byteLength(nextBuf, 'utf8') > MAX_LINE_BUFFER_BYTES) {
+            nextBuf = nextBuf.slice(-Math.floor(nextBuf.length / 2));
+          }
+        }
+        for (const line of lines) {
+          handleLine(line, isStderr);
+        }
+        return nextBuf;
+      };
+
+      const feedChunk = (chunkStr: string, isStderr: boolean): void => {
+        if (isStderr) {
+          stderrTail = appendBoundedTail(stderrTail, chunkStr, this.maxOutputTailBytes);
+          stderrLineBuf = consumeLines(stderrLineBuf, chunkStr, true);
+        } else {
+          stdoutTail = appendBoundedTail(stdoutTail, chunkStr, this.maxOutputTailBytes);
+          stdoutLineBuf = consumeLines(stdoutLineBuf, chunkStr, false);
+        }
+      };
+
+      return await new Promise<CommandExecutionResult>((resolve, reject) => {
+        let settled = false;
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
+        let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        let terminationReason: Error | null = null;
+        let timedOut = false;
+        let aborted = false;
+
+        const isPosix = process.platform !== 'win32';
+        const child: ChildProcess = spawn(command, effectiveArgs, {
+          ...(cwd !== undefined ? { cwd } : {}),
+          env,
+          shell: false,
+          windowsHide: true,
+          ...(isPosix ? { detached: true } : {})
+        });
+
+        ctx.setLiveTaskProvider?.(() => ({
+          taskId: ctx.task.id,
+          stdoutTail,
+          stderrTail,
+          metrics: { ...lastMetrics },
+          ...(ctx.task.goal !== undefined ? { goal: ctx.task.goal } : {}),
+          ...(typeof child.pid === 'number'
+            ? { childPid: child.pid, childCommand: command }
+            : {})
+        }));
+
+        const terminateChild = (err: Error): void => {
+          if (terminationReason) {
+            return;
+          }
+          terminationReason = err;
+          if (killTimer === undefined) {
+            killTimer = terminateProcessTree(child, {
+              sigkillGraceMs: this.sigkillGraceMs
+            });
+          }
+        };
+
+        const onAbort = (): void => {
+          aborted = true;
+          const err =
+            ctx.signal.reason instanceof Error
+              ? ctx.signal.reason
+              : new Error('Command execution aborted');
+          terminateChild(err);
+        };
+
+        const cleanup = (): void => {
+          ctx.setLiveTaskProvider?.(null);
+          ctx.signal.removeEventListener('abort', onAbort);
+          if (killTimer !== undefined) {
+            clearTimeout(killTimer);
+            killTimer = undefined;
+          }
+          if (timeoutTimer !== undefined) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = undefined;
+          }
+        };
+
+        ctx.signal.addEventListener('abort', onAbort, { once: true });
+        if (ctx.signal.aborted) {
+          onAbort();
+        }
+
+        if (payloadTimeoutMs !== undefined) {
+          timeoutTimer = setTimeout(() => {
+            timedOut = true;
+            terminateChild(
+              new Error(`Command "${command}" timed out after ${payloadTimeoutMs}ms`)
+            );
+          }, Math.min(payloadTimeoutMs, 0x7fffffff));
+          timeoutTimer.unref?.();
+        }
+
+        child.stdout?.on('data', (chunk: Buffer | string) => {
+          stdoutHash.update(chunk);
+          feedChunk(typeof chunk === 'string' ? chunk : chunk.toString('utf8'), false);
+        });
+
+        child.stderr?.on('data', (chunk: Buffer | string) => {
+          stderrHash.update(chunk);
+          feedChunk(typeof chunk === 'string' ? chunk : chunk.toString('utf8'), true);
+        });
+
+        child.once('error', (err) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          cleanup();
+          reject(terminationReason ?? err);
+        });
+
+        child.once('close', (code, signal) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          cleanup();
+
+          if (stdoutLineBuf.length > 0) {
+            handleLine(stdoutLineBuf, false);
+            stdoutLineBuf = '';
+          }
+          if (stderrLineBuf.length > 0) {
+            handleLine(stderrLineBuf, true);
+            stderrLineBuf = '';
+          }
+
+          if (aborted || ctx.signal.aborted) {
+            reject(
+              terminationReason ??
+                (ctx.signal.reason instanceof Error
+                  ? ctx.signal.reason
+                  : new Error('Command execution aborted'))
+            );
+            return;
+          }
+
+          if (timedOut) {
+            reject(
+              terminationReason ??
+                new Error(`Command "${command}" timed out after ${payloadTimeoutMs}ms`)
+            );
+            return;
+          }
+
+          if (terminationReason) {
+            reject(terminationReason);
+            return;
+          }
+
+          const durationMs = Math.max(0, Date.now() - startedAt);
+          if (code !== 0) {
+            const exitDesc = code !== null ? `code ${code}` : `signal ${signal ?? 'unknown'}`;
+            const tail = stderrTail.trim().slice(-300);
+            reject(
+              new Error(
+                `Command "${command}" exited with ${exitDesc}${tail ? `: ${tail}` : ''}`
+              )
+            );
+            return;
+          }
+
+          const stdoutSha256 = stdoutHash.digest('hex');
+          const stderrSha256 = stderrHash.digest('hex');
+
+          void (async () => {
+            try {
+              const outputFileHashes = await hashVerifiedOutputs(verifyOutputs, effectiveCwd);
+              throwIfAborted(ctx.signal);
+              const structuredResult = await readStructuredResultFile(resultDir, ctx.appendLog);
+              throwIfAborted(ctx.signal);
+              const gitInfo = await probeGitProvenance(effectiveCwd);
+              throwIfAborted(ctx.signal);
+              const provenance: CommandProvenance = {
+                command,
+                args: [...effectiveArgs],
+                cwd: effectiveCwd,
+                hostname: os.hostname(),
+                platform: os.platform(),
+                arch: os.arch(),
+                exitCode: code,
+                signal: signal ?? null,
+                timedOut,
+                aborted,
+                durationMs,
+                stdoutSha256,
+                stderrSha256,
+                gpuBackends: [...(ctx.capabilities?.nativeGpuBackends ?? [])],
+                gpuRenderer: ctx.capabilities?.gpuRenderer ?? '',
+                requestedBackend,
+                gitCommit: gitInfo.gitCommit,
+                gitDirty: gitInfo.gitDirty,
+                outputFileHashes
+              };
+              resolve({
+                exitCode: 0,
+                stdoutTail,
+                stderrTail,
+                durationMs,
+                lastMetrics,
+                provenance,
+                ...(structuredResult !== undefined ? { structuredResult } : {})
+              });
+            } catch (err) {
+              reject(err instanceof Error ? err : new Error(String(err)));
+            }
+          })();
+        });
       });
-    });
+    } finally {
+      for (const cachedPath of acquiredCachePaths) {
+        assetCacheForRelease?.releasePath(cachedPath);
+      }
+      if (assetsDir) {
+        await fs.promises.rm(assetsDir, { recursive: true, force: true }).catch(() => {});
+      }
+      if (!this.retainResultDir) {
+        await fs.promises.rm(resultDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
   }
 }
 
@@ -3045,7 +4537,7 @@ export async function probeNodeCapabilitiesAsync(
       )
     : Promise.resolve(0);
 
-  const [cpuGflops, nvidiaResult, appleResult, pythonMlResult] = await Promise.all([
+  const [cpuGflops, nvidiaResult, appleResult, pythonEnvResult] = await Promise.all([
     cpuBenchPromise,
     (opts.probeNvidiaGpu ?? probeNvidiaGpu)().then(
       (value) => ({ status: 'fulfilled' as const, value }),
@@ -3055,7 +4547,26 @@ export async function probeNodeCapabilitiesAsync(
       (value) => ({ status: 'fulfilled' as const, value }),
       (reason) => ({ status: 'rejected' as const, reason })
     ),
-    (opts.probePythonMlStack ?? probePythonMlStack)().then(
+    (opts.probePythonMlStack
+      ? opts.probePythonMlStack().then((stack) =>
+          stack
+            ? {
+                frameworks: stack.frameworks,
+                hasMlx: stack.hasMlx,
+                capability: undefined as DeviceCapabilities['python'] | undefined
+              }
+            : null
+        )
+      : (opts.detectPythonMlEnvironment ?? detectPythonMlEnvironment)().then((env) =>
+          env
+            ? {
+                frameworks: env.frameworks,
+                hasMlx: env.hasMlx,
+                capability: env.capability
+              }
+            : null
+        )
+    ).then(
       (value) => ({ status: 'fulfilled' as const, value }),
       (reason) => ({ status: 'rejected' as const, reason })
     )
@@ -3084,8 +4595,9 @@ export async function probeNodeCapabilitiesAsync(
     tags = normalizeTags([...tags, 'apple-silicon', 'metal', 'mps']);
   }
 
-  if (pythonMlResult.status === 'fulfilled' && pythonMlResult.value) {
-    const pyMl = pythonMlResult.value;
+  let pythonCapability: DeviceCapabilities['python'] | undefined;
+  if (pythonEnvResult.status === 'fulfilled' && pythonEnvResult.value) {
+    const pyMl = pythonEnvResult.value;
     for (const fw of pyMl.frameworks) {
       addMlFramework(fw);
     }
@@ -3093,6 +4605,9 @@ export async function probeNodeCapabilitiesAsync(
       addMlFramework('mlx');
       addNativeGpuBackend('mlx');
       tags = normalizeTags([...tags, 'mlx']);
+    }
+    if (pyMl.capability) {
+      pythonCapability = pyMl.capability;
     }
   }
 
@@ -3170,6 +4685,7 @@ export async function probeNodeCapabilitiesAsync(
       ...(nativeGpuBackends.length > 0 ? { nativeGpuBackends } : {}),
       ...(mlFrameworks.length > 0 ? { mlFrameworks } : {}),
       ...(unifiedMemoryMb !== undefined && unifiedMemoryMb > 0 ? { unifiedMemoryMb } : {}),
+      ...(pythonCapability !== undefined ? { python: pythonCapability } : {}),
       commandExec,
       tags
     }
@@ -3255,6 +4771,126 @@ export function probeNodeCapabilities(
   };
 }
 
+export interface ResolvePersistentWorkerIdOptions {
+  explicitWorkerId?: string;
+  workerName?: string;
+  ephemeralId?: boolean;
+  workerIdDir?: string;
+  env?: NodeJS.ProcessEnv;
+  argv?: readonly string[];
+}
+
+/**
+ * Sanitizes a worker name into a safe filename component for `~/.tabgrid/worker-id-<safeName>.json`.
+ */
+export function sanitizeWorkerIdFileName(name: string): string {
+  const cleaned = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return cleaned.length > 0 ? cleaned : 'default';
+}
+
+/**
+ * Resolves a persistent per-machine/per-name workerId stored in `~/.tabgrid/worker-id-<safeName>.json`
+ * so CLI worker restarts reuse their identity instead of creating ghost UUIDs.
+ * Returns `explicitWorkerId` when supplied, or `undefined` when `--ephemeral-id` / `ephemeralId` is active.
+ */
+export function resolvePersistentWorkerId(
+  opts: ResolvePersistentWorkerIdOptions = {}
+): string | undefined {
+  const explicit = opts.explicitWorkerId?.trim();
+  if (explicit) {
+    return explicit;
+  }
+
+  const env = opts.env ?? process.env;
+  const argv = opts.argv ?? process.argv;
+  const envEphemeral = env.TABGRID_EPHEMERAL_ID?.trim().toLowerCase();
+  if (
+    opts.ephemeralId === true ||
+    envEphemeral === '1' ||
+    envEphemeral === 'true' ||
+    argv.includes('--ephemeral-id')
+  ) {
+    return undefined;
+  }
+
+  const rawName = opts.workerName?.trim() || os.hostname();
+  const safeName = sanitizeWorkerIdFileName(rawName);
+  const dir = opts.workerIdDir ?? path.join(os.homedir(), '.tabgrid');
+  const filePath = path.join(dir, `worker-id-${safeName}.json`);
+
+  const readExisting = (): string | undefined => {
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw) as { workerId?: unknown };
+      if (typeof parsed?.workerId === 'string' && parsed.workerId.trim().length > 0) {
+        return parsed.workerId.trim();
+      }
+    } catch {
+      // Missing or unreadable worker-id file: generate and persist a fresh stable UUID.
+    }
+    return undefined;
+  };
+
+  const existingId = readExisting();
+  if (existingId) {
+    return existingId;
+  }
+
+  const newId = randomUUID();
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      tmpPath,
+      JSON.stringify({ workerId: newId, workerName: rawName, createdAt: Date.now() }, null, 2) + '\n',
+      { encoding: 'utf8', mode: 0o600, flag: 'wx' }
+    );
+    try {
+      fs.linkSync(tmpPath, filePath);
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore tmp cleanup error.
+      }
+    } catch (linkErr) {
+      const code = (linkErr as NodeJS.ErrnoException)?.code;
+      if (code === 'EEXIST') {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore tmp cleanup error.
+        }
+        const concurrentId = readExisting();
+        if (concurrentId) {
+          return concurrentId;
+        }
+        throw linkErr;
+      }
+      if (code === 'EPERM' || code === 'ENOSYS' || code === 'ENOTSUP') {
+        fs.renameSync(tmpPath, filePath);
+      } else {
+        throw linkErr;
+      }
+    }
+  } catch {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore tmp cleanup error.
+    }
+    const concurrentId = readExisting();
+    if (concurrentId) {
+      return concurrentId;
+    }
+  }
+  return newId;
+}
+
 /**
  * Runs a headless terminal resource-provider worker that subscribes to a TabGrid
  * coordinator, executes tasks using `@tabgrid/engine`, streams human-readable or
@@ -3291,6 +4927,13 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
   if (opts.signal?.aborted) {
     return 0;
   }
+
+  const resolvedWorkerId = resolvePersistentWorkerId({
+    explicitWorkerId: opts.workerId,
+    workerName,
+    ephemeralId: opts.ephemeralId,
+    workerIdDir: opts.workerIdDir
+  });
 
   let coordinatorOrigin: string | null = null;
   try {
@@ -3347,30 +4990,55 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
   }
   const client = new GridClient(normalizedUrl, clientOptions);
   const batteryReader = opts.readBattery ?? readHostBattery;
+  const gpuCacheState = createPeriodicGpuTelemetryCache();
+  const gpuTelemetryReader =
+    opts.samplePeriodicGpuTelemetry ??
+    (() =>
+      samplePeriodicGpuTelemetry({
+        capabilities: node.getCapabilities(),
+        cacheState: gpuCacheState
+      }));
   const origHeartbeat = client.heartbeat.bind(client);
   client.heartbeat = async (workerId, body = {}) => {
     if (body.telemetry) {
-      const battery = await batteryReader().catch(() => undefined);
-      if (battery) {
+      const [battery, gpu] = await Promise.all([
+        body.telemetry.batteryLevel === undefined
+          ? batteryReader().catch(() => undefined)
+          : Promise.resolve(undefined),
+        body.telemetry.gpu === undefined
+          ? gpuTelemetryReader().catch(() => undefined)
+          : Promise.resolve(undefined)
+      ]);
+      if (battery || gpu) {
         const enrichedTelemetry: RunnerPerformanceTelemetry = {
           ...body.telemetry,
-          ...(body.telemetry.batteryLevel === undefined
+          ...(battery && body.telemetry.batteryLevel === undefined
             ? { batteryLevel: battery.batteryLevel }
             : {}),
-          ...(body.telemetry.batteryCharging === undefined &&
+          ...(battery &&
+          body.telemetry.batteryCharging === undefined &&
           battery.batteryCharging !== undefined
             ? { batteryCharging: battery.batteryCharging }
-            : {})
+            : {}),
+          ...(gpu && body.telemetry.gpu === undefined ? { gpu } : {})
         };
         return origHeartbeat(workerId, { ...body, telemetry: enrichedTelemetry });
       }
     }
     return origHeartbeat(workerId, body);
   };
+  const diskAssetCache = new AssetDiskCache({
+    cacheDir: opts.assetCacheDir,
+    maxBytes: opts.assetCacheMaxBytes,
+    baseUrl: normalizedUrl,
+    ...(sameOriginAuthFetch ? { fetchImpl: sameOriginAuthFetch } : {})
+  });
   const registry = createDefaultRegistry({ baseUrl: normalizedUrl });
   registry.register(
     new CommandExecutor({
       enabled: allowTrustedCommands,
+      coordinatorUrl: normalizedUrl,
+      assetCache: diskAssetCache,
       ...(opts.allowedCommandPrefixes !== undefined
         ? { allowedCommandPrefixes: opts.allowedCommandPrefixes }
         : {})
@@ -3589,7 +5257,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
     client,
     registry,
     cache,
-    workerId: opts.workerId,
+    workerId: resolvedWorkerId,
     workerName,
     tags: opts.tags,
     maxConcurrency: concurrency,
@@ -3614,7 +5282,8 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
         loadOnnxRuntime: opts.loadOnnxRuntime,
         probeNvidiaGpu: opts.probeNvidiaGpu,
         probeAppleSiliconGpu: opts.probeAppleSiliconGpu,
-        probePythonMlStack: opts.probePythonMlStack
+        probePythonMlStack: opts.probePythonMlStack,
+        detectPythonMlEnvironment: opts.detectPythonMlEnvironment
       });
       configureNativeBackends(probed);
       const hasGpu =
@@ -3843,6 +5512,30 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
         );
       }
     }
+
+    const hasActiveCommand = snapshot.activeTasks.some((t) => t.executor === 'command');
+    const isIdleForDeferred = deferredRequireFullIdle
+      ? snapshot.activeTasks.length === 0
+      : !hasActiveCommand;
+    if (
+      deferredRestartReason &&
+      isIdleForDeferred &&
+      !restartRequested &&
+      !draining &&
+      (state === 'running' || state === 'paused')
+    ) {
+      const reason = deferredRestartReason;
+      deferredRestartReason = null;
+      deferredRequireFullIdle = false;
+      restartRequested = true;
+      emitActivity({
+        id: `reload-${++reloadSeq}`,
+        timestamp: Date.now(),
+        level: 'info',
+        message: `Active task(s) finished – executing deferred restart (${reason})`
+      });
+      triggerDrain(reason);
+    }
   };
 
   const unsubscribeState = node.onStateChange(handleStateChange);
@@ -3876,12 +5569,33 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
   let reloadSeq = 0;
   let knownBuildVersion: string | undefined;
   let restartRequested = false;
+  let deferredRestartReason: string | null = null;
+  let deferredRequireFullIdle = false;
+
+  const hasActiveCommandTask = (): boolean =>
+    node.getActiveTasks().some((t) => t.executor === 'command');
 
   const checkBuildVersionCandidate = (
-    rawVersion: unknown,
+    rawCandidate: unknown,
     sourceLabel: string
   ): void => {
-    const trimmed = typeof rawVersion === 'string' ? rawVersion.trim() : '';
+    let trimmed = '';
+    if (typeof rawCandidate === 'string') {
+      trimmed = rawCandidate.trim();
+    } else if (
+      typeof rawCandidate === 'object' &&
+      rawCandidate !== null &&
+      !Array.isArray(rawCandidate)
+    ) {
+      const obj = rawCandidate as {
+        workerBundleVersion?: unknown;
+        buildVersion?: unknown;
+      };
+      const bundleVer =
+        typeof obj.workerBundleVersion === 'string' ? obj.workerBundleVersion.trim() : '';
+      const buildVer = typeof obj.buildVersion === 'string' ? obj.buildVersion.trim() : '';
+      trimmed = bundleVer || buildVer;
+    }
     if (!trimmed) {
       return;
     }
@@ -3890,6 +5604,18 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
       return;
     }
     if (trimmed !== knownBuildVersion && !restartRequested) {
+      if (hasActiveCommandTask()) {
+        if (!deferredRestartReason) {
+          deferredRestartReason = 'buildVersion-mismatch';
+          emitActivity({
+            id: `reload-${++reloadSeq}`,
+            timestamp: Date.now(),
+            level: 'info',
+            message: `Coordinator version mismatch (${knownBuildVersion} -> ${trimmed} via ${sourceLabel}) – deferring restart until active command task(s) finish`
+          });
+        }
+        return;
+      }
       restartRequested = true;
       emitActivity({
         id: `reload-${++reloadSeq}`,
@@ -3914,8 +5640,11 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
         await res.body?.cancel().catch(() => {});
         return;
       }
-      const data = (await res.json()) as { buildVersion?: unknown };
-      checkBuildVersionCandidate(data?.buildVersion, sourceLabel);
+      const data = (await res.json()) as {
+        workerBundleVersion?: unknown;
+        buildVersion?: unknown;
+      };
+      checkBuildVersionCandidate(data, sourceLabel);
     } catch {
       // Ignore transient version check errors.
     }
@@ -3944,15 +5673,31 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
       const ev = parsed as {
         type?: unknown;
         timestamp?: unknown;
-        data?: { workerId?: unknown; reason?: unknown; buildVersion?: unknown };
+        data?: {
+          workerId?: unknown;
+          reason?: unknown;
+          whenIdle?: unknown;
+          mode?: unknown;
+          workerBundleVersion?: unknown;
+          buildVersion?: unknown;
+        };
       };
       const type = typeof ev.type === 'string' ? ev.type : eventName;
       if (type === 'snapshot') {
-        checkBuildVersionCandidate(ev.data?.buildVersion, 'sse-snapshot');
+        checkBuildVersionCandidate(ev.data, 'sse-snapshot');
         return;
       }
-      if (type === 'worker.telemetry_pull_req') {
-        node.handleExternalEvent(parsed as GridEvent);
+      if (
+        type === 'worker.telemetry_pull_req' ||
+        type === 'task.cancelled' ||
+        type === 'job.created' ||
+        type === 'task.requeued'
+      ) {
+        const gridEvent =
+          typeof ev.type === 'string'
+            ? (parsed as GridEvent)
+            : ({ ...ev, type } as GridEvent);
+        node.handleExternalEvent(gridEvent);
         return;
       }
       if (type !== 'worker.reload') {
@@ -3986,7 +5731,41 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
         level: 'info',
         message: `Reload requested for ${targetLabel} – buildVersion=${buildVersion}${reasonSuffix}`
       });
-      if (!restartRequested) {
+      if (data?.mode === 'hard') {
+        deferredRestartReason = null;
+        deferredRequireFullIdle = false;
+        restartRequested = true;
+        draining = true;
+        if (!stopPromise) {
+          if (jsonMode) {
+            emitJson({
+              event: 'draining',
+              timestamp: Date.now(),
+              reason: 'worker.reload (hard)',
+              ...(subscribedWorkerId ? { workerId: subscribedWorkerId } : {})
+            });
+          } else {
+            stdout('Received worker.reload (hard); stopping immediately...');
+          }
+        }
+        const hardStop = node
+          .stopNow()
+          .catch(() => {})
+          .finally(() => {
+            abortSse();
+            resolveStopped?.();
+          });
+        if (!stopPromise) {
+          stopPromise = hardStop;
+        }
+      } else if (data?.whenIdle === true && node.getActiveTasks().length > 0) {
+        if (!restartRequested && !deferredRestartReason) {
+          deferredRestartReason = 'worker.reload';
+          deferredRequireFullIdle = true;
+        }
+      } else if (!restartRequested) {
+        deferredRestartReason = null;
+        deferredRequireFullIdle = false;
         restartRequested = true;
         triggerDrain('worker.reload');
       }
@@ -4136,7 +5915,6 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
       return;
     }
     draining = true;
-    abortSse();
     if (jsonMode) {
       emitJson({
         event: 'draining',
@@ -4151,6 +5929,7 @@ export async function runTerminalWorker(opts: TerminalWorkerOptions): Promise<nu
       .drainAndStop()
       .catch(() => node.stopNow().catch(() => {}))
       .finally(() => {
+        abortSse();
         resolveStopped?.();
       });
   };

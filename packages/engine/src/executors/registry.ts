@@ -1,9 +1,11 @@
 import type { ExecutorKind } from '@tabgrid/protocol';
 import { BuiltinDemoExecutor } from './builtin_demo.js';
 import { JsModuleExecutor } from './js_module.js';
+import { OnnxRuntimeExecutor, type OnnxSessionCache, type OrtRuntimeLike } from './onnx.js';
 import type { TaskExecutor } from './types.js';
 import { WasmKernelExecutor } from './wasm_kernel.js';
 import { WebGpuComputeExecutor } from './webgpu_compute.js';
+import type { WorkerFactory } from './worker_bridge.js';
 
 /**
  * Registry mapping ExecutorKind identifiers to concrete TaskExecutor instances.
@@ -33,6 +35,11 @@ export interface DefaultRegistryOptions {
   baseUrl?: string;
   sameOriginOnly?: boolean;
   allowedOrigins?: string[];
+  workerFactory?: WorkerFactory;
+  ort?: OrtRuntimeLike;
+  ortUrl?: string;
+  onnxSessionCache?: OnnxSessionCache;
+  maxOnnxSessions?: number;
 }
 
 /**
@@ -41,15 +48,32 @@ export interface DefaultRegistryOptions {
 export function createDefaultRegistry(
   options: DefaultRegistryOptions = {},
 ): ExecutorRegistry {
-  return new ExecutorRegistry()
+  const registry = new ExecutorRegistry()
     .register(
       new JsModuleExecutor({
         baseUrl: options.baseUrl,
         sameOriginOnly: options.sameOriginOnly,
         allowedOrigins: options.allowedOrigins,
+        workerFactory: options.workerFactory,
+        ort: options.ort,
+        ortUrl: options.ortUrl,
+        sessionCache: options.onnxSessionCache,
+        maxOnnxSessions: options.maxOnnxSessions,
       }),
     )
     .register(new WasmKernelExecutor())
     .register(new WebGpuComputeExecutor())
     .register(new BuiltinDemoExecutor());
+
+  if (options.ort) {
+    registry.register(
+      new OnnxRuntimeExecutor({
+        ort: options.ort,
+        sessionCache: options.onnxSessionCache,
+        maxSessions: options.maxOnnxSessions,
+      }),
+    );
+  }
+
+  return registry;
 }

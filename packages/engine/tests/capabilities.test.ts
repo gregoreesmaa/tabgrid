@@ -1315,6 +1315,154 @@ describe('OpfsAssetCache', () => {
       }
     }
   });
+
+  it('keys OPFS filenames by sha256 to prevent asset.id collisions, writes Uint8Array directly, and evicts LRU entries at opfsMaxBytes', async () => {
+    const writtenChunks: unknown[] = [];
+    const files = new Map<string, { data: ArrayBuffer; lastModified: number }>();
+    let clock = 100;
+    const dir = {
+      async getDirectoryHandle() {
+        return dir;
+      },
+      async getFileHandle(name: string, options?: { create?: boolean }) {
+        if (!files.has(name)) {
+          if (!options?.create) {
+            throw new DOMException(`File not found: ${name}`, 'NotFoundError');
+          }
+          files.set(name, { data: new ArrayBuffer(0), lastModified: ++clock });
+        }
+        return {
+          kind: 'file' as const,
+          async getFile() {
+            const entry = files.get(name)!;
+            return {
+              size: entry.data.byteLength,
+              lastModified: entry.lastModified,
+              async arrayBuffer() {
+                return entry.data.slice(0);
+              }
+            };
+          },
+          async createWritable() {
+            let pending = new ArrayBuffer(0);
+            return {
+              async write(chunk: ArrayBuffer | Uint8Array) {
+                writtenChunks.push(chunk);
+                if (chunk instanceof Uint8Array) {
+                  pending = chunk.buffer.slice(
+                    chunk.byteOffset,
+                    chunk.byteOffset + chunk.byteLength
+                  );
+                } else {
+                  pending = chunk.slice(0);
+                }
+              },
+              async close() {
+                files.set(name, { data: pending, lastModified: ++clock });
+              }
+            };
+          }
+        };
+      },
+      async removeEntry(name: string) {
+        files.delete(name);
+      },
+      async *entries() {
+        for (const name of files.keys()) {
+          yield [name, await dir.getFileHandle(name)] as const;
+        }
+      }
+    };
+    setMockNavigator({ storage: { getDirectory: vi.fn().mockResolvedValue(dir) } });
+
+    const bytesA = new TextEncoder().encode('exp-a');
+    const bytesB = new TextEncoder().encode('exp-b');
+    const hashA = await sha256Hex(bytesA);
+    const hashB = await sha256Hex(bytesB);
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/a')) {
+        return new Response(bytesA, { status: 200 });
+      }
+      if (url.includes('/b')) {
+        return new Response(bytesB, { status: 200 });
+      }
+      return new Response(new Uint8Array([1, 2, 3, 4, 5]), { status: 200 });
+    });
+
+    const cache = new OpfsAssetCache({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      opfsMaxBytes: 12
+    });
+
+    // Two different experiments sharing asset.id='weights' with distinct sha256 hashes do NOT collide.
+    const outA = await cache.getOrFetch({
+      id: 'weights',
+      url: 'https://example.com/a',
+      sha256: hashA
+    });
+    const outB = await cache.getOrFetch({
+      id: 'weights',
+      url: 'https://example.com/b',
+      sha256: hashB
+    });
+
+    expect(new Uint8Array(outA)).toEqual(bytesA);
+    expect(new Uint8Array(outB)).toEqual(bytesB);
+    expect(writtenChunks.length).toBe(2);
+    expect(writtenChunks.every((c) => c instanceof Uint8Array)).toBe(true);
+    expect(files.has(`sha256-${hashA}`)).toBe(true);
+    expect(files.has(`sha256-${hashB}`)).toBe(true);
+    expect(await cache.has(hashA)).toBe(true);
+    expect(await cache.has(`sha256:${hashB}`)).toBe(true);
+
+    // Touch hashA (read hit) so hashB becomes LRU, then fetch a 5-byte asset (5+5+5=15 > 12).
+    const hitA = await cache.getOrFetch({
+      id: 'weights',
+      url: 'https://example.com/a',
+      sha256: hashA
+    });
+    expect(new Uint8Array(hitA)).toEqual(bytesA);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const bytesC = new Uint8Array([10, 20, 30, 40, 50]);
+    const hashC = await sha256Hex(bytesC);
+    fetchMock.mockResolvedValueOnce(new Response(bytesC, { status: 200 }));
+    await cache.getOrFetch({
+      id: 'weights',
+      url: 'https://example.com/c',
+      sha256: hashC
+    });
+
+    // hashB (LRU) was evicted from OPFS while hashA and hashC remain (total 10 <= 12).
+    expect(files.has(`sha256-${hashB}`)).toBe(false);
+    expect(files.has(`sha256-${hashA}`)).toBe(true);
+    expect(files.has(`sha256-${hashC}`)).toBe(true);
+    expect(await cache.getStats()).toEqual({
+      entries: 2,
+      totalBytes: 10,
+      backend: 'opfs'
+    });
+
+    // A fresh OpfsAssetCache opening the existing OPFS directory discovers pre-existing
+    // entries ordered by lastModified and evicts the oldest one when exceeding opfsMaxBytes.
+    const cache2 = new OpfsAssetCache({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      opfsMaxBytes: 12
+    });
+    const bytesD = new Uint8Array([9, 8, 7, 6, 5]);
+    const hashD = await sha256Hex(bytesD);
+    fetchMock.mockResolvedValueOnce(new Response(bytesD, { status: 200 }));
+    await cache2.getOrFetch({
+      id: 'weights',
+      url: 'https://example.com/d',
+      sha256: hashD
+    });
+    expect(files.has(`sha256-${hashA}`)).toBe(false);
+    expect(files.has(`sha256-${hashC}`)).toBe(true);
+    expect(files.has(`sha256-${hashD}`)).toBe(true);
+  });
 });
 
 describe('WakeLockManager', () => {

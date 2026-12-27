@@ -51,7 +51,12 @@ export type JobStatus =
   | 'failed'
   | 'cancelled';
 
-export type WorkerStatus = 'online' | 'busy' | 'reconnecting' | 'offline';
+export type WorkerStatus =
+  | 'online'
+  | 'busy'
+  | 'draining'
+  | 'reconnecting'
+  | 'offline';
 
 export type WorkerLogStream =
   | 'stdout'
@@ -254,6 +259,12 @@ export interface DeviceCapabilities {
   workerVersion?: string;
   /** Optional per-asset byte ceiling advertised by memory-constrained workers (e.g. 32 MiB on iOS/iPadOS). */
   maxAssetBytes?: number;
+  /** Detected Python interpreter and installed packages on CLI/native workers. */
+  python?: {
+    path: string;
+    version?: string;
+    packages?: Record<string, string | boolean>;
+  };
   /** Arbitrary user- or runtime-assigned capability tags. */
   tags: string[];
 }
@@ -265,6 +276,10 @@ export interface TaskRequirements {
   npu?: boolean;
   requireCommand?: boolean;
   requireNativeGpu?: boolean;
+  /** Allow software WebGPU renderers (e.g. SwiftShader, llvmpipe) when `webgpu: true`. */
+  allowSoftwareWebGpu?: boolean;
+  /** Hint/constraint requesting exclusive GPU access on the worker. */
+  gpuExclusive?: boolean;
   minCores?: number;
   minMemoryGb?: number;
   minBufferBytes?: number;
@@ -285,6 +300,7 @@ export interface CommandTaskPayload {
   metricPattern?: string;
   verifyOutputs?: string[];
   requestedBackend?: string;
+  scriptAsset?: string;
 }
 
 export interface CommandOutputFileHash {
@@ -371,21 +387,25 @@ export interface TaskRecord {
 export interface JobSpec {
   id?: string;
   name: string;
+  owner?: string;
   description?: string;
   metadata?: Record<string, unknown>;
   defaultRequirements?: TaskRequirements;
   defaultAssets?: AssetRef[];
   priority?: number;
+  dependsOn?: string[];
   tasks: TaskSpec[];
 }
 
 export interface JobRecord {
   id: string;
   name: string;
+  owner?: string;
   description?: string;
   metadata?: Record<string, unknown>;
   status: JobStatus;
   priority: number;
+  dependsOn?: string[];
   totalTasks: number;
   pendingTasks: number;
   leasedTasks: number;
@@ -476,19 +496,37 @@ export type DiagnosticCategory =
 export interface WorkerReloadRequest {
   workerId?: string;
   reason?: string;
+  whenIdle?: boolean;
+  mode?: 'soft' | 'hard';
 }
 
 export interface WorkerReloadResponse {
   ok: true;
   workerId?: string;
   reason?: string;
+  whenIdle?: boolean;
+  mode?: 'soft' | 'hard';
   buildVersion: string;
+  uiBuildVersion?: string;
+  workerBundleVersion?: string;
   deliveredAt: number;
+}
+
+export interface HealthResponse {
+  ok: true;
+  buildVersion: string;
+  uiBuildVersion?: string;
+  workerBundleVersion?: string;
+  uptimeMs: number;
+  now: number;
+  httpsUrl?: string;
 }
 
 export interface ClusterSnapshot {
   timestamp: number;
   buildVersion?: string;
+  uiBuildVersion?: string;
+  workerBundleVersion?: string;
   httpsUrl?: string;
   stats: ClusterStats;
   workers: WorkerRecord[];
@@ -590,7 +628,15 @@ export type GridEvent =
   | {
       type: 'worker.reload';
       timestamp: number;
-      data: { workerId?: string; reason?: string; buildVersion?: string };
+      data: {
+        workerId?: string;
+        reason?: string;
+        whenIdle?: boolean;
+        mode?: 'soft' | 'hard';
+        buildVersion?: string;
+        uiBuildVersion?: string;
+        workerBundleVersion?: string;
+      };
     }
   | {
       type: 'worker.telemetry_pull_req';

@@ -6,8 +6,10 @@ export {
   IOS_MAX_ASSET_BYTES,
   LOW_GPU_GFLOPS_THRESHOLD,
   WASM_SIMD_PROBE,
+  applyWebgpuQuarantine,
   benchmarkCpuGflops,
   benchmarkGpuGflops,
+  classifyWebGpuFailure,
   computeRobustMedian,
   detectWasmSimd,
   formatDeviceSummary,
@@ -18,7 +20,8 @@ export {
   type BenchmarkCpuOptions,
   type BenchmarkGpuOptions,
   type ConstrainedBrowserContext,
-  type ProbeCapabilitiesOptions
+  type ProbeCapabilitiesOptions,
+  type WebGpuFailureKind
 } from './capabilities.js';
 export * from './opfs_cache.js';
 export * from './wake_lock.js';
@@ -30,6 +33,7 @@ export type {
   SaveCheckpointOptions
 } from './executors/types.js';
 export * from './client.js';
+export * from './gpu_lock.js';
 export * from './paint_yield.js';
 export * from './worker_host.js';
 export * from './scheduler.js';

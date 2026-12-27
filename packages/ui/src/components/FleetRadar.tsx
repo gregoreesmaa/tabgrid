@@ -57,6 +57,7 @@ const TIER_META: Record<NodeTier, TierMeta> = {
 const STATUS_COLORS = {
   online: '#10b981',
   busy: '#6366f1',
+  draining: '#f59e0b',
   reconnecting: '#fbbf24',
   offline: '#64748b'
 } as const;
@@ -111,6 +112,8 @@ function statusDotColor(status: WorkerRecord['status']): string {
       return STATUS_COLORS.busy;
     case 'online':
       return STATUS_COLORS.online;
+    case 'draining':
+      return STATUS_COLORS.draining;
     case 'reconnecting':
       return STATUS_COLORS.reconnecting;
     case 'offline':
@@ -188,6 +191,7 @@ function statusBadgeClass(status: WorkerRecord['status']): string {
       return 'border-indigo-500/25 bg-indigo-500/10 text-indigo-300 light:text-indigo-700';
     case 'online':
       return 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300 light:text-emerald-700';
+    case 'draining':
     case 'reconnecting':
       return 'border-amber-500/25 bg-amber-500/10 text-amber-300 light:text-amber-700';
     case 'offline':
@@ -280,6 +284,7 @@ export function FleetRadar(props: FleetRadarProps) {
   const counts = createMemo(() => {
     let online = 0;
     let busy = 0;
+    let draining = 0;
     let reconnecting = 0;
     let offline = 0;
     let webgpu = 0;
@@ -290,6 +295,8 @@ export function FleetRadar(props: FleetRadarProps) {
         busy += 1;
       } else if (w.status === 'online') {
         online += 1;
+      } else if (w.status === 'draining') {
+        draining += 1;
       } else if (w.status === 'reconnecting') {
         reconnecting += 1;
       } else {
@@ -306,6 +313,7 @@ export function FleetRadar(props: FleetRadarProps) {
       active: online + busy,
       online,
       busy,
+      draining,
       reconnecting,
       offline,
       webgpu,
@@ -433,6 +441,7 @@ export function FleetRadar(props: FleetRadarProps) {
     const parts = [
       `Cluster topology radar: ${c.active} of ${c.total} ${c.total === 1 ? 'device' : 'devices'} online`,
       c.busy > 0 ? `${c.busy} busy` : null,
+      c.draining > 0 ? `${c.draining} draining` : null,
       c.reconnecting > 0 ? `${c.reconnecting} reconnecting` : null,
       c.webgpu > 0 ? `${c.webgpu} WebGPU` : null,
       c.nativeGpu > 0 ? `${c.nativeGpu} native GPU` : null,
@@ -497,6 +506,15 @@ export function FleetRadar(props: FleetRadarProps) {
             />
             Working
           </span>
+          <Show when={counts().draining > 0}>
+            <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <span
+                class="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{ background: STATUS_COLORS.draining }}
+              />
+              Draining
+            </span>
+          </Show>
           <Show when={counts().reconnecting > 0}>
             <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
               <span

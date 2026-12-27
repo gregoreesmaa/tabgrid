@@ -80,14 +80,37 @@ CREATE INDEX IF NOT EXISTS idx_task_executions_job_id
   ON task_executions (job_id);
 `;
 
+const WORKERS_BODY_SQL = `(
+  id TEXT PRIMARY KEY,
+  name TEXT,
+  status TEXT NOT NULL CHECK (status IN ('online', 'busy', 'draining', 'reconnecting', 'offline')),
+  capabilities_json TEXT NOT NULL,
+  active_task_id TEXT,
+  active_lease_token TEXT,
+  completed_tasks INTEGER NOT NULL DEFAULT 0,
+  failed_tasks INTEGER NOT NULL DEFAULT 0,
+  last_heartbeat_at INTEGER NOT NULL,
+  connected_at INTEGER NOT NULL,
+  user_agent TEXT,
+  telemetry_json TEXT,
+  goal_json TEXT
+)`;
+
+const WORKERS_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_workers_status_heartbeat
+  ON workers (status, last_heartbeat_at);
+`;
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS jobs (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
+  owner TEXT,
   description TEXT,
   metadata_json TEXT,
   status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'failed', 'cancelled')),
   priority REAL NOT NULL DEFAULT 0,
+  depends_on_json TEXT,
   total_tasks INTEGER NOT NULL,
   pending_tasks INTEGER NOT NULL,
   leased_tasks INTEGER NOT NULL,
@@ -99,21 +122,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   finished_at INTEGER
 );
 
-CREATE TABLE IF NOT EXISTS workers (
-  id TEXT PRIMARY KEY,
-  name TEXT,
-  status TEXT NOT NULL CHECK (status IN ('online', 'busy', 'reconnecting', 'offline')),
-  capabilities_json TEXT NOT NULL,
-  active_task_id TEXT,
-  active_lease_token TEXT,
-  completed_tasks INTEGER NOT NULL DEFAULT 0,
-  failed_tasks INTEGER NOT NULL DEFAULT 0,
-  last_heartbeat_at INTEGER NOT NULL,
-  connected_at INTEGER NOT NULL,
-  user_agent TEXT,
-  telemetry_json TEXT,
-  goal_json TEXT
-);
+CREATE TABLE IF NOT EXISTS workers ${WORKERS_BODY_SQL};
 
 CREATE TABLE IF NOT EXISTS tasks ${TASKS_BODY_SQL};
 
@@ -165,6 +174,11 @@ CREATE INDEX IF NOT EXISTS idx_diagnostic_events_cat_time
   ON diagnostic_events (category, timestamp DESC);
 `;
 
+const JOB_MIGRATIONS: ReadonlyArray<{ name: string; definition: string }> = [
+  { name: 'owner', definition: 'TEXT' },
+  { name: 'depends_on_json', definition: 'TEXT' }
+];
+
 const TASK_MIGRATIONS: ReadonlyArray<{ name: string; definition: string }> = [
   { name: 'checkpoint_json', definition: 'TEXT' },
   { name: 'goal_json', definition: 'TEXT' },
@@ -214,12 +228,16 @@ function getTableColumnNames(db: DatabaseSync, tableName: string): string[] {
   return rows.map((row) => row.name);
 }
 
-function getTableIndexSqls(db: DatabaseSync, tableName: string): string[] {
+function getTableObjectSqls(
+  db: DatabaseSync,
+  tableName: string,
+  objectType: 'index' | 'trigger'
+): string[] {
   const rows = db
     .prepare(
-      "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL"
+      'SELECT sql FROM sqlite_master WHERE type = ? AND tbl_name = ? AND sql IS NOT NULL'
     )
-    .all(tableName) as Array<{ sql: string }>;
+    .all(objectType, tableName) as Array<{ sql: string }>;
   return rows.map((row) => row.sql);
 }
 
@@ -230,7 +248,8 @@ function recreateTableWithBody(
   defaultIndexesSql?: string
 ): void {
   const tmpName = `${tableName}__migrated`;
-  const existingIndexes = getTableIndexSqls(db, tableName);
+  const existingIndexes = getTableObjectSqls(db, tableName, 'index');
+  const existingTriggers = getTableObjectSqls(db, tableName, 'trigger');
 
   db.exec(`DROP TABLE IF EXISTS ${tmpName};`);
   db.exec(`CREATE TABLE ${tmpName} ${bodySql};`);
@@ -251,6 +270,9 @@ function recreateTableWithBody(
   if (defaultIndexesSql) {
     db.exec(defaultIndexesSql);
   }
+  for (const triggerSql of existingTriggers) {
+    db.exec(triggerSql);
+  }
 }
 
 function recreateGenericExecutorTable(
@@ -259,7 +281,8 @@ function recreateGenericExecutorTable(
   originalSql: string
 ): void {
   const tmpName = `${tableName}__migrated`;
-  const existingIndexes = getTableIndexSqls(db, tableName);
+  const existingIndexes = getTableObjectSqls(db, tableName, 'index');
+  const existingTriggers = getTableObjectSqls(db, tableName, 'trigger');
   const patchedSql = originalSql
     .replace(
       new RegExp(
@@ -287,6 +310,9 @@ function recreateGenericExecutorTable(
 
   for (const indexSql of existingIndexes) {
     db.exec(indexSql);
+  }
+  for (const triggerSql of existingTriggers) {
+    db.exec(triggerSql);
   }
 }
 
@@ -339,14 +365,52 @@ function migrateExecutorCheckConstraints(db: DatabaseSync): void {
   }
 }
 
+function needsWorkerDrainingMigration(sql: string | null): boolean {
+  if (!sql) {
+    return false;
+  }
+  return /CHECK\s*\(\s*status\s+IN\s*\(/i.test(sql) && !/'draining'/i.test(sql);
+}
+
+function migrateWorkersStatusCheckConstraint(db: DatabaseSync): void {
+  const workersSql = getTableSql(db, 'workers');
+  if (!needsWorkerDrainingMigration(workersSql)) {
+    return;
+  }
+
+  const fkRow = db.prepare('PRAGMA foreign_keys').get() as { foreign_keys?: number } | undefined;
+  const hadForeignKeys = fkRow?.foreign_keys === 1;
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN;');
+    try {
+      recreateTableWithBody(db, 'workers', WORKERS_BODY_SQL, WORKERS_INDEXES_SQL);
+      db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback error when transaction is already inactive.
+      }
+      throw err;
+    }
+  } finally {
+    if (hadForeignKeys) {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+}
+
 /**
  * Creates the normalized coordinator tables and indexes if they do not exist,
  * and applies safe idempotent column and CHECK-constraint migrations for existing databases.
  */
 export function initSchema(db: DatabaseSync): void {
   db.exec(SCHEMA_SQL);
+  ensureColumns(db, 'jobs', JOB_MIGRATIONS);
   ensureColumns(db, 'tasks', TASK_MIGRATIONS);
   ensureColumns(db, 'workers', WORKER_MIGRATIONS);
+  migrateWorkersStatusCheckConstraint(db);
   migrateExecutorCheckConstraints(db);
 }
 

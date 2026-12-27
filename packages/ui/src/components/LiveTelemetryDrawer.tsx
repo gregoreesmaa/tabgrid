@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import type {
   LiveWorkerVitals,
   TaskGoalTelemetry,
@@ -6,16 +6,23 @@ import type {
   WorkerLiveTelemetrySnapshot,
   WorkerLogEntry
 } from '@tabgrid/protocol';
+import type { MlMetricPoint } from '../state/gridStore';
 import { formatDuration, formatPercent, formatTimestamp } from '../utils/format';
+import {
+  MetricSparkline,
+  buildLossSparklineSeries,
+  type MetricSparklineSeries
+} from './MetricSparkline';
 
 export type LiveInspectTarget =
   | { kind: 'worker'; workerId: string; workerName?: string }
-  | { kind: 'task'; taskId: string; taskKey?: string; jobName?: string };
+  | { kind: 'task'; taskId: string; taskKey?: string; jobName?: string; jobId?: string };
 
 export interface LiveTelemetryDrawerProps {
   target: LiveInspectTarget | null;
   coordinatorUrl?: string;
   authToken?: string;
+  mlMetricsHistory?: MlMetricPoint[];
   onClose: () => void;
 }
 
@@ -113,13 +120,16 @@ export function LiveTelemetryDrawer(props: LiveTelemetryDrawerProps) {
   const [data, setData] = createSignal<WorkerLiveTelemetrySnapshot | TaskLiveLogsResponse | null>(
     null
   );
+  const [liveHistory, setLiveHistory] = createSignal<MlMetricPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = createSignal(false);
 
   let activeController: AbortController | null = null;
-  let refreshTimer: ReturnType<typeof setInterval> | null = null;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let requestSeq = 0;
+  let disposed = false;
 
   function abortInFlight() {
+    requestSeq += 1;
     if (activeController) {
       activeController.abort();
       activeController = null;
@@ -128,12 +138,32 @@ export function LiveTelemetryDrawer(props: LiveTelemetryDrawerProps) {
 
   function stopAutoRefreshTimer() {
     if (refreshTimer !== null) {
-      clearInterval(refreshTimer);
+      clearTimeout(refreshTimer);
       refreshTimer = null;
     }
   }
 
+  function scheduleAutoRefresh() {
+    stopAutoRefreshTimer();
+    if (disposed || !autoRefresh() || !props.target) {
+      return;
+    }
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      const current = props.target;
+      if (disposed || !autoRefresh() || !current) {
+        return;
+      }
+      if (activeController !== null) {
+        scheduleAutoRefresh();
+        return;
+      }
+      void fetchLiveSnapshot(current);
+    }, AUTO_REFRESH_INTERVAL_MS);
+  }
+
   async function fetchLiveSnapshot(target: LiveInspectTarget): Promise<void> {
+    stopAutoRefreshTimer();
     abortInFlight();
     const controller = new AbortController();
     activeController = controller;
@@ -174,6 +204,54 @@ export function LiveTelemetryDrawer(props: LiveTelemetryDrawerProps) {
         return;
       }
       setData(parsed);
+      const rawMetrics = parsed.metrics ?? parsed.goal?.metrics;
+      if (rawMetrics) {
+        const loss =
+          typeof rawMetrics.loss === 'number' && Number.isFinite(rawMetrics.loss)
+            ? rawMetrics.loss
+            : typeof rawMetrics.trainLoss === 'number' && Number.isFinite(rawMetrics.trainLoss)
+              ? rawMetrics.trainLoss
+              : undefined;
+        const valLoss =
+          typeof rawMetrics.valLoss === 'number' && Number.isFinite(rawMetrics.valLoss)
+            ? rawMetrics.valLoss
+            : undefined;
+        const acc =
+          typeof rawMetrics.acc === 'number' && Number.isFinite(rawMetrics.acc)
+            ? rawMetrics.acc
+            : typeof rawMetrics.valAcc === 'number' && Number.isFinite(rawMetrics.valAcc)
+              ? rawMetrics.valAcc
+              : undefined;
+        if (loss !== undefined || valLoss !== undefined || acc !== undefined) {
+          const stepRaw =
+            typeof rawMetrics.step === 'number' && Number.isFinite(rawMetrics.step)
+              ? Math.floor(rawMetrics.step)
+              : typeof rawMetrics.round === 'number' && Number.isFinite(rawMetrics.round)
+                ? Math.floor(rawMetrics.round)
+                : undefined;
+          const pt: MlMetricPoint = {
+            ...(stepRaw !== undefined ? { step: stepRaw } : {}),
+            ...(loss !== undefined ? { loss } : {}),
+            ...(valLoss !== undefined ? { valLoss } : {}),
+            ...(acc !== undefined ? { acc } : {}),
+            ts: parsed.sampledAt || Date.now()
+          };
+          setLiveHistory((prev) => {
+            const last = prev[prev.length - 1];
+            if (
+              last &&
+              last.step === pt.step &&
+              last.loss === pt.loss &&
+              last.valLoss === pt.valLoss &&
+              last.acc === pt.acc
+            ) {
+              return prev;
+            }
+            const next = [...prev, pt];
+            return next.length > 120 ? next.slice(next.length - 120) : next;
+          });
+        }
+      }
     } catch (err) {
       if (
         seq !== requestSeq ||
@@ -189,6 +267,9 @@ export function LiveTelemetryDrawer(props: LiveTelemetryDrawerProps) {
         if (activeController === controller) {
           activeController = null;
         }
+        if (!disposed && autoRefresh() && props.target) {
+          scheduleAutoRefresh();
+        }
       }
     }
   }
@@ -199,12 +280,14 @@ export function LiveTelemetryDrawer(props: LiveTelemetryDrawerProps) {
     abortInFlight();
     if (!target) {
       setData(null);
+      setLiveHistory([]);
       setError(null);
       setLoading(false);
       setAutoRefresh(false);
       return;
     }
     setData(null);
+    setLiveHistory([]);
     setError(null);
     void fetchLiveSnapshot(target);
   });
@@ -213,18 +296,32 @@ export function LiveTelemetryDrawer(props: LiveTelemetryDrawerProps) {
     const target = props.target;
     const enabled = autoRefresh();
     stopAutoRefreshTimer();
-    if (!target || !enabled) {
+    if (!target || !enabled || disposed) {
       return;
     }
-    refreshTimer = setInterval(() => {
-      const current = props.target;
-      if (current) {
-        void fetchLiveSnapshot(current);
+    if (activeController === null) {
+      scheduleAutoRefresh();
+    }
+  });
+
+  createEffect(() => {
+    if (!props.target || typeof window === 'undefined') {
+      return;
+    }
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        props.onClose();
       }
-    }, AUTO_REFRESH_INTERVAL_MS);
+    };
+    window.addEventListener('keydown', handleWindowKeyDown);
+    onCleanup(() => {
+      window.removeEventListener('keydown', handleWindowKeyDown);
+    });
   });
 
   onCleanup(() => {
+    disposed = true;
     stopAutoRefreshTimer();
     abortInFlight();
   });
@@ -238,6 +335,45 @@ export function LiveTelemetryDrawer(props: LiveTelemetryDrawerProps) {
   const logs = (): WorkerLogEntry[] => data()?.logs ?? [];
   const stdoutTail = (): string => data()?.stdoutTail ?? '';
   const stderrTail = (): string => data()?.stderrTail ?? '';
+
+  const combinedMetricsHistory = createMemo<MlMetricPoint[]>(() => {
+    const seeded = props.mlMetricsHistory ?? [];
+    const polled = liveHistory();
+    if (seeded.length === 0 && polled.length === 0) {
+      return [];
+    }
+    const byKey = new Map<string, MlMetricPoint>();
+    for (const pt of seeded) {
+      const key = pt.step != null ? `s:${pt.step}` : `t:${pt.ts}`;
+      byKey.set(key, pt);
+    }
+    for (const pt of polled) {
+      const key = pt.step != null ? `s:${pt.step}` : `t:${pt.ts}`;
+      byKey.set(key, pt);
+    }
+    const merged = Array.from(byKey.values());
+    merged.sort((a, b) => {
+      if (a.step != null && b.step != null && a.step !== b.step) {
+        return a.step - b.step;
+      }
+      return a.ts - b.ts;
+    });
+    return merged.length > 120 ? merged.slice(merged.length - 120) : merged;
+  });
+
+  const sparklineSeries = createMemo<MetricSparklineSeries[]>(() =>
+    buildLossSparklineSeries(combinedMetricsHistory())
+  );
+
+  const latestMetricStep = createMemo(() => {
+    const pts = combinedMetricsHistory();
+    for (let i = pts.length - 1; i >= 0; i -= 1) {
+      if (pts[i]!.step !== undefined) {
+        return pts[i]!.step;
+      }
+    }
+    return undefined;
+  });
 
   return (
     <Show when={props.target}>
@@ -442,13 +578,32 @@ export function LiveTelemetryDrawer(props: LiveTelemetryDrawerProps) {
               </Show>
               <Show when={metrics() && Object.keys(metrics()!).length > 0}>
                 <For each={Object.entries(metrics()!)}>
-                  {([k, val]) => (
-                    <span class="rounded border border-border bg-elevated px-1.5 py-0.5 text-[10.5px] text-muted">
-                      {k}={Number.isInteger(val) ? val : val.toFixed(4)}
-                    </span>
-                  )}
+                  {([k, val]) => {
+                    const formatted =
+                      typeof val === 'number' && Number.isFinite(val)
+                        ? Number.isInteger(val)
+                          ? String(val)
+                          : val.toFixed(4)
+                        : String(val);
+                    return (
+                      <span class="rounded border border-border bg-elevated px-1.5 py-0.5 text-[10.5px] text-muted">
+                        {k}={formatted}
+                      </span>
+                    );
+                  }}
                 </For>
               </Show>
+            </div>
+          </Show>
+
+          <Show when={sparklineSeries().length > 0}>
+            <div data-testid="live-inspector-sparkline">
+              <MetricSparkline
+                series={sparklineSeries()}
+                height={72}
+                step={latestMetricStep()}
+                etaMs={goal()?.etaMs}
+              />
             </div>
           </Show>
 

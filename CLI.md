@@ -109,6 +109,7 @@ Subscribe the current terminal machine (desktop, laptop, Linux server, or CI run
 | `--name <host>` | `os.hostname()` | Display name for this worker |
 | `--concurrency <N>` | `1` | Total concurrent task lanes (`>= 1`) |
 | `--gpu-concurrency <N>` | Auto (`1` if GPU present) | Maximum concurrent GPU tasks (`>= 0`; `0` disables claiming GPU tasks; enforces GPU lane mutual exclusion via `allowGpu: false` when saturated) |
+| `--ephemeral-id` | `false` (or `TABGRID_EPHEMERAL_ID=1`) | Generate a fresh random worker ID instead of persisting/reusing `~/.tabgrid/worker-id-<safeName>.json` |
 | `--allow-remote-js-modules` | `false` | Opt-in to allow executing remote `http:` / `https:` `js-module` entrypoints in this Node process (see security note below) |
 | `--allow-trusted-commands` | `false` (or `TABGRID_ALLOW_TRUSTED_COMMANDS=1`) | Opt-in to execute trusted native `command` tasks (`CommandExecutor`, sets `commandExec: true` and adds `trusted-cmd` tag) |
 | `--allow-cmd <csv>` | – | Repeatable or comma-separated executable basename allowlist for `command` tasks (standalone `/join.mjs` also accepts `--allowed-command-prefixes` / `TABGRID_ALLOWED_COMMAND_PREFIXES`) |
@@ -118,10 +119,10 @@ Subscribe the current terminal machine (desktop, laptop, Linux server, or CI run
 | `--json` | `false` | Stream NDJSON lifecycle, activity, telemetry, and shutdown events |
 
 **Automatic Hardware, Native GPU, & Python ML Detection:**
-- Probes native OS CPU cores (`os.cpus()`), RAM (`os.totalmem()`), disk space (`fs.statfsSync()`), WASM SIMD, host battery status (Linux sysfs / macOS `pmset`), worker code hash (`workerVersion` as `cli-<8hex>`), and optional CPU/GPU GFLOPS micro-benchmarks.
+- Probes native OS CPU cores (`os.cpus()`), RAM (`os.totalmem()`), disk space (`fs.statfsSync()`), WASM SIMD, host battery status (Linux sysfs / macOS `pmset`), worker code hash (`workerVersion` as `cli-<8hex>`), persistent worker ID (`~/.tabgrid/worker-id-<safeName>.json`, unless `--ephemeral-id` is set), and optional CPU/GPU GFLOPS micro-benchmarks.
 - Automatically runs `nvidia-smi` (2 s timeout, silent fallback if absent) to detect local NVIDIA GPUs, populating `gpuVendor: "nvidia"`, `gpuRenderer: "<GPU Name>"`, `nativeGpuBackends: ["cuda"]`, and capability tags `nvidia`, `cuda`, and `vram-<N>gb`.
 - On macOS, probes Apple Silicon via `sysctl` (`machdep.cpu.brand_string`, `hw.memsize`, with `system_profiler SPDisplaysDataType` fallback), populating `gpuVendor: "apple"`, `gpuRenderer`, `unifiedMemoryMb`, `nativeGpuBackends` (`metal`, `mps`), and tags `apple-silicon`, `metal`, `mps`.
-- Probes Python ML frameworks (`torch` / `mlx` via `python3` / `python`, 2 s timeout), populating `mlFrameworks` (`pytorch`, `pytorch-cuda`, `pytorch-mps`, `mlx`); when `mlx` is found, also adds `mlx` to `nativeGpuBackends` and `tags`.
+- Auto-discovers Python ML environments (`detectPythonMlEnvironment`) in strict priority order: `TABGRID_PYTHON`, `~/.tabgrid-venv/bin/python` (or `~/.tabgrid-venv/Scripts/python.exe` on Windows), `python3`, and `python`. Probes `torch` (including `cuda` and `mps`), `mlx`, and `onnxruntime`, populating `capabilities.python` (`path`, `version`, `packages`), `mlFrameworks`, and forwarding `TABGRID_PYTHON` into `command` tasks; when `mlx` is found, also adds `mlx` to `nativeGpuBackends` and `tags`.
 - Optionally loads native `webgpu` (Dawn) and `onnxruntime-node` (`coreml`, `cuda`, `tensorrt`, `directml`, `cpu`, adding `onnxruntime` to `mlFrameworks`) if installed in the environment.
 - Automatically appends `node-cli` and CPU architecture (e.g., `x64`, `arm64`) tags.
 
@@ -158,6 +159,7 @@ Quick-enqueue flags:
 - `--min-cores <N>`, `--min-ram <N>`, `--min-buffer-bytes <N>`, `--min-disk-bytes <N>`
 - `--min-cpu-gflops <N>`, `--min-gpu-gflops <N>`
 - `--tag <t>` (repeatable or comma-separated)
+- `--owner <agentId>` (attach job ownership metadata `owner` / `metadata.owner`)
 - `--priority <N>`, `--max-attempts <N>`, `--timeout-ms <N>`
 - `--wait` (block until job reaches terminal status), `--timeout <sec>` (`300`), `--poll <ms>` (`1000`)
 
@@ -226,6 +228,7 @@ Enqueue a trusted native OS command or ML training job (`executor: "command"` wi
 | `--gpu` | `false` | Set `requirements.requireNativeGpu: true` to target workers with detected native GPU backends |
 | `--timeout <sec>` | `300` (for `--wait`) | Command and task timeout in seconds (`timeoutMs = round(sec * 1000)`, task timeout capped at `86400s`), plus `--wait` deadline |
 | `--name <name>` | `train:<basename>` | Custom job display name |
+| `--owner <agentId>` | – | Attach job ownership metadata (`owner` / `metadata.owner`) |
 | `--wait` | `false` | Block until terminal status, print `lastMetrics` / `stdoutTail` / `stderrTail`, and exit with the remote command's exit code |
 | `--poll <ms>` | `1000` | Poll interval in milliseconds when `--wait` is set (`>= 10`) |
 | `--json` | `false` | Emit structured JSON output |
@@ -237,11 +240,14 @@ tabgrid train \
   --cwd /srv/models/run1 \
   --tags cuda \
   --gpu \
+  --owner agent-trainer \
   --timeout 3600 \
   --name "resnet-finetune" \
   --wait \
   --json
 ```
+
+**Structured Result Output (`TABGRID_RESULT_DIR`):** Every `command` / `train` execution receives a unique temporary directory in `TABGRID_RESULT_DIR`. If the child process writes valid JSON to `$TABGRID_RESULT_DIR/result.json` (regular non-symlink file), the worker reads it before cleanup and attaches it as `structuredResult` on the task result.
 
 ---
 
@@ -258,11 +264,28 @@ tabgrid jobs --json
 
 ### `status <jobId>`
 
-Inspect a single job and all of its tasks (status, worker assignment, progress, checkpoint sequence/units/stage/`(resumed)` marker, goal ETA, attempts, timing, and errors).
+Inspect a single job and all of its tasks (status, worker assignment, progress, checkpoint sequence/units/stage/`(resumed)` marker, goal ETA, attempts, timing, and errors). Pass `--logs` to pull live or stored task logs alongside task status.
 
 ```bash
 tabgrid status job_9a7b...
-tabgrid status job_9a7b... --json
+tabgrid status job_9a7b... --logs --json
+```
+
+---
+
+### `logs <jobId|taskId>`
+
+Fetch live (via on-demand coordinator telemetry pull for leased tasks) or stored stdout/stderr tails, structured `logs`, `metrics`, `goal`, and worker `vitals` for a task or job.
+
+Flags:
+- `--task <taskId|key>` (filter to a specific task when `<id>` is a job ID)
+- `--tail <lines>` (retain only the last `N` lines of stdout/stderr/logs)
+- `--json`
+
+```bash
+tabgrid logs job_9a7b... --tail 50
+tabgrid logs job_9a7b... --task task-0 --json
+tabgrid logs tsk_4f2c... --json
 ```
 
 ---
@@ -345,7 +368,33 @@ tabgrid nodes
 tabgrid nodes --json
 ```
 
-Stale `offline` workers are automatically pruned by the coordinator reaper after `24h` (`staleOfflineWorkerRetentionMs`), or can be deleted/pruned immediately via the REST API (`DELETE /api/workers/:id[?force=1]` and `POST /api/workers/prune` – see [docs/protocol.md](docs/protocol.md)).
+Stale `offline` workers are automatically pruned by the coordinator reaper after `24h` (`staleOfflineWorkerRetentionMs`), or can be deleted/pruned immediately via `tabgrid workers prune` or the REST API (`DELETE /api/workers/:id[?force=1]` and `POST /api/workers/prune` – see [docs/protocol.md](docs/protocol.md)).
+
+---
+
+### `fleet`
+
+Print a 1-call cluster summary combining online workers (including CPU/GPU GFLOPS, capabilities, and tags), aggregate fleet GFLOPS, active jobs (with `owner`), and current queue depth (`pendingTasks` / `leasedTasks`).
+
+```bash
+tabgrid fleet
+tabgrid fleet --json
+```
+
+---
+
+### `workers prune`
+
+Prune `offline` worker records from the coordinator database (`POST /api/workers/prune`).
+
+Flags:
+- `--older-than <duration>` (e.g., `30m`, `24h`, `7d`, epoch ms, or ISO date; omit to prune all offline workers)
+- `--json`
+
+```bash
+tabgrid workers prune --json
+tabgrid workers prune --older-than 24h --json
+```
 
 ---
 
@@ -409,15 +458,18 @@ tabgrid diagnostics --source ui --limit 25 --json
 
 ### `reload`
 
-Broadcast a `worker.reload` SSE event (`POST /api/workers/reload`) to instruct connected browser tabs to reload cleanly (for example, after deploying an updated UI bundle).
+Broadcast a `worker.reload` SSE event (`POST /api/workers/reload`) to instruct connected browser tabs and CLI workers to reload cleanly (for example, after deploying an updated UI bundle). Accepts an optional positional `<workerId|all>` or `--worker <workerId>`.
 
 Flags:
-- `--worker <workerId>` (target a single worker; omit to reload all connected clients)
+- `--worker <workerId>` (target a single worker; omit or pass `all` to reload all connected clients)
+- `--when-idle` (defer reload until in-flight tasks finish)
+- `--hard` (set `mode: "hard"` for forced reload)
 - `--reason "<text>"` (optional human-readable reason)
 - `--json`
 
 ```bash
 tabgrid reload --reason "Updated WebUI bundle" --json
+tabgrid reload --when-idle --hard --reason "Kernel upgrade" --json
 tabgrid reload --worker wrk_1c9e... --reason "Refresh stale tab" --json
 ```
 
@@ -431,6 +483,68 @@ Print the TabGrid package version (`tabgrid <version>`, or `{"name":"@tabgrid/co
 tabgrid --version
 tabgrid --version --json
 ```
+
+---
+
+## Content-Addressed Assets (CAS) & Binary Task Artifacts
+
+When `--assets` is configured on `tabgrid serve`, the coordinator exposes HTTP endpoints for uploading reusable inputs and downloading binary task outputs without embedding large payloads in JSON:
+
+- **Content-Addressed Asset Store (`POST /api/assets`, `GET|HEAD /api/assets/cas/:sha256`):**
+  Stream raw bytes up to `256 MiB` (default). The coordinator computes the SHA-256 digest atomically, deduplicates identical payloads (`201 Created` on new upload, `200 OK` with `deduplicated: true` on hit), and serves immutable content at `/api/assets/cas/<sha256>` with `ETag: "<sha256>"` and `X-TabGrid-Sha256`.
+
+```bash
+# Upload an ONNX model or WASM asset to CAS
+curl -fsS -X POST "http://127.0.0.1:8765/api/assets?filename=model.onnx" \
+  --data-binary @./model.onnx
+# -> {"sha256":"...","bytes":...,"url":"/api/assets/cas/...","deduplicated":false,"filename":"model.onnx"}
+```
+
+- **Binary Task Artifacts (`POST|GET /api/tasks/:id/artifacts`, `GET|HEAD /api/tasks/:id/artifacts/:name`):**
+  Upload and retrieve per-task binary outputs (up to `128 MiB` default) stored under `<artifactsDir>/<safeTaskId>/<safeName>` (defaulting to `<assetsDir>/artifacts`):
+
+```bash
+# Upload a task artifact (name via ?name= or X-Artifact-Name header)
+curl -fsS -X POST "http://127.0.0.1:8765/api/tasks/tsk_4f2c.../artifacts?name=output.bin" \
+  --data-binary @./output.bin
+
+# List and download artifacts for a task
+curl -fsS "http://127.0.0.1:8765/api/tasks/tsk_4f2c.../artifacts"
+curl -fsS -o output.bin "http://127.0.0.1:8765/api/tasks/tsk_4f2c.../artifacts/output.bin"
+```
+
+---
+
+## MCP Stdio Server (`@tabgrid/mcp`)
+
+The `@tabgrid/mcp` package (`packages/mcp/dist/bin.js`, bin `tabgrid-mcp`) provides a zero-dependency **Model Context Protocol (JSON-RPC 2.0 over stdio)** server for AI coding agents and desktop clients. Stdout is strictly reserved for JSON-RPC frames; startup logs go to stderr.
+
+### Configuration
+
+`tabgrid-mcp` connects to the coordinator REST API using environment variables:
+
+- `TABGRID_URL` (default `http://127.0.0.1:8765`)
+- `TABGRID_TOKEN` or `TABGRID_AUTH_TOKEN` (optional Bearer token)
+- `TABGRID_CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_ID` and `TABGRID_CF_ACCESS_CLIENT_SECRET` / `CF_ACCESS_CLIENT_SECRET` (optional Cloudflare Access service token)
+
+```bash
+# Build workspaces and start the MCP stdio server
+npm run build
+node packages/mcp/dist/bin.js
+```
+
+### Exposed MCP Tools
+
+| Tool | Description |
+| --- | --- |
+| `tabgrid_fleet_status` | List workers, capabilities, GPU GFLOPS, and active/max lanes (optional `includeOffline`, `status` filters) |
+| `tabgrid_submit_job` | Submit a `JobSpec` (`name`, `tasks`, optional `owner`, `dependsOn`, `defaultRequirements`, `defaultAssets`, `priority`) |
+| `tabgrid_job_status` | Inspect job state, task states, progress, checkpoints, and errors (`jobId`) |
+| `tabgrid_job_results` | Fetch terminal task results and optional bounded `stdoutTail`/`stderrTail` (`jobId`, `tailLines`) |
+| `tabgrid_worker_telemetry` | Pull live telemetry (`live=true` default) or historical samples (`live=false`) for `workerId` |
+| `tabgrid_cancel_task` | Cancel a pending or leased task (`taskId`) |
+| `tabgrid_drain_worker` | Set a worker to `draining` and optionally trigger `reload` / `whenIdle` (`soft` or `hard`) |
+| `tabgrid_reload_workers` | Broadcast `POST /api/workers/reload` with optional `workerId`, `whenIdle`, `hard`, `mode`, and `reason` |
 
 ---
 

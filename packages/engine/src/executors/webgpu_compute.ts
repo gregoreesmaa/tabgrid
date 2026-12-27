@@ -79,6 +79,10 @@ const MAX_WORKGROUP_SIZE = 1024;
 const DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = 65535;
 const DEVICE_LOST_MESSAGE_RE =
   /(?:(?:gpu\s*)?device\b.*\b(?:lost|destroyed)\b|\b(?:lost|destroyed)\b.*(?:gpu\s*)?device\b|context\s*lost|instance\s*dropped)/i;
+const DEVICE_LOST_CONTEXT_NAME_RE = /(?:webgpu|gpudevicelost|gpuerror|\bgpu\b|devicelost)/i;
+const DEVICE_LOST_CONTEXT_MSG_RE =
+  /(?:webgpu|\bgpu\b|\bdevice\b|\badapter\b|\bwgsl\b|\bdawn\b|\bwgpu\b|context\s*lost|instance\s*dropped)/i;
+const MAX_DEVICE_LOST_CAUSE_DEPTH = 8;
 
 function safeDestroyBuffer(buffer: GpuBufferLike | undefined): void {
   if (!buffer || typeof buffer.destroy !== 'function') {
@@ -102,24 +106,59 @@ function safeDestroyDevice(device: GpuDeviceLike | undefined): void {
   }
 }
 
-function isDeviceLostError(err: unknown): boolean {
+function hasGpuDeviceContext(record: {
+  name?: unknown;
+  message?: unknown;
+  constructor?: { name?: unknown };
+}): boolean {
+  if (typeof record.name === 'string' && DEVICE_LOST_CONTEXT_NAME_RE.test(record.name)) {
+    return true;
+  }
+  if (
+    typeof record.constructor?.name === 'string' &&
+    DEVICE_LOST_CONTEXT_NAME_RE.test(record.constructor.name)
+  ) {
+    return true;
+  }
+  if (typeof record.message === 'string' && DEVICE_LOST_CONTEXT_MSG_RE.test(record.message)) {
+    return true;
+  }
+  if ('device' in record || 'adapter' in record || 'gpu' in record) {
+    return true;
+  }
+  return false;
+}
+
+function isDeviceLostError(
+  err: unknown,
+  seen: Set<unknown> = new Set(),
+  depth = 0,
+): boolean {
+  if (depth >= MAX_DEVICE_LOST_CAUSE_DEPTH) {
+    return false;
+  }
   if (!err || typeof err !== 'object') {
     return typeof err === 'string' && DEVICE_LOST_MESSAGE_RE.test(err);
   }
+  if (seen.has(err)) {
+    return false;
+  }
+  seen.add(err);
 
   const record = err as {
     name?: unknown;
     message?: unknown;
     reason?: unknown;
     cause?: unknown;
+    constructor?: { name?: unknown };
   };
   if (typeof record.name === 'string' && /devicelost/i.test(record.name)) {
     return true;
   }
-  if (
-    typeof record.reason === 'string' &&
-    (record.reason === 'destroyed' || record.reason === 'unknown')
-  ) {
+  if (record.reason === 'destroyed') {
+    return true;
+  }
+  if (record.reason === 'unknown' && hasGpuDeviceContext(record)) {
     return true;
   }
   if (
@@ -128,7 +167,7 @@ function isDeviceLostError(err: unknown): boolean {
   ) {
     return true;
   }
-  if (record.cause !== undefined && isDeviceLostError(record.cause)) {
+  if (record.cause !== undefined && isDeviceLostError(record.cause, seen, depth + 1)) {
     return true;
   }
   return false;

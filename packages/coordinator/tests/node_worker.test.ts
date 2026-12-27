@@ -1,11 +1,16 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { GridClient } from '@tabgrid/engine';
-import { validateCapabilities, type JobRecord, type TaskRecord } from '@tabgrid/protocol';
+import { GridClient, type ExecutorContext } from '@tabgrid/engine';
+import {
+  TABGRID_RESTART_EXIT_CODE,
+  validateCapabilities,
+  type JobRecord,
+  type TaskRecord
+} from '@tabgrid/protocol';
 import {
   formatDiagnosticsTable,
   formatHistoryTable,
@@ -18,6 +23,8 @@ import {
 } from '../src/cli.js';
 import {
   benchmarkNodeMultiCoreCpuGflops,
+  buildSanitizedCommandEnv,
+  CommandExecutor,
   detectOnnxExecutionProviders,
   estimateNativeGpuGflops,
   formatCapabilityBanner,
@@ -31,7 +38,10 @@ import {
   readHostBattery,
   reportCliDiagnostic,
   resetHostBatteryCache,
+  resolvePersistentWorkerId,
   runTerminalWorker,
+  sanitizeWorkerIdFileName,
+  terminateProcessTree,
   type OnnxRuntimeNodeModule
 } from '../src/node_worker.js';
 import { createCoordinatorServer, type CoordinatorServer } from '../src/server.js';
@@ -1855,6 +1865,728 @@ describe('Multi-core CPU and safe native GPU FLOPS benchmarking', () => {
       });
       expect(appleFallback.capabilities.cpuGflops).toBe(42.3);
       expect(appleFallback.capabilities.gpuGflops).toBe(3_400);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('CommandExecutor env sanitization, hardware defaults, process-tree kill, SSE cancel, and persistent workerId', () => {
+  it('strips inherited secrets and non-allowlisted host env vars while preserving runtime vars and explicit payload.env', async () => {
+    const fakeHostEnv: NodeJS.ProcessEnv = {
+      PATH: '/usr/local/bin:/usr/bin',
+      HOME: '/home/worker',
+      USERPROFILE: 'C:\\Users\\worker',
+      SystemRoot: 'C:\\Windows',
+      COMSPEC: 'C:\\Windows\\System32\\cmd.exe',
+      TEMP: '/tmp',
+      TMP: '/tmp',
+      TMPDIR: '/tmp',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'en_US.UTF-8',
+      VIRTUAL_ENV: '/opt/venv',
+      CONDA_DEFAULT_ENV: 'ml-env',
+      CARGO_HOME: '/opt/cargo',
+      RUSTUP_HOME: '/opt/rustup',
+      TABGRID_PYTHON: '/opt/venv/bin/python',
+      CUDA_HOME: '/usr/local/cuda',
+      PYTORCH_ENABLE_MPS_FALLBACK: '1',
+      OMP_NUM_THREADS: '8',
+      MKL_NUM_THREADS: '8',
+      NODE_ENV: 'production',
+      NODE_EXTRA_CA_CERTS: '/etc/ssl/certs/ca.pem',
+      // Secrets and unsafe vars that must be stripped:
+      NODE_TLS_REJECT_UNAUTHORIZED: '0',
+      TABGRID_AUTH_TOKEN: 'secret-tabgrid-auth',
+      TABGRID_TOKEN: 'secret-tabgrid',
+      CF_ACCESS_CLIENT_ID: 'cf-client-id',
+      CF_ACCESS_CLIENT_SECRET: 'cf-client-secret',
+      HF_TOKEN: 'hf_secret_123',
+      HUGGING_FACE_HUB_TOKEN: 'hf_hub_secret',
+      OPENAI_API_KEY: 'sk-openai-secret',
+      ANTHROPIC_API_KEY: 'sk-ant-secret',
+      GEMINI_API_KEY: 'gemini-secret',
+      AWS_SECRET_ACCESS_KEY: 'aws-secret',
+      GITHUB_TOKEN: 'ghp_secret',
+      GH_TOKEN: 'ghp_secret2',
+      CUSTOM_DB_PASSWORD: 'db-password',
+      SERVICE_PRIVATE_KEY: 'pem-key',
+      CARGO_REGISTRY_TOKEN: 'cargo-secret-token',
+      PYTORCH_API_KEY: 'pytorch-secret-key',
+      UNRELATED_HOST_VAR: 'should-not-leak'
+    };
+
+    const sanitized = buildSanitizedCommandEnv(
+      fakeHostEnv,
+      { HF_TOKEN: 'explicit-task-hf-token', TASK_CUSTOM_VAR: 'yes' },
+      { platform: 'linux', arch: 'x64', hasCuda: false, isGpuTask: false }
+    );
+
+    expect(sanitized.PATH).toBe('/usr/local/bin:/usr/bin');
+    expect(sanitized.HOME).toBe('/home/worker');
+    expect(sanitized.USERPROFILE).toBe('C:\\Users\\worker');
+    expect(sanitized.SystemRoot).toBe('C:\\Windows');
+    expect(sanitized.COMSPEC).toBe('C:\\Windows\\System32\\cmd.exe');
+    expect(sanitized.TEMP).toBe('/tmp');
+    expect(sanitized.TMP).toBe('/tmp');
+    expect(sanitized.TMPDIR).toBe('/tmp');
+    expect(sanitized.LANG).toBe('en_US.UTF-8');
+    expect(sanitized.LC_ALL).toBe('en_US.UTF-8');
+    expect(sanitized.VIRTUAL_ENV).toBe('/opt/venv');
+    expect(sanitized.CONDA_DEFAULT_ENV).toBe('ml-env');
+    expect(sanitized.CARGO_HOME).toBe('/opt/cargo');
+    expect(sanitized.RUSTUP_HOME).toBe('/opt/rustup');
+    expect(sanitized.TABGRID_PYTHON).toBe('/opt/venv/bin/python');
+    expect(sanitized.CUDA_HOME).toBe('/usr/local/cuda');
+    expect(sanitized.PYTORCH_ENABLE_MPS_FALLBACK).toBe('1');
+    expect(sanitized.OMP_NUM_THREADS).toBe('8');
+    expect(sanitized.MKL_NUM_THREADS).toBe('8');
+    expect(sanitized.NODE_ENV).toBe('production');
+    expect(sanitized.NODE_EXTRA_CA_CERTS).toBe('/etc/ssl/certs/ca.pem');
+
+    expect(sanitized.NODE_TLS_REJECT_UNAUTHORIZED).toBeUndefined();
+    expect(sanitized.TABGRID_AUTH_TOKEN).toBeUndefined();
+    expect(sanitized.TABGRID_TOKEN).toBeUndefined();
+    expect(sanitized.CF_ACCESS_CLIENT_ID).toBeUndefined();
+    expect(sanitized.CF_ACCESS_CLIENT_SECRET).toBeUndefined();
+    expect(sanitized.HUGGING_FACE_HUB_TOKEN).toBeUndefined();
+    expect(sanitized.OPENAI_API_KEY).toBeUndefined();
+    expect(sanitized.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(sanitized.GEMINI_API_KEY).toBeUndefined();
+    expect(sanitized.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    expect(sanitized.GITHUB_TOKEN).toBeUndefined();
+    expect(sanitized.GH_TOKEN).toBeUndefined();
+    expect(sanitized.CUSTOM_DB_PASSWORD).toBeUndefined();
+    expect(sanitized.SERVICE_PRIVATE_KEY).toBeUndefined();
+    expect(sanitized.CARGO_REGISTRY_TOKEN).toBeUndefined();
+    expect(sanitized.PYTORCH_API_KEY).toBeUndefined();
+    expect(sanitized.UNRELATED_HOST_VAR).toBeUndefined();
+
+    // Explicit payload.env overrides are preserved.
+    expect(sanitized.HF_TOKEN).toBe('explicit-task-hf-token');
+    expect(sanitized.TASK_CUSTOM_VAR).toBe('yes');
+
+    // End-to-end verification in a spawned CommandExecutor child process.
+    const saved = {
+      TABGRID_AUTH_TOKEN: process.env.TABGRID_AUTH_TOKEN,
+      HF_TOKEN: process.env.HF_TOKEN,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      CUSTOM_TEST_PASSWORD: process.env.CUSTOM_TEST_PASSWORD
+    };
+    process.env.TABGRID_AUTH_TOKEN = 'host-auth-secret';
+    process.env.HF_TOKEN = 'host-hf-secret';
+    process.env.OPENAI_API_KEY = 'host-openai-secret';
+    process.env.CUSTOM_TEST_PASSWORD = 'host-pw-secret';
+    try {
+      const exec = new CommandExecutor({ enabled: true });
+      const baseCaps = probeNodeCapabilities({ runBenchmark: false });
+      const ctx: ExecutorContext = {
+        task: {
+          id: 'tsk-env-strip',
+          jobId: 'job-env-strip',
+          key: 'env-strip',
+          executor: 'command',
+          payload: {
+            command: process.execPath,
+            args: [
+              '-e',
+              'console.log(JSON.stringify({ auth: process.env.TABGRID_AUTH_TOKEN ?? null, hf: process.env.HF_TOKEN ?? null, openai: process.env.OPENAI_API_KEY ?? null, pw: process.env.CUSTOM_TEST_PASSWORD ?? null, hasPath: Boolean(process.env.PATH), explicit: process.env.TASK_EXPLICIT_VAR ?? null }))'
+            ],
+            env: { TASK_EXPLICIT_VAR: 'ok' }
+          },
+          assets: [],
+          status: 'leased',
+          priority: 0,
+          attempts: 1,
+          maxAttempts: 1,
+          timeoutMs: 10_000,
+          progress: 0,
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        },
+        capabilities: baseCaps,
+        fetchAsset: async () => new ArrayBuffer(0),
+        reportProgress: () => {},
+        signal: new AbortController().signal
+      };
+      const res = await exec.execute(ctx);
+      expect(JSON.parse(res.stdoutTail.trim())).toEqual({
+        auth: null,
+        hf: null,
+        openai: null,
+        pw: null,
+        hasPath: true,
+        explicit: 'ok'
+      });
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) {
+          delete process.env[k];
+        } else {
+          process.env[k] = v;
+        }
+      }
+    }
+  });
+
+  it('auto-injects macOS arm64 MPS memory watermarks and non-GPU CUDA_VISIBLE_DEVICES="" unless overridden', async () => {
+    // 1) macOS arm64 MPS watermarks
+    const macEnv = buildSanitizedCommandEnv(
+      { PATH: '/usr/bin' },
+      undefined,
+      { platform: 'darwin', arch: 'arm64', hasCuda: false, isGpuTask: false }
+    );
+    expect(macEnv.PYTORCH_MPS_HIGH_WATERMARK_RATIO).toBe('0.6');
+    expect(macEnv.PYTORCH_MPS_LOW_WATERMARK_RATIO).toBe('0.4');
+
+    const macOverrideEnv = buildSanitizedCommandEnv(
+      { PATH: '/usr/bin' },
+      { PYTORCH_MPS_HIGH_WATERMARK_RATIO: '0.85' },
+      { platform: 'darwin', arch: 'arm64', hasCuda: false, isGpuTask: false }
+    );
+    expect(macOverrideEnv.PYTORCH_MPS_HIGH_WATERMARK_RATIO).toBe('0.85');
+    expect(macOverrideEnv.PYTORCH_MPS_LOW_WATERMARK_RATIO).toBe('0.4');
+
+    const linuxEnv = buildSanitizedCommandEnv(
+      { PATH: '/usr/bin' },
+      undefined,
+      { platform: 'linux', arch: 'x64', hasCuda: false, isGpuTask: false }
+    );
+    expect(linuxEnv.PYTORCH_MPS_HIGH_WATERMARK_RATIO).toBeUndefined();
+    expect(linuxEnv.PYTORCH_MPS_LOW_WATERMARK_RATIO).toBeUndefined();
+
+    // 2) CUDA_VISIBLE_DEVICES="" on CUDA node for non-GPU tasks
+    const cudaCpuEnv = buildSanitizedCommandEnv(
+      { PATH: '/usr/bin', CUDA_VISIBLE_DEVICES: '0' },
+      undefined,
+      { platform: 'linux', arch: 'x64', hasCuda: true, isGpuTask: false }
+    );
+    expect(cudaCpuEnv.CUDA_VISIBLE_DEVICES).toBe('');
+
+    const cudaGpuEnv = buildSanitizedCommandEnv(
+      { PATH: '/usr/bin', CUDA_VISIBLE_DEVICES: '0' },
+      undefined,
+      { platform: 'linux', arch: 'x64', hasCuda: true, isGpuTask: true }
+    );
+    expect(cudaGpuEnv.CUDA_VISIBLE_DEVICES).toBe('0');
+
+    const cudaExplicitOverrideEnv = buildSanitizedCommandEnv(
+      { PATH: '/usr/bin' },
+      { CUDA_VISIBLE_DEVICES: '1' },
+      { platform: 'linux', arch: 'x64', hasCuda: true, isGpuTask: false }
+    );
+    expect(cudaExplicitOverrideEnv.CUDA_VISIBLE_DEVICES).toBe('1');
+
+    // End-to-end CommandExecutor verification on a CUDA-capable node
+    const exec = new CommandExecutor({ enabled: true });
+    const cudaCaps = {
+      ...probeNodeCapabilities({ runBenchmark: false }),
+      nativeGpuBackends: ['cuda' as const],
+      gpuVendor: 'nvidia',
+      gpuRenderer: 'NVIDIA GeForce RTX 4080 SUPER'
+    };
+    const makeCudaCtx = (
+      requirements?: TaskRecord['requirements'],
+      env?: Record<string, string>
+    ): ExecutorContext => ({
+      task: {
+        id: 'tsk-cuda-env',
+        jobId: 'job-cuda-env',
+        key: 'cuda-env',
+        executor: 'command',
+        payload: {
+          command: process.execPath,
+          args: [
+            '-e',
+            'console.log(JSON.stringify({ cuda: process.env.CUDA_VISIBLE_DEVICES ?? null }))'
+          ],
+          ...(env ? { env } : {})
+        },
+        assets: [],
+        ...(requirements ? { requirements } : {}),
+        status: 'leased',
+        priority: 0,
+        attempts: 1,
+        maxAttempts: 1,
+        timeoutMs: 10_000,
+        progress: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      },
+      capabilities: cudaCaps,
+      fetchAsset: async () => new ArrayBuffer(0),
+      reportProgress: () => {},
+      signal: new AbortController().signal
+    });
+
+    const cpuRes = await exec.execute(makeCudaCtx(undefined));
+    expect(JSON.parse(cpuRes.stdoutTail.trim())).toEqual({ cuda: '' });
+
+    const gpuRes = await exec.execute(makeCudaCtx({ requireNativeGpu: true }));
+    expect(JSON.parse(gpuRes.stdoutTail.trim()).cuda).not.toBe('');
+
+    const overrideRes = await exec.execute(makeCudaCtx(undefined, { CUDA_VISIBLE_DEVICES: '0' }));
+    expect(JSON.parse(overrideRes.stdoutTail.trim())).toEqual({ cuda: '0' });
+  });
+
+  it('kills process trees on POSIX (-pid) and Windows (taskkill /T /F), and cleans up real grandchildren on abort', async () => {
+    // 1) Unit test POSIX detached process group kill (-pid SIGTERM -> SIGKILL)
+    const posixCalls: Array<{ pid: number; sig: NodeJS.Signals | number | undefined }> = [];
+    const childKillCalls: Array<NodeJS.Signals | number | undefined> = [];
+    const posixTimer = terminateProcessTree(
+      {
+        pid: 4242,
+        kill(sig) {
+          childKillCalls.push(sig);
+          return true;
+        }
+      },
+      {
+        platform: 'linux',
+        sigkillGraceMs: 25,
+        killProcess: (pid, sig) => {
+          posixCalls.push({ pid, sig });
+        }
+      }
+    );
+    expect(posixCalls).toEqual([{ pid: -4242, sig: 'SIGTERM' }]);
+    await sleep(60);
+    if (posixTimer) clearTimeout(posixTimer);
+    expect(posixCalls).toEqual([
+      { pid: -4242, sig: 'SIGTERM' },
+      { pid: -4242, sig: 'SIGKILL' }
+    ]);
+    expect(childKillCalls).toEqual([]);
+
+    // 2) Unit test Windows taskkill /T /F + fallback to child.kill on taskkill error
+    const winTaskkills: number[] = [];
+    const winFallbackKills: Array<NodeJS.Signals | number | undefined> = [];
+    const winTimer = terminateProcessTree(
+      {
+        pid: 9898,
+        kill(sig) {
+          winFallbackKills.push(sig);
+          return true;
+        }
+      },
+      {
+        platform: 'win32',
+        sigkillGraceMs: 25,
+        execTaskkill: (pid, cb) => {
+          winTaskkills.push(pid);
+          cb(new Error('taskkill simulated failure'));
+        }
+      }
+    );
+    expect(winTaskkills).toEqual([9898]);
+    expect(winFallbackKills).toContain('SIGTERM');
+    await sleep(60);
+    if (winTimer) clearTimeout(winTimer);
+    expect(winFallbackKills).toContain('SIGKILL');
+
+    // 3) Real child + grandchild termination on CommandExecutor abort
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tabgrid-tree-kill-'));
+    try {
+      const pidFile = path.join(tmpDir, 'grandchild.pid');
+      const exec = new CommandExecutor({ enabled: true, sigkillGraceMs: 150 });
+      const ac = new AbortController();
+      const childScript = [
+        'const { spawn } = require("node:child_process");',
+        'const fs = require("node:fs");',
+        'const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });',
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid), "utf8");`,
+        'console.log("GRANDCHILD_READY");',
+        'setInterval(() => {}, 1000);'
+      ].join('\n');
+
+      let ready = false;
+      const ctx: ExecutorContext = {
+        task: {
+          id: 'tsk-tree-1',
+          jobId: 'job-tree-1',
+          key: 'tree-1',
+          executor: 'command',
+          payload: { command: process.execPath, args: ['-e', childScript] },
+          assets: [],
+          status: 'leased',
+          priority: 0,
+          attempts: 1,
+          maxAttempts: 1,
+          timeoutMs: 30_000,
+          progress: 0,
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        },
+        capabilities: probeNodeCapabilities({ runBenchmark: false }),
+        fetchAsset: async () => new ArrayBuffer(0),
+        reportProgress: () => {},
+        appendLog: (_stream, _level, line) => {
+          if (line.includes('GRANDCHILD_READY')) {
+            ready = true;
+          }
+        },
+        signal: ac.signal
+      };
+
+      const execPromise = exec.execute(ctx);
+      const waitStart = Date.now();
+      while (!ready && Date.now() - waitStart < 5_000) {
+        await sleep(20);
+      }
+      expect(ready).toBe(true);
+      const grandchildPid = Number.parseInt(
+        (await readFile(pidFile, 'utf8')).trim(),
+        10
+      );
+      expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+
+      ac.abort(new Error('cancel-tree'));
+      await expect(execPromise).rejects.toThrow(/cancel-tree/);
+
+      // Wait briefly for OS process cleanup and confirm grandchild is dead.
+      const deadDeadline = Date.now() + 3_000;
+      let alive = true;
+      while (Date.now() < deadDeadline) {
+        try {
+          process.kill(grandchildPid, 0);
+          await sleep(25);
+        } catch {
+          alive = false;
+          break;
+        }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('forwards task.cancelled on CLI SSE and immediately aborts running command tasks', async () => {
+    const harness = await createHarness();
+    const admin = new GridClient(harness.url);
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tabgrid-sse-cancel-'));
+    const controller = new AbortController();
+
+    try {
+      const pidFile = path.join(tmpDir, 'sleep-child.pid');
+      const created = await admin.createJob({
+        name: 'sse-cancel-command',
+        tasks: [
+          {
+            key: 'long-sleep',
+            executor: 'command',
+            payload: {
+              command: process.execPath,
+              args: [
+                '-e',
+                `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), "utf8"); console.log("STARTED"); setInterval(() => {}, 1000);`
+              ]
+            },
+            timeoutMs: 30_000,
+            requirements: { requireCommand: true }
+          }
+        ]
+      });
+
+      const lines: string[] = [];
+      const workerPromise = runTerminalWorker({
+        url: harness.url,
+        workerId: 'term-cancel-1',
+        name: 'cancel-box',
+        workerIdDir: tmpDir,
+        allowTrustedCommands: true,
+        runBenchmark: false,
+        json: true,
+        heartbeatIntervalMs: 10_000,
+        busyHeartbeatMs: 10_000,
+        pollMinBackoffMs: 20,
+        pollMaxBackoffMs: 40,
+        signal: controller.signal,
+        loadWebGpu: async () => null,
+        loadOnnxRuntime: async () => null,
+        probeNvidiaGpu: async () => null,
+        probeAppleSiliconGpu: async () => null,
+        probePythonMlStack: async () => ({ frameworks: [], hasMlx: false }),
+        stdout: (l) => lines.push(l)
+      });
+
+      // Wait until the child process has actually started and written its PID file.
+      const startDeadline = Date.now() + 5_000;
+      let childPid = 0;
+      while (Date.now() < startDeadline) {
+        try {
+          const raw = await readFile(pidFile, 'utf8');
+          const parsedPid = Number.parseInt(raw.trim(), 10);
+          if (Number.isInteger(parsedPid) && parsedPid > 0) {
+            childPid = parsedPid;
+            break;
+          }
+        } catch {
+          // Wait for child process to write PID file.
+        }
+        await sleep(20);
+      }
+      expect(childPid).toBeGreaterThan(0);
+      expect(harness.store.getTask(created.tasks[0]!.id)?.status).toBe('leased');
+
+      // Give SSE subscription a tick to settle, then cancel via API.
+      await sleep(80);
+      const cancelStartedAt = Date.now();
+      const cancelRes = await fetch(`${harness.url}/api/jobs/${encodeURIComponent(created.job.id)}/cancel`, {
+        method: 'POST'
+      });
+      expect(cancelRes.ok).toBe(true);
+
+      const finished = await waitForJobTerminal(harness.url, created.job.id, 5_000);
+      expect(finished.job.status).toBe('cancelled');
+      expect(finished.tasks[0]!.status).toBe('cancelled');
+
+      // Wait for SSE task.cancelled forwarding to abort the lane and kill the child PID.
+      const abortDeadline = Date.now() + 3_000;
+      let sawCancelActivity = false;
+      let childAlive = true;
+      while (Date.now() < abortDeadline) {
+        sawCancelActivity = lines.some((l) => l.includes('cancelled by coordinator'));
+        try {
+          process.kill(childPid, 0);
+        } catch {
+          childAlive = false;
+        }
+        if (sawCancelActivity && !childAlive) {
+          break;
+        }
+        await sleep(25);
+      }
+      expect(Date.now() - cancelStartedAt).toBeLessThan(3_000);
+      expect(sawCancelActivity).toBe(true);
+      expect(childAlive).toBe(false);
+
+      const workerRec = harness.store.getWorker('term-cancel-1');
+      expect(workerRec?.status).toBe('online');
+      expect(workerRec?.activeTaskId).toBeUndefined();
+
+      controller.abort();
+      await workerPromise;
+    } finally {
+      controller.abort();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists stable CLI workerId across restarts and honors workerBundleVersion + active command task restart deferral', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tabgrid-persist-id-'));
+    try {
+      // 1) Pure resolvePersistentWorkerId unit tests
+      expect(sanitizeWorkerIdFileName('My Mac / Studio #1')).toBe('my-mac-studio-1');
+
+      const id1 = resolvePersistentWorkerId({
+        workerName: 'telkutaga',
+        workerIdDir: tmpDir
+      });
+      const id2 = resolvePersistentWorkerId({
+        workerName: 'telkutaga',
+        workerIdDir: tmpDir
+      });
+      expect(id1).toBeTruthy();
+      expect(id2).toBe(id1);
+
+      const stored = JSON.parse(
+        await readFile(path.join(tmpDir, 'worker-id-telkutaga.json'), 'utf8')
+      ) as { workerId: string };
+      expect(stored.workerId).toBe(id1);
+
+      const otherId = resolvePersistentWorkerId({
+        workerName: 'macbook-pro',
+        workerIdDir: tmpDir
+      });
+      expect(otherId).toBeTruthy();
+      expect(otherId).not.toBe(id1);
+
+      expect(
+        resolvePersistentWorkerId({
+          explicitWorkerId: 'override-id',
+          workerName: 'telkutaga',
+          workerIdDir: tmpDir
+        })
+      ).toBe('override-id');
+
+      expect(
+        resolvePersistentWorkerId({
+          workerName: 'telkutaga',
+          workerIdDir: tmpDir,
+          ephemeralId: true
+        })
+      ).toBeUndefined();
+
+      expect(
+        resolvePersistentWorkerId({
+          workerName: 'telkutaga',
+          workerIdDir: tmpDir,
+          env: { TABGRID_EPHEMERAL_ID: '1' }
+        })
+      ).toBeUndefined();
+
+      expect(
+        resolvePersistentWorkerId({
+          workerName: 'telkutaga',
+          workerIdDir: tmpDir,
+          argv: ['node', 'cli.js', '--ephemeral-id']
+        })
+      ).toBeUndefined();
+
+      // 2) Two sequential runTerminalWorker invocations reuse the same persisted workerId
+      const harness = await createHarness();
+      const seenWorkerIds: string[] = [];
+      for (let i = 0; i < 2; i++) {
+        const ac = new AbortController();
+        const lines: string[] = [];
+        const p = runTerminalWorker({
+          url: harness.url,
+          name: 'persist-box',
+          workerIdDir: tmpDir,
+          runBenchmark: false,
+          json: true,
+          signal: ac.signal,
+          pollMinBackoffMs: 25,
+          pollMaxBackoffMs: 50,
+          loadWebGpu: async () => null,
+          loadOnnxRuntime: async () => null,
+          probeNvidiaGpu: async () => null,
+          probeAppleSiliconGpu: async () => null,
+          probePythonMlStack: async () => ({ frameworks: [], hasMlx: false }),
+          stdout: (l) => lines.push(l)
+        });
+        const subDeadline = Date.now() + 5_000;
+        while (!lines.some((l) => l.includes('"subscribed"')) && Date.now() < subDeadline) {
+          await sleep(20);
+        }
+        ac.abort();
+        await p;
+        const sub = lines
+          .map((l) => JSON.parse(l) as { event: string; worker?: { id: string } })
+          .find((e) => e.event === 'subscribed');
+        expect(sub?.worker?.id).toBeTruthy();
+        seenWorkerIds.push(sub!.worker!.id);
+      }
+      expect(seenWorkerIds[0]).toBe(seenWorkerIds[1]);
+
+      // 3) checkBuildVersionCandidate prefers workerBundleVersion over buildVersion
+      //    and defers exit 75 while a command task is actively running until idle.
+      const admin = new GridClient(harness.url);
+      const job = await admin.createJob({
+        name: 'command-defer-restart',
+        tasks: [
+          {
+            key: 'active-cmd',
+            executor: 'command',
+            payload: {
+              command: process.execPath,
+              args: ['-e', 'setTimeout(() => console.log("cmd-done"), 300);']
+            },
+            requirements: { requireCommand: true }
+          }
+        ]
+      });
+
+      const origFetch = globalThis.fetch;
+      let sseStreamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+      const enc = new TextEncoder();
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (urlStr.endsWith('/api/version')) {
+          return new Response(
+            JSON.stringify({ buildVersion: 'ui-1', workerBundleVersion: 'bundle-1' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (urlStr.endsWith('/api/events')) {
+          const body = new ReadableStream<Uint8Array>({
+            start(stream) {
+              sseStreamController = stream;
+              stream.enqueue(
+                enc.encode(
+                  `event: snapshot\ndata: ${JSON.stringify({
+                    type: 'snapshot',
+                    timestamp: Date.now(),
+                    data: { buildVersion: 'ui-1', workerBundleVersion: 'bundle-1' }
+                  })}\n\n`
+                )
+              );
+            }
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      try {
+        const lines: string[] = [];
+        const workerPromise = runTerminalWorker({
+          url: harness.url,
+          workerId: 'term-defer-75',
+          name: 'defer-box',
+          workerIdDir: tmpDir,
+          allowTrustedCommands: true,
+          runBenchmark: false,
+          json: true,
+          pollMinBackoffMs: 20,
+          pollMaxBackoffMs: 40,
+          loadWebGpu: async () => null,
+          loadOnnxRuntime: async () => null,
+          probeNvidiaGpu: async () => null,
+          probeAppleSiliconGpu: async () => null,
+          probePythonMlStack: async () => ({ frameworks: [], hasMlx: false }),
+          stdout: (l) => lines.push(l)
+        });
+
+        // Wait until the command task is actively leased.
+        const leaseDeadline = Date.now() + 5_000;
+        while (Date.now() < leaseDeadline) {
+          if (harness.store.getTask(job.tasks[0]!.id)?.status === 'leased') {
+            break;
+          }
+          await sleep(15);
+        }
+        expect(harness.store.getTask(job.tasks[0]!.id)?.status).toBe('leased');
+
+        // UI-only buildVersion change with unchanged workerBundleVersion must NOT restart.
+        sseStreamController?.enqueue(
+          enc.encode(
+            `event: snapshot\ndata: ${JSON.stringify({
+              type: 'snapshot',
+              timestamp: Date.now(),
+              data: { buildVersion: 'ui-2', workerBundleVersion: 'bundle-1' }
+            })}\n\n`
+          )
+        );
+        await sleep(30);
+        expect(lines.some((l) => l.includes('draining'))).toBe(false);
+
+        // workerBundleVersion change while command task is active must DEFER until idle.
+        sseStreamController?.enqueue(
+          enc.encode(
+            `event: snapshot\ndata: ${JSON.stringify({
+              type: 'snapshot',
+              timestamp: Date.now(),
+              data: { buildVersion: 'ui-2', workerBundleVersion: 'bundle-2' }
+            })}\n\n`
+          )
+        );
+        await sleep(30);
+        expect(lines.some((l) => l.includes('deferring restart'))).toBe(true);
+        expect(lines.some((l) => l.includes('draining'))).toBe(false);
+
+        // Once the command task completes cleanly, the worker executes deferred exit 75.
+        const exitCode = await workerPromise;
+        expect(exitCode).toBe(TABGRID_RESTART_EXIT_CODE);
+        expect(harness.store.getTask(job.tasks[0]!.id)?.status).toBe('completed');
+      } finally {
+        globalThis.fetch = origFetch;
+      }
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }

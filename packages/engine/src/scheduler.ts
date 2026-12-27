@@ -18,6 +18,8 @@ import {
   type WorkerRecord
 } from '@tabgrid/protocol';
 import {
+  applyWebgpuQuarantine,
+  classifyWebGpuFailure,
   isConstrainedBrowser,
   probeCapabilities,
   resolveBrowserMaxAssetBytes
@@ -31,6 +33,7 @@ import {
 } from './client.js';
 import {
   createDefaultRegistry,
+  dispatchNormalizedLog,
   type ExecutorContext,
   type ExecutorRegistry
 } from './executors/index.js';
@@ -39,9 +42,18 @@ import type {
   ReportGoalInput,
   SaveCheckpointOptions
 } from './executors/types.js';
+import { GpuExclusiveLock } from './gpu_lock.js';
 import { AssetSizeLimitError, OpfsAssetCache } from './opfs_cache.js';
 import { yieldToPaint } from './paint_yield.js';
-import { GoalProgressTracker, TelemetryTracker, WorkerLogRingBuffer } from './telemetry.js';
+import {
+  GoalProgressTracker,
+  TelemetryTracker,
+  WorkerLogRingBuffer,
+  getCachedBrowserBattery,
+  onBrowserBatteryChange,
+  sampleBrowserBattery,
+  type BrowserBatterySnapshot
+} from './telemetry.js';
 import { WakeLockManager, type WakeLockState } from './wake_lock.js';
 import {
   runTaskWithTimeout,
@@ -133,6 +145,8 @@ export interface VolunteerNodeSnapshot {
   wakeLockActive: boolean;
   wakeLockNeedsGesture?: boolean;
   freezeBackpressureActive?: boolean;
+  lowBatteryPaused?: boolean;
+  webgpuQuarantined?: boolean;
   lastError: string | null;
   lastGoal?: TaskGoalTelemetry;
   lastTelemetry?: RunnerPerformanceTelemetry;
@@ -170,6 +184,7 @@ export interface VolunteerNodeOptions {
   tags?: string[];
   maxConcurrency?: number;
   gpuConcurrency?: number;
+  gpuExclusiveLock?: GpuExclusiveLock;
   useWakeLock?: boolean;
   externalEvents?: boolean;
   captureConsole?: boolean;
@@ -186,6 +201,12 @@ export interface VolunteerNodeOptions {
   eventLoopLagTripMs?: number;
   eventLoopLagRecoverMs?: number;
   lagNow?: () => number;
+  /** Grace window (ms) keeping active `command` lanes alive during brief disconnects (default 120_000). */
+  commandReconnectGraceMs?: number;
+  /** Unplugged battery percentage below which new task claims pause automatically (default 20 on mobile/browser). */
+  pauseOnLowBatteryPct?: number | false;
+  /** Optional battery status sampler hook (defaults to navigator.getBattery()). */
+  getBattery?: () => Promise<BrowserBatterySnapshot | null> | BrowserBatterySnapshot | null;
   runBenchmarkOnProbe?: boolean;
   probeFn?: (opts?: CapabilityProbeOptions) => Promise<DeviceCapabilities>;
   sampleLiveVitals?: (
@@ -197,7 +218,14 @@ export interface VolunteerNodeOptions {
     workerId?: string;
     reason?: string;
     buildVersion?: string;
+    mode?: 'soft' | 'hard';
   }) => void;
+  onHardReload?: (data: {
+    workerId?: string;
+    reason?: string;
+    buildVersion?: string;
+    mode: 'hard';
+  }) => void | Promise<void>;
   now?: () => number;
 }
 
@@ -230,6 +258,10 @@ const DEFAULT_MAX_ACTIVITY_ENTRIES = 200;
 const DEFAULT_EVENT_LOOP_CHECK_INTERVAL_MS = 250;
 const DEFAULT_EVENT_LOOP_LAG_TRIP_MS = 1_500;
 const DEFAULT_EVENT_LOOP_LAG_RECOVER_MS = 250;
+const DEFAULT_COMMAND_RECONNECT_GRACE_MS = 120_000;
+const DEFAULT_LOW_BATTERY_PAUSE_PCT = 20;
+const WEBGPU_DEVICE_LOST_WINDOW_MS = 60_000;
+const WEBGPU_DEVICE_LOST_THRESHOLD = 2;
 const DISCONNECT_ABORT_REASON = 'connection-lost';
 
 type ConsoleSink = (level: WorkerLogLevel, line: string) => void;
@@ -361,6 +393,13 @@ function clampProgress(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
 
+function isGpuExclusiveTask(task: TaskRecord): boolean {
+  return (
+    task.requirements?.gpuExclusive === true ||
+    task.payload?.gpuExclusive === true
+  );
+}
+
 function getExecutorFromRegistry(
   registry: ExecutorRegistry,
   task: TaskRecord
@@ -382,6 +421,7 @@ export class VolunteerNode {
   private readonly cache: OpfsAssetCache;
   private readonly wakeLock: WakeLockManager;
   private readonly telemetry: TelemetryTracker;
+  private readonly gpuExclusiveLock: GpuExclusiveLock;
   private workerName?: string;
   private useWakeLock: boolean;
   private readonly externalEvents: boolean;
@@ -398,6 +438,12 @@ export class VolunteerNode {
   private readonly eventLoopLagTripMs: number;
   private readonly eventLoopLagRecoverMs: number;
   private readonly lagNow: () => number;
+  private readonly commandReconnectGraceMs: number;
+  private readonly pauseOnLowBatteryPctOption: number | false | undefined;
+  private readonly getBatteryFn?: () =>
+    | Promise<BrowserBatterySnapshot | null>
+    | BrowserBatterySnapshot
+    | null;
   private readonly runBenchmarkOnProbe: boolean;
   private readonly captureConsole: boolean;
   private readonly probeFn: (opts?: CapabilityProbeOptions) => Promise<DeviceCapabilities>;
@@ -410,7 +456,14 @@ export class VolunteerNode {
     workerId?: string;
     reason?: string;
     buildVersion?: string;
+    mode?: 'soft' | 'hard';
   }) => void;
+  private readonly onHardReload?: (data: {
+    workerId?: string;
+    reason?: string;
+    buildVersion?: string;
+    mode: 'hard';
+  }) => void | Promise<void>;
   private readonly now: () => number;
 
   private state: VolunteerState = 'idle';
@@ -425,6 +478,9 @@ export class VolunteerNode {
   private gpuConcurrency: number;
   private sseConnected = false;
   private freezeBackpressureActive = false;
+  private lowBatteryPaused = false;
+  private webgpuQuarantined = false;
+  private webgpuDeviceLostTimestamps: number[] = [];
   private lastError: string | null = null;
   private lastGoal: TaskGoalTelemetry | undefined;
   private lastTelemetry: RunnerPerformanceTelemetry | undefined;
@@ -442,10 +498,13 @@ export class VolunteerNode {
   private activitySeq = 0;
 
   private unsubscribeSse: (() => void) | null = null;
+  private unsubscribeBattery: (() => void) | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatInFlight = false;
   private eventLoopWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private commandGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly reconnectWaiters = new Set<() => void>();
   private reconnectInFlight = false;
   private reconnectRequestedAfterInFlight = false;
   private reconnectSeq = 0;
@@ -465,6 +524,7 @@ export class VolunteerNode {
   private forceStopping = false;
   private pausedIntent = false;
   private drainingDisconnect = false;
+  private lastCustomBattery: BrowserBatterySnapshot | null = null;
 
   private readonly handleBeforeUnload = (): void => {
     this.sendOfflineBeacon();
@@ -498,6 +558,7 @@ export class VolunteerNode {
     this.cache = opts.cache ?? new OpfsAssetCache({ baseUrl });
     this.wakeLock = opts.wakeLock ?? new WakeLockManager();
     this.telemetry = opts.telemetry ?? new TelemetryTracker({ now: opts.now });
+    this.gpuExclusiveLock = opts.gpuExclusiveLock ?? new GpuExclusiveLock();
     this.workerId = opts.workerId;
     this.workerName = opts.workerName;
     this.initialTags = normalizeTags(opts.tags ?? []);
@@ -546,6 +607,12 @@ export class VolunteerNode {
         typeof globalThis.performance?.now === 'function'
           ? globalThis.performance.now()
           : this.now());
+    this.commandReconnectGraceMs =
+      opts.commandReconnectGraceMs !== undefined && Number.isFinite(opts.commandReconnectGraceMs)
+        ? Math.max(0, opts.commandReconnectGraceMs)
+        : DEFAULT_COMMAND_RECONNECT_GRACE_MS;
+    this.pauseOnLowBatteryPctOption = opts.pauseOnLowBatteryPct;
+    this.getBatteryFn = opts.getBattery;
     this.runBenchmarkOnProbe = opts.runBenchmarkOnProbe ?? true;
     this.captureConsole = opts.captureConsole ?? true;
     this.probeFn = opts.probeFn ?? ((probeOpts) => probeCapabilities(probeOpts));
@@ -554,6 +621,7 @@ export class VolunteerNode {
     this.onActivityCallback = opts.onActivity;
     this.onWakeLockChange = opts.onWakeLockChange;
     this.onReloadRequest = opts.onReloadRequest;
+    this.onHardReload = opts.onHardReload;
     this.currentBackoffMs = this.pollMinBackoffMs;
     if (typeof this.wakeLock.onStateChange === 'function') {
       this.wakeLock.onStateChange((state) => {
@@ -583,6 +651,10 @@ export class VolunteerNode {
     return this.gpuConcurrency;
   }
 
+  getGpuExclusiveLock(): GpuExclusiveLock {
+    return this.gpuExclusiveLock;
+  }
+
   getTags(): string[] {
     if (this.customTags !== null) {
       return [...this.customTags];
@@ -599,6 +671,14 @@ export class VolunteerNode {
 
   isFreezeBackpressureActive(): boolean {
     return this.freezeBackpressureActive;
+  }
+
+  isLowBatteryPaused(): boolean {
+    return this.lowBatteryPaused;
+  }
+
+  isWebgpuQuarantined(): boolean {
+    return this.webgpuQuarantined;
   }
 
   getWakeLockState(): WakeLockState {
@@ -651,6 +731,8 @@ export class VolunteerNode {
       wakeLockActive: wakeLockState.active,
       wakeLockNeedsGesture: wakeLockState.needsGesture,
       freezeBackpressureActive: this.freezeBackpressureActive,
+      lowBatteryPaused: this.lowBatteryPaused,
+      webgpuQuarantined: this.webgpuQuarantined,
       lastError: this.lastError,
       reconnectAttempts: this.reconnectAttempts,
       activity: [...this.activity],
@@ -692,6 +774,8 @@ export class VolunteerNode {
 
     if (this.state === 'reconnecting') {
       this.clearReconnectTimer();
+      this.clearCommandGraceTimer();
+      this.resolveReconnectWaiters();
       this.reconnectRequestedAfterInFlight = false;
       this.reconnectInFlight = false;
       this.reconnectSeq += 1;
@@ -722,7 +806,15 @@ export class VolunteerNode {
   }
 
   pause(): void {
-    if (this.state === 'idle' || this.state === 'paused' || this.state === 'draining') {
+    if (this.state === 'idle' || this.state === 'draining') {
+      return;
+    }
+    if (this.state === 'paused') {
+      if (!this.pausedIntent) {
+        this.pausedIntent = true;
+        this.recordActivity('info', 'Volunteer paused manually; active tasks will finish');
+        this.emitState();
+      }
       return;
     }
     this.pausedIntent = true;
@@ -764,6 +856,16 @@ export class VolunteerNode {
     }
 
     this.pausedIntent = false;
+    await this.evaluateBatteryStatus(false);
+    if (this.stopRequested || this.state !== 'paused') {
+      return;
+    }
+    if (this.lowBatteryPaused) {
+      this.recordActivity('info', 'Volunteer resume deferred (paused: low battery)');
+      this.emitState();
+      return;
+    }
+
     if (this.connectionState !== 'connected') {
       this.enterReconnectingState('resume-disconnected');
       this.clearReconnectTimer();
@@ -781,7 +883,8 @@ export class VolunteerNode {
     if (
       this.stopRequested ||
       this.state !== 'paused' ||
-      this.connectionState !== 'connected'
+      this.connectionState !== 'connected' ||
+      this.lowBatteryPaused
     ) {
       return;
     }
@@ -809,7 +912,15 @@ export class VolunteerNode {
     this.pausedIntent = false;
     this.clearPollTimer();
     this.clearReconnectTimer();
+    this.clearCommandGraceTimer();
     this.stopEventLoopWatchdog();
+    if (this.connectionState !== 'connected' && this.activeLanes.size > 0) {
+      for (const lane of this.activeLanes.values()) {
+        lane.abortedForDisconnect = true;
+        lane.abortController.abort(DISCONNECT_ABORT_REASON);
+      }
+      this.resolveReconnectWaiters();
+    }
     this.setState('draining');
     this.recordActivity(
       'info',
@@ -950,16 +1061,21 @@ export class VolunteerNode {
 
   async refreshCapabilities(runBenchmark = false): Promise<DeviceCapabilities> {
     const startWorkerId = this.worker?.id;
-    const probed = await this.probeFn({ runBenchmark });
+    const probed = runBenchmark
+      ? await this.gpuExclusiveLock.runExclusive(() => this.probeFn({ runBenchmark }))
+      : await this.probeFn({ runBenchmark });
     const mergedTags =
       this.customTags !== null
         ? [...this.customTags]
         : normalizeTags([...probed.tags, ...this.initialTags]);
 
-    const nextCaps: DeviceCapabilities = {
+    const rawNextCaps: DeviceCapabilities = {
       ...probed,
       tags: mergedTags
     };
+    const nextCaps = this.webgpuQuarantined
+      ? applyWebgpuQuarantine(rawNextCaps)
+      : rawNextCaps;
     if (
       startWorkerId !== undefined &&
       (this.stopRequested ||
@@ -1053,10 +1169,13 @@ export class VolunteerNode {
         ? [...this.customTags]
         : normalizeTags([...probed.tags, ...this.initialTags]);
 
-    const capabilities: DeviceCapabilities = {
+    const rawCapabilities: DeviceCapabilities = {
       ...probed,
       tags: mergedTags
     };
+    const capabilities = this.webgpuQuarantined
+      ? applyWebgpuQuarantine(rawCapabilities)
+      : rawCapabilities;
     this.capabilities = capabilities;
     if (!this.explicitMaxConcurrency && isConstrainedBrowser(capabilities)) {
       this.maxConcurrency = 1;
@@ -1100,6 +1219,21 @@ export class VolunteerNode {
     this.workerId = worker.id;
 
     this.attachWindowListeners();
+    this.attachBatteryListener();
+    await this.evaluateBatteryStatus();
+    if (isStale()) {
+      if (!isSupersededByLiveWorker(worker.id)) {
+        await this.safeSetOffline(worker.id);
+      }
+      if (this.stopRequested || this.state === 'idle') {
+        void this.wakeLock.disable().catch(() => {});
+      }
+      if (this.subscribeEpoch === epoch && this.state !== 'idle') {
+        this.worker = null;
+        this.setState('idle');
+      }
+      return worker;
+    }
 
     this.connectionState = 'connected';
     this.consecutiveNetworkFailures = 0;
@@ -1108,12 +1242,17 @@ export class VolunteerNode {
     this.startHeartbeat();
 
     this.currentBackoffMs = this.pollMinBackoffMs;
-    if (this.pausedIntent) {
+    if (this.pausedIntent || this.lowBatteryPaused) {
       if (this.wakeLock.isActive()) {
         await this.wakeLock.disable().catch(() => {});
       }
       this.setState('paused');
-      this.recordActivity('info', `Subscribed as worker "${worker.id}" (paused)`);
+      this.recordActivity(
+        'info',
+        this.lowBatteryPaused
+          ? `Subscribed as worker "${worker.id}" (paused: low battery)`
+          : `Subscribed as worker "${worker.id}" (paused)`
+      );
       return worker;
     }
 
@@ -1170,11 +1309,27 @@ export class VolunteerNode {
         workerId?: string;
         reason?: string;
         buildVersion?: string;
+        mode?: 'soft' | 'hard';
       };
       if (!data.workerId || data.workerId === this.worker?.id) {
+        const modePart = data.mode ? ` [${data.mode}]` : '';
         const reasonPart = data.reason ? ` (${data.reason})` : '';
-        this.recordActivity('info', `Reload requested by coordinator${reasonPart}`);
-        this.onReloadRequest?.(data);
+        this.recordActivity('info', `Reload requested by coordinator${modePart}${reasonPart}`);
+        if (data.mode === 'hard') {
+          if (this.onHardReload) {
+            try {
+              Promise.resolve(this.onHardReload({ ...data, mode: 'hard' })).catch(() => {});
+            } catch {
+              // Ignore synchronous errors from custom onHardReload handlers.
+            }
+          } else if (this.onReloadRequest) {
+            this.onReloadRequest(data);
+          } else if (!this.externalEvents) {
+            void this.performHardReload();
+          }
+        } else {
+          this.onReloadRequest?.(data);
+        }
       }
       return;
     }
@@ -1423,7 +1578,13 @@ export class VolunteerNode {
   private buildTelemetry(): RunnerPerformanceTelemetry {
     const telemetry = this.telemetry.buildRunnerTelemetry({
       maxLanes: this.maxConcurrency,
-      connectionState: this.connectionState
+      connectionState: this.connectionState,
+      ...(this.getBatteryFn && this.lastCustomBattery
+        ? {
+            batteryLevel: this.lastCustomBattery.batteryLevel,
+            batteryCharging: this.lastCustomBattery.batteryCharging,
+          }
+        : {}),
     });
     this.lastTelemetry = telemetry;
     return telemetry;
@@ -1457,9 +1618,13 @@ export class VolunteerNode {
     const workerId = this.worker.id;
 
     try {
+      await this.evaluateBatteryStatus();
       const lanes = Array.from(this.activeLanes.values());
       if (lanes.length === 0) {
         const telemetry = this.buildTelemetry();
+        if (!this.getBatteryFn) {
+          this.handleBatterySample(telemetry);
+        }
         const body: HeartbeatBody = { telemetry };
         if (this.capabilities) {
           body.capabilities = this.capabilities;
@@ -1473,6 +1638,11 @@ export class VolunteerNode {
         this.consecutiveNetworkFailures = 0;
         this.emitState();
         return;
+      }
+
+      const initialTelemetry = this.buildTelemetry();
+      if (!this.getBatteryFn) {
+        this.handleBatterySample(initialTelemetry);
       }
 
       for (const lane of lanes) {
@@ -1602,6 +1772,7 @@ export class VolunteerNode {
     this.clearPollTimer();
     this.stopHeartbeat();
     this.clearReconnectTimer();
+    this.clearCommandGraceTimer();
     this.stopEventLoopWatchdog();
     this.freezeBackpressureActive = false;
     this.claimLoopSeq += 1;
@@ -1614,30 +1785,130 @@ export class VolunteerNode {
     this.sseConnected = false;
 
     const lanes = Array.from(this.activeLanes.values());
-    if (lanes.length > 0) {
-      const lastActiveLane = lanes[lanes.length - 1]!;
-      this.preferredResumeTaskId = lastActiveLane.task.id;
-      this.lastTaskId = lastActiveLane.task.id;
+    const survivingCommandLanes: ActiveLane[] = [];
+    const abortNowLanes: ActiveLane[] = [];
+    for (const lane of lanes) {
+      if (lane.task.executor === 'command' && this.commandReconnectGraceMs > 0) {
+        survivingCommandLanes.push(lane);
+      } else {
+        abortNowLanes.push(lane);
+      }
+    }
+
+    if (abortNowLanes.length > 0) {
+      const lastAbortedLane = abortNowLanes[abortNowLanes.length - 1]!;
+      this.preferredResumeTaskId = lastAbortedLane.task.id;
+      this.lastTaskId = lastAbortedLane.task.id;
+    } else if (survivingCommandLanes.length > 0) {
+      this.lastTaskId = survivingCommandLanes[survivingCommandLanes.length - 1]!.task.id;
     }
 
     this.connectionState = 'reconnecting';
     this.reconnectAttempts = 0;
     this.state = 'reconnecting';
 
-    this.recordActivity(
-      'warn',
-      'Connection lost – ceased in-flight work; waiting to reconnect...',
-      this.preferredResumeTaskId ? { taskId: this.preferredResumeTaskId } : {}
-    );
+    if (survivingCommandLanes.length > 0) {
+      this.recordActivity(
+        'warn',
+        `Connection lost – keeping ${survivingCommandLanes.length} active command task(s) alive for ${this.commandReconnectGraceMs}ms grace window while reconnecting...`,
+        this.preferredResumeTaskId
+          ? { taskId: this.preferredResumeTaskId }
+          : this.lastTaskId
+            ? { taskId: this.lastTaskId }
+            : {}
+      );
+      this.commandGraceTimer = setTimeout(() => {
+        this.commandGraceTimer = null;
+        if (this.state !== 'reconnecting' || this.stopRequested || this.forceStopping) {
+          return;
+        }
+        const remainingCommands = Array.from(this.activeLanes.values()).filter(
+          (lane) => lane.task.executor === 'command' && !lane.abortedForDisconnect
+        );
+        if (remainingCommands.length === 0) {
+          return;
+        }
+        if (this.preferredResumeTaskId === undefined) {
+          this.preferredResumeTaskId = remainingCommands[remainingCommands.length - 1]!.task.id;
+        }
+        this.recordActivity(
+          'warn',
+          `Command reconnect grace (${this.commandReconnectGraceMs}ms) expired – aborting ${remainingCommands.length} active command task(s)`,
+          { taskId: remainingCommands[remainingCommands.length - 1]!.task.id }
+        );
+        for (const lane of remainingCommands) {
+          lane.abortedForDisconnect = true;
+          lane.abortController.abort(DISCONNECT_ABORT_REASON);
+        }
+        this.resolveReconnectWaiters();
+      }, this.commandReconnectGraceMs);
+    } else {
+      this.recordActivity(
+        'warn',
+        'Connection lost – ceased in-flight work; waiting to reconnect...',
+        this.preferredResumeTaskId ? { taskId: this.preferredResumeTaskId } : {}
+      );
+    }
 
-    // Abort every active lane immediately without reporting failTask.
-    for (const lane of lanes) {
+    // Abort non-command lanes (and command lanes when grace is 0) immediately without reporting failTask.
+    for (const lane of abortNowLanes) {
       lane.abortedForDisconnect = true;
       lane.abortController.abort(DISCONNECT_ABORT_REASON);
     }
 
     this.emitState();
     this.scheduleReconnect(this.reconnectBaseMs);
+  }
+
+  private clearCommandGraceTimer(): void {
+    if (this.commandGraceTimer !== null) {
+      clearTimeout(this.commandGraceTimer);
+      this.commandGraceTimer = null;
+    }
+  }
+
+  private resolveReconnectWaiters(): void {
+    if (this.reconnectWaiters.size === 0) {
+      return;
+    }
+    const waiters = Array.from(this.reconnectWaiters);
+    this.reconnectWaiters.clear();
+    for (const wake of waiters) {
+      wake();
+    }
+  }
+
+  private async waitForReconnectIfReconnecting(lane: ActiveLane): Promise<void> {
+    if (this.state !== 'reconnecting' || lane.abortedForDisconnect || lane.abortedForCancel) {
+      return;
+    }
+    const signal = lane.abortController.signal;
+    if (signal.aborted) {
+      throw new TaskAbortedError(lane.task.id, signal.reason);
+    }
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = (): void => {
+        this.reconnectWaiters.delete(onReconnectOrStateChange);
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onReconnectOrStateChange = (): void => {
+        if (signal.aborted) {
+          cleanup();
+          reject(new TaskAbortedError(lane.task.id, signal.reason));
+          return;
+        }
+        if (this.state !== 'reconnecting') {
+          cleanup();
+          resolve();
+        }
+      };
+      const onAbort = (): void => {
+        cleanup();
+        reject(new TaskAbortedError(lane.task.id, signal.reason));
+      };
+      this.reconnectWaiters.add(onReconnectOrStateChange);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   private clearReconnectTimer(): void {
@@ -1718,9 +1989,12 @@ export class VolunteerNode {
     this.recordHeartbeatRtt(healthRttMs);
 
     try {
-      const capabilities =
+      const probedCaps =
         this.capabilities ??
         (await this.probeFn({ runBenchmark: this.runBenchmarkOnProbe }));
+      const capabilities = this.webgpuQuarantined
+        ? applyWebgpuQuarantine(probedCaps)
+        : probedCaps;
       this.capabilities = capabilities;
       if (!this.explicitMaxConcurrency && isConstrainedBrowser(capabilities)) {
         this.maxConcurrency = 1;
@@ -1758,6 +2032,7 @@ export class VolunteerNode {
         return;
       }
 
+      this.clearCommandGraceTimer();
       this.worker = worker;
       this.workerId = worker.id;
       this.consecutiveNetworkFailures = 0;
@@ -1769,10 +2044,16 @@ export class VolunteerNode {
       this.reconnectRequestedAfterInFlight = false;
 
       this.startSse();
-      if (this.pausedIntent) {
+      if (this.pausedIntent || this.lowBatteryPaused) {
         this.setState('paused');
         this.startHeartbeat();
-        this.recordActivity('info', `Reconnected as worker "${worker.id}" (paused)`);
+        this.resolveReconnectWaiters();
+        this.recordActivity(
+          'info',
+          this.lowBatteryPaused
+            ? `Reconnected as worker "${worker.id}" (paused: low battery)`
+            : `Reconnected as worker "${worker.id}" (paused)`
+        );
       } else {
         this.setState('running');
         this.startEventLoopWatchdog();
@@ -1780,6 +2061,7 @@ export class VolunteerNode {
           void this.tryEnableWakeLock();
         }
         this.startHeartbeat();
+        this.resolveReconnectWaiters();
         this.recordActivity(
           'info',
           this.preferredResumeTaskId
@@ -1887,7 +2169,7 @@ export class VolunteerNode {
   }
 
   private schedulePump(delayMs: number): void {
-    if (this.state !== 'running' || this.freezeBackpressureActive) {
+    if (this.state !== 'running' || this.freezeBackpressureActive || this.lowBatteryPaused) {
       return;
     }
     this.clearPollTimer();
@@ -1912,6 +2194,7 @@ export class VolunteerNode {
       this.isClaiming ||
       this.state !== 'running' ||
       this.freezeBackpressureActive ||
+      this.lowBatteryPaused ||
       !this.worker
     ) {
       return;
@@ -1928,10 +2211,12 @@ export class VolunteerNode {
     let shouldBackoff = false;
 
     try {
+      await this.evaluateBatteryStatus();
       while (
         this.claimLoopSeq === loopSeq &&
         this.state === 'running' &&
         !this.freezeBackpressureActive &&
+        !this.lowBatteryPaused &&
         !this.stopRequested &&
         this.activeLanes.size < this.maxConcurrency
       ) {
@@ -1947,7 +2232,10 @@ export class VolunteerNode {
         if (this.activeLanes.size > 0) {
           claimOpts.allowConcurrent = true;
         }
-        if (this.getActiveGpuCount() >= this.gpuConcurrency) {
+        if (
+          this.getActiveGpuCount() >= this.gpuConcurrency ||
+          (this.webgpuQuarantined && (this.capabilities?.nativeGpuBackends?.length ?? 0) === 0)
+        ) {
           claimOpts.allowGpu = false;
         }
         const hasClaimOpts =
@@ -2349,6 +2637,22 @@ export class VolunteerNode {
             taskId: task.id
           });
         },
+        log: (levelOrMessage: WorkerLogLevel | string, maybeMessage?: string) => {
+          dispatchNormalizedLog(
+            {
+              appendLog: (stream, level, line) => {
+                this.logBuffer.push({
+                  stream,
+                  level,
+                  line,
+                  taskId: task.id
+                });
+              }
+            },
+            levelOrMessage,
+            maybeMessage
+          );
+        },
         setLiveTaskProvider: (provider: LiveTaskSnapshotProvider | null) => {
           if (provider) {
             this.liveTaskProviders.set(task.id, provider);
@@ -2440,13 +2744,26 @@ export class VolunteerNode {
         throw new TaskAbortedError(task.id, lane.abortController.signal.reason);
       }
 
-      const result = await runTaskWithTimeout(executor, task, ctx, timeoutMs);
+      const releaseGpuExclusive = isGpuExclusiveTask(task)
+        ? await this.gpuExclusiveLock.acquire(lane.abortController.signal)
+        : undefined;
+      let result: unknown;
+      try {
+        result = await runTaskWithTimeout(executor, task, ctx, timeoutMs);
+      } finally {
+        releaseGpuExclusive?.();
+      }
       const durationMs = Math.max(0, this.now() - lane.startedAt);
+
+      if (this.state === 'reconnecting') {
+        await this.waitForReconnectIfReconnecting(lane);
+      }
+      const submitWorkerId = this.worker?.id ?? workerId;
 
       try {
         await this.client.completeTask(
           {
-            workerId,
+            workerId: submitWorkerId,
             leaseToken,
             result,
             durationMs
@@ -2484,14 +2801,16 @@ export class VolunteerNode {
       laneAbortReason = err;
       const durationMs = Math.max(0, this.now() - lane.startedAt);
       const message = errorToString(err);
-      const isAbort = err instanceof TaskAbortedError;
       const isTimeout = err instanceof TaskTimeoutError;
+      const isAbort =
+        err instanceof TaskAbortedError ||
+        (lane.abortController.signal.aborted && !isTimeout);
       if (isTimeout && !lane.abortController.signal.aborted) {
         lane.abortController.abort(err);
       }
       const isDisconnectAbort =
         lane.abortedForDisconnect ||
-        (isAbort && err.reason === DISCONNECT_ABORT_REASON) ||
+        (err instanceof TaskAbortedError && err.reason === DISCONNECT_ABORT_REASON) ||
         lane.abortController.signal.reason === DISCONNECT_ABORT_REASON;
 
       if (isDisconnectAbort || lane.abortedForCancel) {
@@ -2501,11 +2820,43 @@ export class VolunteerNode {
         return;
       }
 
+      if (
+        !isAbort &&
+        !isTimeout &&
+        (task.executor === 'webgpu-compute' ||
+          task.requirements?.webgpu === true ||
+          (lane.isGpu && this.capabilities?.webgpu === true))
+      ) {
+        this.handleWebGpuTaskFailure(task, err);
+      }
+
       const retryable = isAbort || isTimeout || !isNonRetryableError(err);
+
+      if (this.state === 'reconnecting') {
+        try {
+          await this.waitForReconnectIfReconnecting(lane);
+        } catch (waitErr) {
+          if (
+            waitErr instanceof TaskAbortedError &&
+            (lane.abortedForDisconnect ||
+              lane.abortedForCancel ||
+              lane.abortController.signal.aborted)
+          ) {
+            this.client.releaseLeaseTracking?.(leaseToken);
+            return;
+          }
+          throw waitErr;
+        }
+        if (lane.abortedForDisconnect || lane.abortedForCancel) {
+          this.client.releaseLeaseTracking?.(leaseToken);
+          return;
+        }
+      }
+      const failWorkerId = this.worker?.id ?? workerId;
 
       this.telemetry.recordTaskFailed(durationMs);
       this.telemetry.sample();
-      await this.safeFailTask(workerId, leaseToken, message, retryable, durationMs, task.id);
+      await this.safeFailTask(failWorkerId, leaseToken, message, retryable, durationMs, task.id);
 
       this.recordActivity(
         isAbort ? 'warn' : 'error',
@@ -2588,6 +2939,218 @@ export class VolunteerNode {
     }
   }
 
+  private resolveEffectiveLowBatteryPct(): number {
+    if (this.pauseOnLowBatteryPctOption === false) {
+      return 0;
+    }
+    if (typeof this.pauseOnLowBatteryPctOption === 'number') {
+      if (!Number.isFinite(this.pauseOnLowBatteryPctOption) || this.pauseOnLowBatteryPctOption <= 0) {
+        return 0;
+      }
+      return Math.min(100, this.pauseOnLowBatteryPctOption);
+    }
+    const nav = (globalThis as { navigator?: { getBattery?: unknown } }).navigator;
+    const isBrowserOrMobile =
+      typeof window !== 'undefined' ||
+      this.capabilities?.platform === 'ios' ||
+      this.capabilities?.platform === 'android' ||
+      typeof nav?.getBattery === 'function';
+    return isBrowserOrMobile ? DEFAULT_LOW_BATTERY_PAUSE_PCT : 0;
+  }
+
+  private attachBatteryListener(): void {
+    if (this.unsubscribeBattery !== null) {
+      return;
+    }
+    this.unsubscribeBattery = onBrowserBatteryChange((reading) => {
+      this.handleBatterySample(reading);
+    });
+  }
+
+  private detachBatteryListener(): void {
+    if (this.unsubscribeBattery !== null) {
+      this.unsubscribeBattery();
+      this.unsubscribeBattery = null;
+    }
+  }
+
+  private async evaluateBatteryStatus(allowAutoResume = true): Promise<void> {
+    const thresholdPct = this.resolveEffectiveLowBatteryPct();
+    if (thresholdPct <= 0) {
+      return;
+    }
+    if (this.getBatteryFn) {
+      try {
+        const reading = await this.getBatteryFn();
+        this.lastCustomBattery = reading ?? null;
+        this.handleBatterySample(reading, allowAutoResume);
+      } catch {
+        // Ignore custom battery sampler failures.
+      }
+      return;
+    }
+    const cached = getCachedBrowserBattery();
+    if (cached) {
+      this.handleBatterySample(cached, allowAutoResume);
+      return;
+    }
+    const nav = (globalThis as { navigator?: { getBattery?: unknown } }).navigator;
+    if (typeof nav?.getBattery === 'function') {
+      const sampled = await sampleBrowserBattery().catch(() => null);
+      this.handleBatterySample(sampled, allowAutoResume);
+    }
+  }
+
+  private handleBatterySample(
+    reading: BrowserBatterySnapshot | null | undefined,
+    allowAutoResume = true
+  ): void {
+    const thresholdPct = this.resolveEffectiveLowBatteryPct();
+    if (thresholdPct <= 0 || !reading) {
+      return;
+    }
+    const level = reading.batteryLevel;
+    const charging = reading.batteryCharging;
+    const hasLevel = typeof level === 'number' && Number.isFinite(level);
+    const pct = hasLevel ? Math.round(level * 10000) / 100 : undefined;
+
+    const isLow = charging === false && pct !== undefined && pct < thresholdPct;
+    const isRecovered = charging === true || (pct !== undefined && pct >= thresholdPct);
+
+    if (isLow && !this.lowBatteryPaused) {
+      this.lowBatteryPaused = true;
+      if (this.state === 'running') {
+        this.clearPollTimer();
+        this.stopEventLoopWatchdog();
+        if (this.useWakeLock || this.wakeLock.isActive()) {
+          void this.wakeLock.disable().catch(() => {});
+        }
+        this.setState('paused');
+        this.recordActivity(
+          'warn',
+          `Low battery (${Math.round(pct!)}% unplugged < ${thresholdPct}%) – pausing task claims until plugged in`
+        );
+      } else {
+        this.emitState();
+      }
+      return;
+    }
+
+    if (isRecovered && this.lowBatteryPaused) {
+      this.lowBatteryPaused = false;
+      this.recordActivity(
+        'info',
+        charging === true
+          ? 'Charger connected – resuming task claims'
+          : 'Battery recovered – resuming task claims'
+      );
+      if (this.state === 'running') {
+        this.emitState();
+        this.schedulePump(0);
+      } else if (this.state === 'paused' && !this.pausedIntent) {
+        if (allowAutoResume) {
+          void this.resume();
+        } else {
+          this.emitState();
+          this.schedulePump(0);
+        }
+      } else {
+        this.emitState();
+      }
+    }
+  }
+
+  private handleWebGpuTaskFailure(task: TaskRecord, err: unknown): void {
+    if (this.webgpuQuarantined) {
+      return;
+    }
+    const kind = classifyWebGpuFailure(err);
+    if (kind === 'adapter-null') {
+      this.triggerWebgpuQuarantine('navigator.gpu.requestAdapter() returned null', task, err);
+      return;
+    }
+    if (kind === 'device-lost') {
+      const now = this.now();
+      const windowStart = now - WEBGPU_DEVICE_LOST_WINDOW_MS;
+      this.webgpuDeviceLostTimestamps = this.webgpuDeviceLostTimestamps.filter(
+        (ts) => ts >= windowStart
+      );
+      this.webgpuDeviceLostTimestamps.push(now);
+      if (this.webgpuDeviceLostTimestamps.length >= WEBGPU_DEVICE_LOST_THRESHOLD) {
+        this.triggerWebgpuQuarantine(
+          `Repeated unexpected WebGPU device.lost (${this.webgpuDeviceLostTimestamps.length} in 60s)`,
+          task,
+          err
+        );
+      }
+    }
+  }
+
+  private triggerWebgpuQuarantine(reason: string, task: TaskRecord, err: unknown): void {
+    if (this.webgpuQuarantined) {
+      return;
+    }
+    this.webgpuQuarantined = true;
+    if (this.capabilities) {
+      this.capabilities = applyWebgpuQuarantine(this.capabilities);
+    }
+    this.recordActivity(
+      'error',
+      `webgpu_quarantined: ${reason} – advertising webgpu=false`,
+      {
+        taskId: task.id,
+        jobId: task.jobId,
+        error: errorToString(err)
+      }
+    );
+    this.emitState();
+    if (this.worker && this.connectionState === 'connected' && !this.stopRequested) {
+      void this.client
+        .heartbeat(this.worker.id, {
+          ...(this.capabilities ? { capabilities: this.capabilities } : {})
+        })
+        .catch(() => {});
+    }
+  }
+
+  private async performHardReload(drainTimeoutMs = 10_000): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    try {
+      const drain = this.drainAndStop().catch(() => {});
+      if (Number.isFinite(drainTimeoutMs) && drainTimeoutMs > 0) {
+        await Promise.race([
+          drain,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, drainTimeoutMs);
+          }),
+        ]);
+      } else {
+        await drain;
+      }
+      if (timedOut) {
+        void this.stopNow().catch(() => {});
+      }
+    } catch {
+      // Ignore drain errors during forced hard reload.
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+    const win = (globalThis as { window?: { location?: { reload?: () => void } } }).window;
+    if (typeof win?.location?.reload === 'function') {
+      try {
+        win.location.reload();
+      } catch {
+        // Ignore reload errors in restricted test environments.
+      }
+    }
+  }
+
   private finalizeShutdown(notifyCoordinator: boolean): Promise<void> {
     if (this.shutdownPromise) {
       return this.shutdownPromise;
@@ -2605,8 +3168,10 @@ export class VolunteerNode {
     this.clearPollTimer();
     this.stopHeartbeat();
     this.clearReconnectTimer();
+    this.clearCommandGraceTimer();
     this.stopEventLoopWatchdog();
     this.freezeBackpressureActive = false;
+    this.lowBatteryPaused = false;
     this.claimLoopSeq += 1;
     this.isClaiming = false;
 
@@ -2617,6 +3182,8 @@ export class VolunteerNode {
     this.sseConnected = false;
 
     this.detachWindowListeners();
+    this.detachBatteryListener();
+    this.resolveReconnectWaiters();
     if (this.unregisterConsoleCapture) {
       this.unregisterConsoleCapture();
       this.unregisterConsoleCapture = null;
@@ -2647,6 +3214,7 @@ export class VolunteerNode {
     this.preferredResumeTaskId = undefined;
     this.pausedIntent = false;
     this.drainingDisconnect = false;
+    this.lastCustomBattery = null;
     this.setState('idle');
 
     if (this.resolveDrain) {

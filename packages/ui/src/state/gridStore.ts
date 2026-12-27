@@ -58,9 +58,142 @@ export interface LocalRunEntry extends RecentRunView {
   taskId?: string;
 }
 
+export interface MlMetricPoint {
+  step?: number;
+  loss?: number;
+  valLoss?: number;
+  acc?: number;
+  ts: number;
+}
+
 const MAX_ACTIVITY_ENTRIES = 200;
 const MAX_RECENT_LOCAL_RUNS = 15;
 const MAX_TOASTS = 5;
+const MAX_ML_METRICS_HISTORY = 120;
+const MAX_ML_METRIC_JOBS = 200;
+const MAX_TASK_JOB_MAP = 2000;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function finiteMetricNum(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function extractMlPointFromRecord(
+  rec: Record<string, unknown>,
+  ts: number
+): MlMetricPoint | null {
+  const loss =
+    finiteMetricNum(rec.loss) ??
+    finiteMetricNum(rec.trainLoss) ??
+    finiteMetricNum(rec.train_loss);
+  const valLoss = finiteMetricNum(rec.valLoss) ?? finiteMetricNum(rec.val_loss);
+  const acc =
+    finiteMetricNum(rec.acc) ??
+    finiteMetricNum(rec.valAcc) ??
+    finiteMetricNum(rec.val_acc);
+  if (loss === undefined && valLoss === undefined && acc === undefined) {
+    return null;
+  }
+  const step = finiteMetricNum(rec.step) ?? finiteMetricNum(rec.round);
+  const pointTs = finiteMetricNum(rec.ts) ?? ts;
+  return {
+    ...(step !== undefined ? { step: Math.floor(step) } : {}),
+    ...(loss !== undefined ? { loss } : {}),
+    ...(valLoss !== undefined ? { valLoss } : {}),
+    ...(acc !== undefined ? { acc } : {}),
+    ts: pointTs
+  };
+}
+
+function extractMlPointFromContainer(
+  container: unknown,
+  ts: number
+): MlMetricPoint | null {
+  if (!isPlainRecord(container)) {
+    return null;
+  }
+  let merged: MlMetricPoint | null = null;
+  const mergePoint = (candidate: MlMetricPoint | null) => {
+    if (!candidate) {
+      return;
+    }
+    if (!merged) {
+      merged = candidate;
+      return;
+    }
+    merged = {
+      ...(candidate.step !== undefined
+        ? { step: candidate.step }
+        : merged.step !== undefined
+          ? { step: merged.step }
+          : {}),
+      ...(candidate.loss !== undefined
+        ? { loss: candidate.loss }
+        : merged.loss !== undefined
+          ? { loss: merged.loss }
+          : {}),
+      ...(candidate.valLoss !== undefined
+        ? { valLoss: candidate.valLoss }
+        : merged.valLoss !== undefined
+          ? { valLoss: merged.valLoss }
+          : {}),
+      ...(candidate.acc !== undefined
+        ? { acc: candidate.acc }
+        : merged.acc !== undefined
+          ? { acc: merged.acc }
+          : {}),
+      ts: candidate.ts
+    };
+  };
+
+  if (isPlainRecord(container.goal) && isPlainRecord(container.goal.metrics)) {
+    mergePoint(extractMlPointFromRecord(container.goal.metrics, ts));
+  }
+  for (const key of ['lastMetrics', 'latestMetrics', 'metrics', 'ml', 'training', 'telemetry']) {
+    const nested = container[key];
+    if (isPlainRecord(nested)) {
+      mergePoint(extractMlPointFromRecord(nested, ts));
+    }
+  }
+  mergePoint(extractMlPointFromRecord(container, ts));
+  return merged;
+}
+
+function appendMlPointToRecord(
+  record: Record<string, MlMetricPoint[]>,
+  jobId: string,
+  point: MlMetricPoint
+): Record<string, MlMetricPoint[]> {
+  const prevList = record[jobId] ?? [];
+  const last = prevList[prevList.length - 1];
+  if (
+    last &&
+    last.step === point.step &&
+    last.loss === point.loss &&
+    last.valLoss === point.valLoss &&
+    last.acc === point.acc
+  ) {
+    return record;
+  }
+  const nextList = [...prevList, point];
+  const bounded =
+    nextList.length > MAX_ML_METRICS_HISTORY
+      ? nextList.slice(nextList.length - MAX_ML_METRICS_HISTORY)
+      : nextList;
+  const nextRecord: Record<string, MlMetricPoint[]> = { ...record, [jobId]: bounded };
+  const keys = Object.keys(nextRecord);
+  if (keys.length <= MAX_ML_METRIC_JOBS) {
+    return nextRecord;
+  }
+  const capped: Record<string, MlMetricPoint[]> = {};
+  for (const k of keys.slice(keys.length - MAX_ML_METRIC_JOBS)) {
+    capped[k] = nextRecord[k]!;
+  }
+  return capped;
+}
 const STORAGE_KEY_NAME = 'tabgrid.deviceName';
 const STORAGE_KEY_TAGS = 'tabgrid.tags';
 const STORAGE_KEY_CONCURRENCY = 'tabgrid.concurrency';
@@ -596,6 +729,49 @@ export function createGridStore(options: GridStoreOptions = {}) {
   const [errorMessage, setErrorMessage] = createSignal<string | null>(null);
   const [jobActionBusy, setJobActionBusy] = createSignal(false);
   const [activity, setActivity] = createSignal<ActivityEntry[]>([]);
+  const [mlMetricsHistory, setMlMetricsHistory] = createSignal<Record<string, MlMetricPoint[]>>(
+    {}
+  );
+  const taskToJobId = new Map<string, string>();
+
+  function rememberTaskJob(taskId: string | undefined, jobId: string | undefined): void {
+    if (!taskId || !jobId) {
+      return;
+    }
+    taskToJobId.set(taskId, jobId);
+    if (taskToJobId.size > MAX_TASK_JOB_MAP) {
+      const oldest = taskToJobId.keys().next().value;
+      if (oldest !== undefined) {
+        taskToJobId.delete(oldest);
+      }
+    }
+  }
+
+  function resolveJobIdForTaskOrWorker(
+    taskId?: string,
+    explicitJobId?: string,
+    currentJobs?: readonly JobRecord[]
+  ): string | undefined {
+    if (explicitJobId) {
+      return explicitJobId;
+    }
+    if (taskId) {
+      const mapped = taskToJobId.get(taskId);
+      if (mapped) {
+        return mapped;
+      }
+      const localMatch = activeTasks().find((entry) => entry.task.id === taskId);
+      if (localMatch?.task.jobId) {
+        return localMatch.task.jobId;
+      }
+    }
+    const jobList = currentJobs ?? jobs();
+    const runningJobs = jobList.filter((j) => j.status === 'running');
+    if (runningJobs.length === 1) {
+      return runningJobs[0]!.id;
+    }
+    return undefined;
+  }
 
   // Observability metrics state
   const [metrics, setMetrics] = createSignal<MetricsSnapshot | null>(null);
@@ -701,9 +877,20 @@ export function createGridStore(options: GridStoreOptions = {}) {
     let nextLastTelemetry: RunnerPerformanceTelemetry | null = null;
     let hasGoalUpdate = false;
     let nextLastGoal: TaskGoalTelemetry | null = null;
+    let nextMlHistory: Record<string, MlMetricPoint[]> | null = null;
 
     const newActivities: ActivityEntry[] = [];
     const selfWorkerId = workerId();
+
+    const bufferMlPoint = (jobId: string | undefined, point: MlMetricPoint | null) => {
+      if (!jobId || !point) {
+        return;
+      }
+      if (!nextMlHistory) {
+        nextMlHistory = mlMetricsHistory();
+      }
+      nextMlHistory = appendMlPointToRecord(nextMlHistory, jobId, point);
+    };
 
     const ensureWorkerMap = (): Map<string, WorkerRecord> => {
       if (!workerMap) {
@@ -759,6 +946,12 @@ export function createGridStore(options: GridStoreOptions = {}) {
           }
           map.set(event.data.id, event.data);
           jobsChanged = true;
+          const jobTs = event.timestamp ?? event.data.updatedAt ?? Date.now();
+          bufferMlPoint(
+            event.data.id,
+            extractMlPointFromContainer(event.data, jobTs) ??
+              extractMlPointFromContainer(event.data.metadata, jobTs)
+          );
           newActivities.push(
             makeActivity('info', 'jobs', `Job created: ${event.data.name}`)
           );
@@ -771,9 +964,25 @@ export function createGridStore(options: GridStoreOptions = {}) {
           }
           map.set(event.data.id, event.data);
           jobsChanged = true;
+          const jobTs = event.timestamp ?? event.data.updatedAt ?? Date.now();
+          bufferMlPoint(
+            event.data.id,
+            extractMlPointFromContainer(event.data, jobTs) ??
+              extractMlPointFromContainer(event.data.metadata, jobTs)
+          );
+          break;
+        }
+        case 'task.leased': {
+          rememberTaskJob(event.data.taskId, event.data.jobId);
           break;
         }
         case 'task.progress': {
+          rememberTaskJob(event.data.taskId, event.data.jobId);
+          const progressPoint = extractMlPointFromContainer(
+            event.data,
+            event.timestamp ?? Date.now()
+          );
+          bufferMlPoint(event.data.jobId, progressPoint);
           const list = ensureActiveTasks();
           const idx = list.findIndex((entry) => entry.task.id === event.data.taskId);
           if (idx !== -1) {
@@ -788,6 +997,12 @@ export function createGridStore(options: GridStoreOptions = {}) {
           break;
         }
         case 'task.checkpointed': {
+          rememberTaskJob(event.data.taskId, event.data.jobId);
+          const ckptPoint = extractMlPointFromContainer(
+            event.data,
+            event.timestamp ?? Date.now()
+          );
+          bufferMlPoint(event.data.jobId, ckptPoint);
           const list = ensureActiveTasks();
           const idx = list.findIndex((entry) => entry.task.id === event.data.taskId);
           if (idx !== -1) {
@@ -839,6 +1054,26 @@ export function createGridStore(options: GridStoreOptions = {}) {
             });
             workersChanged = true;
           }
+          const telTs =
+            event.timestamp ?? event.data.telemetry?.sampledAt ?? Date.now();
+          const telPoint = extractMlPointFromContainer(event.data, telTs);
+          if (telPoint) {
+            const rawEventData = event.data as Record<string, unknown>;
+            const explicitJobId =
+              typeof rawEventData.jobId === 'string' ? rawEventData.jobId : undefined;
+            const resolvedTaskId =
+              event.data.activeTaskId ?? existing?.activeTaskId;
+            const activeJobMap = jobMap as Map<string, JobRecord> | null;
+            const currentJobList = activeJobMap
+              ? Array.from(activeJobMap.values())
+              : jobs();
+            const targetJobId = resolveJobIdForTaskOrWorker(
+              resolvedTaskId,
+              explicitJobId,
+              currentJobList
+            );
+            bufferMlPoint(targetJobId, telPoint);
+          }
           if (selfWorkerId && event.data.workerId === selfWorkerId) {
             hasTelemetryUpdate = true;
             nextLastTelemetry = event.data.telemetry;
@@ -864,6 +1099,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
           break;
         }
         case 'task.completed':
+          rememberTaskJob(event.data.taskId, event.data.jobId);
           newActivities.push(
             makeActivity(
               'success',
@@ -873,6 +1109,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
           );
           break;
         case 'task.failed':
+          rememberTaskJob(event.data.taskId, event.data.jobId);
           newActivities.push(
             makeActivity(
               event.data.requeued ? 'warn' : 'error',
@@ -882,6 +1119,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
           );
           break;
         case 'task.requeued':
+          rememberTaskJob(event.data.taskId, event.data.jobId);
           newActivities.push(
             makeActivity(
               'warn',
@@ -891,6 +1129,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
           );
           break;
         case 'task.cancelled':
+          rememberTaskJob(event.data.taskId, event.data.jobId);
           newActivities.push(
             makeActivity(
               'warn',
@@ -945,6 +1184,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
       }
       if (hasGoalUpdate) {
         setLastGoal(nextLastGoal);
+      }
+      if (nextMlHistory !== null) {
+        setMlMetricsHistory(nextMlHistory);
       }
       if (newActivities.length > 0) {
         newActivities.reverse();
@@ -1395,9 +1637,84 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   function applyClusterSnapshot(snapshot: ClusterSnapshot) {
+    const snapshotWorkers = snapshot.workers ?? [];
+    const snapshotJobs = snapshot.jobs ?? [];
+    const snapshotTasks = snapshot.recentTasks ?? [];
+
+    for (const task of snapshotTasks) {
+      rememberTaskJob(task.id, task.jobId);
+    }
+
+    const liveJobIds = new Set(snapshotJobs.map((job) => job.id));
+    let nextHistory = mlMetricsHistory();
+    let historyChanged = false;
+    const existingKeys = Object.keys(nextHistory);
+    if (
+      existingKeys.some((key) => !liveJobIds.has(key)) ||
+      existingKeys.length > MAX_ML_METRIC_JOBS
+    ) {
+      const keptKeys = existingKeys.filter((key) => liveJobIds.has(key));
+      const cappedKeys =
+        keptKeys.length > MAX_ML_METRIC_JOBS
+          ? keptKeys.slice(keptKeys.length - MAX_ML_METRIC_JOBS)
+          : keptKeys;
+      const pruned: Record<string, MlMetricPoint[]> = {};
+      for (const key of cappedKeys) {
+        pruned[key] = nextHistory[key]!;
+      }
+      nextHistory = pruned;
+      historyChanged = true;
+    }
+
+    const snapTs = snapshot.timestamp ?? Date.now();
+    const recordPoint = (jobId: string | undefined, pt: MlMetricPoint | null) => {
+      if (!jobId || !pt || !liveJobIds.has(jobId)) {
+        return;
+      }
+      const updated = appendMlPointToRecord(nextHistory, jobId, pt);
+      if (updated !== nextHistory) {
+        nextHistory = updated;
+        historyChanged = true;
+      }
+    };
+
+    for (const job of snapshotJobs) {
+      const jobTs = job.updatedAt ?? snapTs;
+      recordPoint(
+        job.id,
+        extractMlPointFromContainer(job, jobTs) ??
+          extractMlPointFromContainer(job.metadata, jobTs)
+      );
+    }
+    for (const task of snapshotTasks) {
+      const taskTs = task.updatedAt ?? snapTs;
+      recordPoint(
+        task.jobId,
+        extractMlPointFromContainer(task, taskTs) ??
+          extractMlPointFromContainer(task.result, taskTs)
+      );
+    }
+    for (const worker of snapshotWorkers) {
+      const pt = extractMlPointFromContainer(
+        worker,
+        worker.telemetry?.sampledAt ?? snapTs
+      );
+      if (pt) {
+        const jobId = resolveJobIdForTaskOrWorker(
+          worker.activeTaskId,
+          undefined,
+          snapshotJobs
+        );
+        recordPoint(jobId, pt);
+      }
+    }
+
     batch(() => {
-      setWorkers(snapshot.workers ?? []);
-      setJobs(snapshot.jobs ?? []);
+      setWorkers(snapshotWorkers);
+      setJobs(snapshotJobs);
+      if (historyChanged) {
+        setMlMetricsHistory(nextHistory);
+      }
       const maybeHttpsUrl = (snapshot as SnapshotWithHttps).httpsUrl;
       if (typeof maybeHttpsUrl === 'string' && maybeHttpsUrl.trim().length > 0) {
         const validated = validateCoordinatorUrl(maybeHttpsUrl);
@@ -2173,11 +2490,13 @@ export function createGridStore(options: GridStoreOptions = {}) {
       cancelSseFlush();
       pendingSseEvents = [];
       taskMetaById.clear();
+      taskToJobId.clear();
       setWorkerId(null);
       setCoordinatorUrl(normalized);
       setServerHttpsUrl(null);
       setWorkers([]);
       setJobs([]);
+      setMlMetricsHistory({});
       setDiagnostics([]);
       setMetrics(null);
       setMetricsError(null);
@@ -2383,6 +2702,184 @@ export function createGridStore(options: GridStoreOptions = {}) {
     return data.tasks ?? [];
   }
 
+  async function pruneCompletedJobs(): Promise<boolean> {
+    setJobActionBusy(true);
+    try {
+      const res = await fetchWithAuth(`${coordinatorUrl()}/api/jobs/prune`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      if (disposed) {
+        return false;
+      }
+      if (!res.ok) {
+        throw new Error(`Clear completed failed (HTTP ${res.status})`);
+      }
+      const data = (await res.json().catch(() => null)) as {
+        deletedCount?: unknown;
+        deletedJobIds?: unknown;
+      } | null;
+      if (disposed) {
+        return false;
+      }
+      const deletedIds = Array.isArray(data?.deletedJobIds)
+        ? new Set(
+            data.deletedJobIds.filter((id): id is string => typeof id === 'string')
+          )
+        : null;
+      setJobs((prev) =>
+        deletedIds
+          ? prev.filter((j) => !deletedIds.has(j.id))
+          : prev.filter(
+              (j) =>
+                j.status !== 'completed' &&
+                j.status !== 'failed' &&
+                j.status !== 'cancelled'
+            )
+      );
+      setMlMetricsHistory((prev) => {
+        const liveIds = new Set(jobs().map((j) => j.id));
+        const keys = Object.keys(prev);
+        if (keys.every((k) => liveIds.has(k))) {
+          return prev;
+        }
+        const next: Record<string, MlMetricPoint[]> = {};
+        for (const k of keys) {
+          if (liveIds.has(k)) {
+            next[k] = prev[k]!;
+          }
+        }
+        return next;
+      });
+      const count =
+        typeof data?.deletedCount === 'number' && Number.isFinite(data.deletedCount)
+          ? data.deletedCount
+          : deletedIds
+            ? deletedIds.size
+            : undefined;
+      const msg =
+        count !== undefined
+          ? `Cleared ${count} finished ${count === 1 ? 'job' : 'jobs'}`
+          : 'Cleared finished jobs';
+      pushActivity('info', 'jobs', msg);
+      pushToast('info', msg, { title: 'Jobs Cleared' });
+      return true;
+    } catch (error) {
+      if (!disposed) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to clear completed jobs';
+        pushActivity('warn', 'jobs', msg);
+        pushToast('error', msg, { title: 'Clear Failed' });
+      }
+      return false;
+    } finally {
+      if (!disposed) {
+        setJobActionBusy(false);
+      }
+    }
+  }
+
+  async function cancelTask(taskId: string, jobId?: string): Promise<boolean> {
+    const trimmedId = taskId.trim();
+    if (!trimmedId) {
+      return false;
+    }
+    try {
+      const res = await fetchWithAuth(
+        `${coordinatorUrl()}/api/tasks/${encodeURIComponent(trimmedId)}/cancel`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        }
+      );
+      if (disposed) {
+        return false;
+      }
+      if (!res.ok) {
+        const msg =
+          res.status === 404
+            ? `Task cancel endpoint unavailable for ${trimmedId.slice(0, 8)} (HTTP 404)`
+            : `Failed to cancel task ${trimmedId.slice(0, 8)} (HTTP ${res.status})`;
+        pushActivity('warn', 'queue', msg);
+        pushToast('warn', msg, { title: 'Task Cancel Unavailable' });
+        return false;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        job?: JobRecord;
+      } | null;
+      if (!disposed && data?.job?.id) {
+        setJobs((prev) => upsertById(prev, data.job!));
+      }
+      const msg = `Cancelled task ${trimmedId.slice(0, 8)}`;
+      pushActivity('warn', 'queue', msg);
+      pushToast('warn', msg, { title: 'Task Cancelled' });
+      return true;
+    } catch (error) {
+      if (!disposed) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to cancel task';
+        pushActivity('warn', 'queue', msg);
+        pushToast('error', msg, {
+          title: 'Task Cancel Failed',
+          ...(jobId ? {} : {})
+        });
+      }
+      return false;
+    }
+  }
+
+  async function retryTask(taskId: string, jobId?: string): Promise<boolean> {
+    const trimmedId = taskId.trim();
+    if (!trimmedId) {
+      return false;
+    }
+    try {
+      const res = await fetchWithAuth(
+        `${coordinatorUrl()}/api/tasks/${encodeURIComponent(trimmedId)}/retry`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        }
+      );
+      if (disposed) {
+        return false;
+      }
+      if (!res.ok) {
+        const msg =
+          res.status === 404
+            ? `Task retry endpoint unavailable for ${trimmedId.slice(0, 8)} (HTTP 404)`
+            : `Failed to retry task ${trimmedId.slice(0, 8)} (HTTP ${res.status})`;
+        pushActivity('warn', 'queue', msg);
+        pushToast('warn', msg, { title: 'Task Retry Unavailable' });
+        return false;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        job?: JobRecord;
+      } | null;
+      if (!disposed && data?.job?.id) {
+        setJobs((prev) => upsertById(prev, data.job!));
+      }
+      const msg = `Retried task ${trimmedId.slice(0, 8)}`;
+      pushActivity('info', 'queue', msg);
+      pushToast('info', msg, { title: 'Task Retried' });
+      return true;
+    } catch (error) {
+      if (!disposed) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to retry task';
+        pushActivity('warn', 'queue', msg);
+        pushToast('error', msg, {
+          title: 'Task Retry Failed',
+          ...(jobId ? {} : {})
+        });
+      }
+      return false;
+    }
+  }
+
   async function removeOfflineWorker(workerIdToRemove: string): Promise<boolean> {
     const trimmedId = workerIdToRemove.trim();
     if (!trimmedId) {
@@ -2428,7 +2925,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
   async function pruneOfflineWorkers(): Promise<boolean> {
     try {
       const res = await fetchWithAuth(`${coordinatorUrl()}/api/workers/prune`, {
-        method: 'POST'
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
       });
       if (disposed) {
         return false;
@@ -2474,6 +2973,106 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
   }
 
+  async function drainWorker(targetWorkerId: string, whenIdle = true): Promise<boolean> {
+    const trimmedId = targetWorkerId.trim();
+    if (!trimmedId) {
+      return false;
+    }
+    try {
+      let res = await fetchWithAuth(
+        `${coordinatorUrl()}/api/workers/${encodeURIComponent(trimmedId)}/drain`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ whenIdle })
+        }
+      );
+      if (!disposed && (res.status === 404 || res.status === 405 || res.status === 501)) {
+        res = await fetchWithAuth(`${coordinatorUrl()}/api/workers/reload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workerId: trimmedId, whenIdle })
+        });
+      }
+      if (disposed) {
+        return false;
+      }
+      if (!res.ok) {
+        const msg = `Failed to drain worker ${trimmedId.slice(0, 12)} (HTTP ${res.status})`;
+        pushActivity('warn', 'fleet', msg);
+        pushToast('warn', msg, { title: 'Worker Drain Failed' });
+        return false;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        worker?: WorkerRecord;
+      } | null;
+      if (!disposed) {
+        if (data?.worker?.id) {
+          setWorkers((prev) => upsertById(prev, data.worker!));
+        } else {
+          setWorkers((prev) =>
+            prev.map((w) =>
+              w.id === trimmedId ? { ...w, status: 'draining' as const } : w
+            )
+          );
+        }
+      }
+      pushActivity('info', 'fleet', `Draining worker ${trimmedId}`);
+      pushToast('info', `Draining worker ${trimmedId.slice(0, 12)}`, {
+        title: 'Worker Draining'
+      });
+      return true;
+    } catch (error) {
+      if (!disposed) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to drain worker';
+        pushActivity('warn', 'fleet', msg);
+        pushToast('error', msg, { title: 'Worker Drain Failed' });
+      }
+      return false;
+    }
+  }
+
+  async function hardReloadWorker(targetWorkerId: string): Promise<boolean> {
+    const trimmedId = targetWorkerId.trim();
+    if (!trimmedId) {
+      return false;
+    }
+    try {
+      const res = await fetchWithAuth(`${coordinatorUrl()}/api/workers/reload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workerId: trimmedId,
+          mode: 'hard',
+          reason: 'operator-hard-reload'
+        })
+      });
+      if (disposed) {
+        return false;
+      }
+      if (!res.ok) {
+        const msg = `Failed to hard reload worker ${trimmedId.slice(0, 12)} (HTTP ${res.status})`;
+        pushActivity('warn', 'fleet', msg);
+        pushToast('warn', msg, { title: 'Hard Reload Failed' });
+        return false;
+      }
+      pushActivity('warn', 'fleet', `Hard reload sent to worker ${trimmedId}`);
+      pushToast('info', `Hard reload sent to ${trimmedId.slice(0, 12)}`, {
+        title: 'Hard Reload Sent'
+      });
+      return true;
+    } catch (error) {
+      if (!disposed) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to hard reload worker';
+        pushActivity('warn', 'fleet', msg);
+        pushToast('error', msg, { title: 'Hard Reload Failed' });
+      }
+      return false;
+    }
+  }
+
   function clearActivity() {
     setActivity([]);
   }
@@ -2510,6 +3109,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     reconnectAttempts,
     lastTelemetry,
     lastGoal,
+    mlMetricsHistory,
     diagnostics,
     errorMessage,
     jobActionBusy,
@@ -2539,9 +3139,14 @@ export function createGridStore(options: GridStoreOptions = {}) {
     launchDemoJob,
     enqueueJob,
     cancelJob,
+    pruneCompletedJobs,
+    cancelTask,
+    retryTask,
     fetchJobResults,
     removeOfflineWorker,
     pruneOfflineWorkers,
+    drainWorker,
+    hardReloadWorker,
     clearActivity,
     fetchMetrics,
     fetchDiagnostics,

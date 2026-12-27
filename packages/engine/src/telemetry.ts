@@ -102,6 +102,8 @@ let browserBatteryManager: BatteryManagerLike | null = null;
 let browserBatteryListener: (() => void) | null = null;
 let cachedBrowserBattery: BrowserBatterySnapshot | null = null;
 let browserBatteryInitialized = false;
+let browserBatteryEpoch = 0;
+const browserBatteryListeners = new Set<(reading: BrowserBatterySnapshot | null) => void>();
 
 function readBatteryManager(manager: BatteryManagerLike): BrowserBatterySnapshot | null {
   const out: BrowserBatterySnapshot = {};
@@ -112,6 +114,17 @@ function readBatteryManager(manager: BatteryManagerLike): BrowserBatterySnapshot
     out.batteryCharging = manager.charging;
   }
   return out.batteryLevel !== undefined || out.batteryCharging !== undefined ? out : null;
+}
+
+function notifyBrowserBatteryListeners(): void {
+  const snapshot = cachedBrowserBattery ? { ...cachedBrowserBattery } : null;
+  for (const listener of browserBatteryListeners) {
+    try {
+      listener(snapshot);
+    } catch {
+      // Never propagate listener errors.
+    }
+  }
 }
 
 /**
@@ -128,26 +141,44 @@ export function sampleBrowserBattery(): Promise<BrowserBatterySnapshot | null> {
     return Promise.resolve(null);
   }
 
+  const epoch = browserBatteryEpoch;
   browserBatteryInitialized = true;
   browserBatteryPromise = Promise.resolve()
     .then(() => nav.getBattery!())
     .then((manager) => {
-      if (!manager || typeof manager !== 'object') {
+      if (epoch !== browserBatteryEpoch || !manager || typeof manager !== 'object') {
         return null;
       }
       browserBatteryManager = manager;
       cachedBrowserBattery = readBatteryManager(manager);
       const onChange = () => {
+        if (epoch !== browserBatteryEpoch) {
+          return;
+        }
         cachedBrowserBattery = readBatteryManager(manager);
+        notifyBrowserBatteryListeners();
       };
       browserBatteryListener = onChange;
       manager.addEventListener?.('levelchange', onChange);
       manager.addEventListener?.('chargingchange', onChange);
+      notifyBrowserBatteryListeners();
       return cachedBrowserBattery ? { ...cachedBrowserBattery } : null;
     })
     .catch(() => null);
 
   return browserBatteryPromise;
+}
+
+/**
+ * Subscribes to live browser battery `levelchange` / `chargingchange` updates.
+ */
+export function onBrowserBatteryChange(
+  listener: (reading: BrowserBatterySnapshot | null) => void
+): () => void {
+  browserBatteryListeners.add(listener);
+  return () => {
+    browserBatteryListeners.delete(listener);
+  };
 }
 
 /**
@@ -161,6 +192,7 @@ export function getCachedBrowserBattery(): BrowserBatterySnapshot | null {
  * Clears the cached browser battery sampler and detaches event listeners (for tests).
  */
 export function resetBrowserBatteryCache(): void {
+  browserBatteryEpoch += 1;
   if (browserBatteryManager && browserBatteryListener) {
     browserBatteryManager.removeEventListener?.('levelchange', browserBatteryListener);
     browserBatteryManager.removeEventListener?.('chargingchange', browserBatteryListener);
@@ -170,6 +202,7 @@ export function resetBrowserBatteryCache(): void {
   browserBatteryListener = null;
   cachedBrowserBattery = null;
   browserBatteryInitialized = false;
+  browserBatteryListeners.clear();
 }
 
 function readHeapMemoryMb(): { heapUsedMb?: number; heapTotalMb?: number } {

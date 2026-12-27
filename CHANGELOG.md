@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- **Generic Job DAGs (`dependsOn`):**
+  - Added `JobSpec.dependsOn` and `JobRecord.dependsOn` with cycle/self-reference and unknown-upstream validation in `@tabgrid/protocol` and `GridStore`.
+  - Downstream jobs remain blocked from task claiming until all upstream jobs reach `completed`, and automatically cascade-cancel if any upstream dependency fails or is cancelled.
+- **Content-Addressed Asset Store (CAS) & Binary Task Artifacts:**
+  - Added streaming `POST /api/assets` (atomic `.tmp` write + SHA-256 deduplication, `256 MiB` default cap) and immutable `GET`/`HEAD /api/assets/cas/:sha256` with `ETag` and `X-TabGrid-Sha256`.
+  - Added binary task output artifact routes (`POST /api/tasks/:id/artifacts`, `GET /api/tasks/:id/artifacts`, and `GET`/`HEAD /api/tasks/:id/artifacts/:name`, `128 MiB` default cap) backed by traversal-safe naming and active-content sandboxing.
+- **AI-First CLI & Headless Worker Upgrades:**
+  - Added `tabgrid fleet [--json]`, `tabgrid workers prune [--older-than <dur>]`, `tabgrid logs <jobId|taskId> [--task] [--tail]`, `tabgrid status --logs`, `tabgrid reload [--when-idle] [--hard]`, and `--owner <agentId>` on `enqueue` / `train`.
+  - Added persistent per-name CLI worker IDs (`~/.tabgrid/worker-id-<safeName>.json`) with opt-out via `--ephemeral-id` (`TABGRID_EPHEMERAL_ID=1`).
+  - Added `TABGRID_RESULT_DIR` injection for `command` tasks, automatically ingesting `result.json` into `structuredResult`.
+  - Added `python-ml` environment auto-discovery (`TABGRID_PYTHON`, `~/.tabgrid-venv`, `python3`, `python`), probing `torch` (CUDA/MPS), `mlx`, and `onnxruntime`, populating `capabilities.python`, and propagating `TABGRID_PYTHON` into command tasks.
+- **Browser Runtime Resilience (`@tabgrid/engine`):**
+  - Added `DedicatedWorker` execution bridge (`executionContext: "main-thread" | "dedicated-worker" | "auto"`) with host RPC (`fetchAsset`, `saveCheckpoint`, `ort.*`) and worker-local ORT session caching.
+  - Added bounded LRU `OnnxSessionCache` (`maxSessions = 2` default) with in-flight deduplication and lease-safe release, plus FIFO `GpuExclusiveLock` (`requirements.gpuExclusive` / `payload.gpuExclusive`).
+  - Added automatic WebGPU failure quarantine (`applyWebgpuQuarantine` on `adapter-null` or repeated `device.lost` within 60s) and unplugged low-battery auto-pause/auto-resume (`DEFAULT_LOW_BATTERY_PAUSE_PCT = 20`).
+- **Model Context Protocol Server (`@tabgrid/mcp`):**
+  - Added zero-dependency JSON-RPC 2.0 stdio MCP server (`tabgrid-mcp`) exposing `tabgrid_fleet_status`, `tabgrid_submit_job`, `tabgrid_job_status`, `tabgrid_job_results`, `tabgrid_worker_telemetry`, `tabgrid_cancel_task`, `tabgrid_drain_worker`, and `tabgrid_reload_workers`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added
@@ -28,5 +50,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Continuous worker telemetry streaming (RTT, CPU load, heap MB, active/max lanes, throughput, battery, and goal ETA) plus unified client diagnostics (`POST /api/diagnostics`, `tabgrid errors`).
 - **Container & Examples:** Multi-stage `Dockerfile` (`node:24-alpine`), `docker-compose.yml`, and decoupled `examples/omr-batch` workload reference.
 
-[Unreleased]: https://github.com/gregoreesmaa/tabgrid/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/gregoreesmaa/tabgrid/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/gregoreesmaa/tabgrid/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/gregoreesmaa/tabgrid/releases/tag/v0.1.0

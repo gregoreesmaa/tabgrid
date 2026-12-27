@@ -13,6 +13,8 @@ export interface OpfsAssetCacheOptions {
   baseUrl?: string;
   maxMemoryBytes?: number;
   maxAssetBytes?: number;
+  /** Maximum total bytes retained in OPFS before LRU eviction (default: 512 MiB). */
+  opfsMaxBytes?: number;
 }
 
 export interface GetOrFetchOptions {
@@ -42,7 +44,11 @@ interface WritableStreamLike {
 
 interface FileHandleLike {
   kind?: 'file';
-  getFile(): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; size: number }>;
+  getFile(): Promise<{
+    arrayBuffer(): Promise<ArrayBuffer>;
+    size: number;
+    lastModified?: number;
+  }>;
   createWritable(): Promise<WritableStreamLike>;
 }
 
@@ -57,6 +63,8 @@ interface DirectoryHandleLike {
 
 const DEFAULT_MAX_MEMORY_BYTES = 256 * 1024 * 1024;
 const DEFAULT_MAX_ASSET_BYTES = 512 * 1024 * 1024;
+const DEFAULT_OPFS_MAX_BYTES = 512 * 1024 * 1024;
+const SHA256_HEX_RE = /^[a-f0-9]+$/i;
 const ASSET_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
@@ -153,6 +161,24 @@ function resolveKey(asset: AssetRef): string {
   return asset.cacheKey || asset.id || asset.url;
 }
 
+function toSha256FileName(normalizedSha256: string): string {
+  if (SHA256_HEX_RE.test(normalizedSha256) && normalizedSha256.length <= 128) {
+    return `sha256-${normalizedSha256}`;
+  }
+  return toSafeFileName(`sha256:${normalizedSha256}`);
+}
+
+function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+  ) {
+    return bytes.buffer;
+  }
+  return bytes.slice().buffer;
+}
+
 /**
  * Produces a collision-resistant, OPFS-safe filename for any logical cache key.
  */
@@ -185,12 +211,16 @@ function normalizeSha256(hash: string): string {
   return hash.trim().toLowerCase().replace(/^sha256:/, '');
 }
 
-async function computeSha256Hex(buffer: ArrayBuffer): Promise<string> {
+async function computeSha256Hex(data: ArrayBuffer | Uint8Array): Promise<string> {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle || typeof subtle.digest !== 'function') {
     throw new Error('SHA-256 verification requires crypto.subtle.digest');
   }
-  const digest = await subtle.digest('SHA-256', buffer);
+  const input =
+    data instanceof Uint8Array
+      ? new Uint8Array(data.buffer as ArrayBuffer, data.byteOffset, data.byteLength)
+      : data;
+  const digest = await subtle.digest('SHA-256', input);
   return toHex(digest);
 }
 
@@ -199,7 +229,7 @@ async function readResponseWithProgress(
   fallbackTotal: number,
   maxAssetBytes: number,
   onProgress?: (loaded: number, total: number) => void
-): Promise<ArrayBuffer> {
+): Promise<Uint8Array> {
   const headerLen = Number(response.headers?.get?.('content-length') ?? '0');
   if (Number.isFinite(headerLen) && headerLen > maxAssetBytes) {
     try {
@@ -230,7 +260,7 @@ async function readResponseWithProgress(
       );
     }
     onProgress?.(buf.byteLength, total || buf.byteLength);
-    return buf;
+    return new Uint8Array(buf);
   }
 
   const reader = response.body.getReader();
@@ -269,16 +299,19 @@ async function readResponseWithProgress(
     }
   }
 
+  if (loaded === 0 || total === 0) {
+    onProgress?.(loaded, total || loaded);
+  }
+  if (chunks.length === 1) {
+    return chunks[0]!;
+  }
   const merged = new Uint8Array(loaded);
   let offset = 0;
   for (const chunk of chunks) {
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  if (loaded === 0 || total === 0) {
-    onProgress?.(loaded, total || loaded);
-  }
-  return merged.buffer;
+  return merged;
 }
 
 interface InFlightEntry {
@@ -301,9 +334,16 @@ export class OpfsAssetCache {
   private readonly baseUrl?: string;
   private readonly maxMemoryBytes: number;
   private readonly maxAssetBytes: number;
+  private readonly opfsMaxBytes: number;
   private readonly memory = new Map<string, ArrayBuffer>();
   private readonly inFlight = new Map<string, InFlightEntry>();
+  private readonly opfsIndex = new Map<string, number>();
+  private readonly aliasToStorage = new Map<string, { storageKey: string; fileName: string }>();
   private memoryBytes = 0;
+  private opfsTotalBytes = 0;
+  private opfsIndexSynced = false;
+  private opfsGeneration = 0;
+  private opfsLock: Promise<void> = Promise.resolve();
   private opfsDir: DirectoryHandleLike | null = null;
   private opfsDisabled = false;
 
@@ -323,6 +363,157 @@ export class OpfsAssetCache {
       opts.maxAssetBytes >= 0
         ? Math.floor(opts.maxAssetBytes)
         : DEFAULT_MAX_ASSET_BYTES;
+    this.opfsMaxBytes =
+      typeof opts.opfsMaxBytes === 'number' &&
+      Number.isFinite(opts.opfsMaxBytes) &&
+      opts.opfsMaxBytes >= 0
+        ? Math.floor(opts.opfsMaxBytes)
+        : DEFAULT_OPFS_MAX_BYTES;
+  }
+
+  private withOpfsLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.opfsLock.then(fn, fn);
+    this.opfsLock = run.then(
+      () => {},
+      () => {}
+    );
+    return run;
+  }
+
+  private touchOpfsLru(fileName: string, sizeBytes: number): void {
+    const existing = this.opfsIndex.get(fileName);
+    if (existing !== undefined) {
+      this.opfsIndex.delete(fileName);
+      this.opfsTotalBytes = Math.max(0, this.opfsTotalBytes - existing);
+    }
+    this.opfsIndex.set(fileName, sizeBytes);
+    this.opfsTotalBytes += sizeBytes;
+  }
+
+  private removeOpfsLru(fileName: string): void {
+    const existing = this.opfsIndex.get(fileName);
+    if (existing !== undefined) {
+      this.opfsIndex.delete(fileName);
+      this.opfsTotalBytes = Math.max(0, this.opfsTotalBytes - existing);
+    }
+    for (const [alias, mapping] of this.aliasToStorage.entries()) {
+      if (mapping.fileName === fileName) {
+        this.aliasToStorage.delete(alias);
+      }
+    }
+  }
+
+  private async syncOpfsIndexFromDir(dir: DirectoryHandleLike): Promise<void> {
+    if (this.opfsIndexSynced) {
+      return;
+    }
+    this.opfsIndexSynced = true;
+    const discovered: Array<{ fileName: string; sizeBytes: number; lastModified: number }> = [];
+    try {
+      if (typeof dir.entries === 'function') {
+        for await (const [name, handle] of dir.entries()) {
+          if (handle.kind === 'file' || typeof (handle as FileHandleLike).getFile === 'function') {
+            try {
+              const file = await (handle as FileHandleLike).getFile();
+              discovered.push({
+                fileName: name,
+                sizeBytes: file.size,
+                lastModified: typeof file.lastModified === 'number' ? file.lastModified : 0
+              });
+            } catch {
+              // Skip unreadable entries.
+            }
+          }
+        }
+      } else if (typeof dir.keys === 'function') {
+        for await (const name of dir.keys()) {
+          try {
+            const handle = await dir.getFileHandle(name);
+            const file = await handle.getFile();
+            discovered.push({
+              fileName: name,
+              sizeBytes: file.size,
+              lastModified: typeof file.lastModified === 'number' ? file.lastModified : 0
+            });
+          } catch {
+            // Skip unreadable entries.
+          }
+        }
+      }
+    } catch {
+      return;
+    }
+
+    discovered.sort((a, b) => a.lastModified - b.lastModified);
+    for (const entry of discovered) {
+      if (!this.opfsIndex.has(entry.fileName)) {
+        this.opfsIndex.set(entry.fileName, entry.sizeBytes);
+        this.opfsTotalBytes += entry.sizeBytes;
+      }
+    }
+  }
+
+  private async evictOpfsToFit(
+    dir: DirectoryHandleLike,
+    incomingBytes: number,
+    targetFileName: string
+  ): Promise<void> {
+    const existing = this.opfsIndex.get(targetFileName);
+    if (existing !== undefined) {
+      this.opfsIndex.delete(targetFileName);
+      this.opfsTotalBytes = Math.max(0, this.opfsTotalBytes - existing);
+    }
+
+    while (
+      this.opfsTotalBytes + incomingBytes > this.opfsMaxBytes &&
+      this.opfsIndex.size > 0
+    ) {
+      const oldestFileName = this.opfsIndex.keys().next().value;
+      if (oldestFileName === undefined) {
+        break;
+      }
+      this.removeOpfsLru(oldestFileName);
+      try {
+        await dir.removeEntry(oldestFileName);
+      } catch {
+        // Ignore removal errors for entries that vanished concurrently.
+      }
+    }
+  }
+
+  private resolveStorageTarget(
+    logicalKey: string,
+    expectedHash?: string
+  ): { storageKey: string; fileName: string } {
+    if (expectedHash) {
+      const storageKey = `sha256:${expectedHash}`;
+      const fileName = toSha256FileName(expectedHash);
+      this.aliasToStorage.set(logicalKey, { storageKey, fileName });
+      return { storageKey, fileName };
+    }
+    return {
+      storageKey: logicalKey,
+      fileName: toSafeFileName(logicalKey)
+    };
+  }
+
+  private resolveLookupTarget(key: string): { storageKey: string; fileName: string } {
+    const aliased = this.aliasToStorage.get(key);
+    if (aliased) {
+      return aliased;
+    }
+    const trimmed = key.trim();
+    if (/^(?:sha256:)?[a-f0-9]{64}$/i.test(trimmed)) {
+      const normalized = normalizeSha256(trimmed);
+      return {
+        storageKey: `sha256:${normalized}`,
+        fileName: toSha256FileName(normalized)
+      };
+    }
+    return {
+      storageKey: key,
+      fileName: toSafeFileName(key)
+    };
   }
 
   private setMemory(key: string, buffer: ArrayBuffer): void {
@@ -386,58 +577,80 @@ export class OpfsAssetCache {
     }
   }
 
-  private async readFromCache(key: string, maxAssetBytes: number): Promise<ArrayBuffer | null> {
+  private async readFromCache(
+    storageKey: string,
+    fileName: string,
+    maxAssetBytes: number
+  ): Promise<ArrayBuffer | null> {
+    const readGen = this.opfsGeneration;
     const dir = await this.getOpfsDirectory();
     if (dir) {
-      const fileName = toSafeFileName(key);
-      try {
-        const handle = await dir.getFileHandle(fileName);
-        const file = await handle.getFile();
-        if (file.size > this.maxAssetBytes) {
-          try {
-            await dir.removeEntry(fileName);
-          } catch {
-            // Ignore removal failures for oversized cached entry.
+      const opfsBuffer = await this.withOpfsLock(async () => {
+        if (readGen !== this.opfsGeneration) {
+          return null;
+        }
+        await this.syncOpfsIndexFromDir(dir);
+        try {
+          const handle = await dir.getFileHandle(fileName);
+          const file = await handle.getFile();
+          if (file.size > this.maxAssetBytes) {
+            this.removeOpfsLru(fileName);
+            try {
+              await dir.removeEntry(fileName);
+            } catch {
+              // Ignore removal failures for oversized cached entry.
+            }
+            return null;
+          }
+          if (file.size > maxAssetBytes) {
+            throw new AssetSizeLimitError(
+              `Asset size (${file.size} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`,
+              maxAssetBytes,
+              file.size
+            );
+          }
+          const buffer = await file.arrayBuffer();
+          if (readGen !== this.opfsGeneration) {
+            return null;
+          }
+          if (buffer.byteLength > this.maxAssetBytes) {
+            this.removeOpfsLru(fileName);
+            try {
+              await dir.removeEntry(fileName);
+            } catch {
+              // Ignore removal failures for oversized cached entry.
+            }
+            return null;
+          }
+          if (buffer.byteLength > maxAssetBytes) {
+            throw new AssetSizeLimitError(
+              `Asset size (${buffer.byteLength} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`,
+              maxAssetBytes,
+              buffer.byteLength
+            );
+          }
+          this.touchOpfsLru(fileName, buffer.byteLength);
+          return buffer;
+        } catch (err) {
+          if (err instanceof AssetSizeLimitError) {
+            throw err;
           }
           return null;
         }
-        if (file.size > maxAssetBytes) {
-          throw new AssetSizeLimitError(
-            `Asset size (${file.size} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`,
-            maxAssetBytes,
-            file.size
-          );
-        }
-        const buffer = await file.arrayBuffer();
-        if (buffer.byteLength > this.maxAssetBytes) {
-          try {
-            await dir.removeEntry(fileName);
-          } catch {
-            // Ignore removal failures for oversized cached entry.
-          }
-          return null;
-        }
-        if (buffer.byteLength > maxAssetBytes) {
-          throw new AssetSizeLimitError(
-            `Asset size (${buffer.byteLength} bytes) exceeds maxAssetBytes (${maxAssetBytes} bytes)`,
-            maxAssetBytes,
-            buffer.byteLength
-          );
-        }
-        return buffer;
-      } catch (err) {
-        if (err instanceof AssetSizeLimitError) {
-          throw err;
-        }
-        // Fall through to in-memory cache fallback on OPFS miss.
+      });
+      if (opfsBuffer !== null) {
+        return opfsBuffer;
+      }
+      if (readGen !== this.opfsGeneration) {
+        return null;
       }
     }
-    const cached = this.memory.get(key);
+    const cached = this.memory.get(storageKey);
     if (cached === undefined) {
       return null;
     }
     if (cached.byteLength > this.maxAssetBytes) {
-      this.deleteMemory(key);
+      this.deleteMemory(storageKey);
       return null;
     }
     if (cached.byteLength > maxAssetBytes) {
@@ -448,54 +661,84 @@ export class OpfsAssetCache {
       );
     }
     // Refresh LRU recency.
-    this.memory.delete(key);
-    this.memory.set(key, cached);
+    this.memory.delete(storageKey);
+    this.memory.set(storageKey, cached);
     return cached.slice(0);
   }
 
-  private async writeToCache(key: string, buffer: ArrayBuffer): Promise<void> {
+  private async writeToCache(
+    storageKey: string,
+    fileName: string,
+    bytes: Uint8Array
+  ): Promise<void> {
     const dir = await this.getOpfsDirectory();
     if (dir) {
-      const fileName = toSafeFileName(key);
-      let writable: WritableStreamLike | undefined;
-      let closed = false;
-      try {
-        const handle = await dir.getFileHandle(fileName, { create: true });
-        writable = await handle.createWritable();
-        await writable.write(buffer);
-        await writable.close();
-        closed = true;
-        this.deleteMemory(key);
-        return;
-      } catch {
-        if (!closed && writable) {
+      const wroteToOpfsOrSkippedByCap = await this.withOpfsLock(async () => {
+        await this.syncOpfsIndexFromDir(dir);
+        if (this.opfsMaxBytes <= 0 || bytes.byteLength > this.opfsMaxBytes) {
+          this.removeOpfsLru(fileName);
           try {
-            await writable.abort?.();
+            await dir.removeEntry(fileName);
           } catch {
-            // Ignore abort failures during cleanup.
+            // Ignore missing entry.
           }
+          this.deleteMemory(storageKey);
+          return true;
         }
+
+        await this.evictOpfsToFit(dir, bytes.byteLength, fileName);
+
+        let writable: WritableStreamLike | undefined;
+        let closed = false;
+        try {
+          const handle = await dir.getFileHandle(fileName, { create: true });
+          writable = await handle.createWritable();
+          // Write the Uint8Array view directly to OPFS without an extra .slice() copy.
+          await writable.write(bytes);
+          await writable.close();
+          closed = true;
+          this.touchOpfsLru(fileName, bytes.byteLength);
+          this.deleteMemory(storageKey);
+          return true;
+        } catch {
+          if (!closed && writable) {
+            try {
+              await writable.abort?.();
+            } catch {
+              // Ignore abort failures during cleanup.
+            }
+          }
+          this.removeOpfsLru(fileName);
+          try {
+            await dir.removeEntry(fileName);
+          } catch {
+            // Ignore removal failures if partial file was not created.
+          }
+          return false;
+        }
+      });
+      if (wroteToOpfsOrSkippedByCap) {
+        return;
+      }
+    }
+    this.setMemory(storageKey, bytes.slice().buffer);
+  }
+
+  private async deleteFromCache(storageKey: string, fileName: string): Promise<void> {
+    this.deleteMemory(storageKey);
+    const dir = await this.getOpfsDirectory();
+    if (dir) {
+      await this.withOpfsLock(async () => {
+        this.removeOpfsLru(fileName);
         try {
           await dir.removeEntry(fileName);
         } catch {
-          // Ignore removal failures if partial file was not created.
+          // Entry may already be absent.
         }
-        // Fall through to in-memory cache without permanently disabling OPFS.
-      }
+      });
+      return;
     }
-    this.setMemory(key, buffer.slice(0));
-  }
-
-  private async deleteFromCache(key: string): Promise<void> {
-    this.deleteMemory(key);
-    const dir = await this.getOpfsDirectory();
-    if (dir) {
-      try {
-        await dir.removeEntry(toSafeFileName(key));
-      } catch {
-        // Entry may already be absent.
-      }
-    }
+    this.removeOpfsLru(fileName);
   }
 
   async getOrFetch(asset: AssetRef, opts: GetOrFetchOptions = {}): Promise<ArrayBuffer> {
@@ -535,14 +778,15 @@ export class OpfsAssetCache {
       }
       expectedHash = normalized;
     }
+    const { storageKey, fileName } = this.resolveStorageTarget(key, expectedHash);
 
     // Try cache first (already returns an isolated ArrayBuffer copy).
-    const cached = await this.readFromCache(key, effectiveMaxAssetBytes);
+    const cached = await this.readFromCache(storageKey, fileName, effectiveMaxAssetBytes);
     if (cached !== null) {
       if (expectedHash) {
         const actualHash = await computeSha256Hex(cached);
         if (actualHash !== expectedHash) {
-          await this.deleteFromCache(key);
+          await this.deleteFromCache(storageKey, fileName);
         } else {
           opts.onProgress?.(cached.byteLength, cached.byteLength);
           return cached;
@@ -557,7 +801,7 @@ export class OpfsAssetCache {
       throw createAbortError(opts.signal.reason);
     }
 
-    const inFlightKey = `${key}\0${fetchUrl}\0${expectedHash ?? ''}\0${effectiveMaxAssetBytes}`;
+    const inFlightKey = `${storageKey}\0${fetchUrl}\0${expectedHash ?? ''}\0${effectiveMaxAssetBytes}`;
     let entry = this.inFlight.get(inFlightKey);
     if (entry?.controller.signal.aborted) {
       entry = undefined;
@@ -574,7 +818,7 @@ export class OpfsAssetCache {
           );
         }
 
-        const buffer = await readResponseWithProgress(
+        const bytes = await readResponseWithProgress(
           response,
           asset.sizeBytes ?? 0,
           effectiveMaxAssetBytes,
@@ -590,7 +834,7 @@ export class OpfsAssetCache {
         );
 
         if (expectedHash) {
-          const actualHash = await computeSha256Hex(buffer);
+          const actualHash = await computeSha256Hex(bytes);
           if (actualHash !== expectedHash) {
             throw new Error(
               `SHA-256 mismatch for asset "${asset.id}": expected ${expectedHash}, got ${actualHash}`
@@ -598,8 +842,8 @@ export class OpfsAssetCache {
           }
         }
 
-        await this.writeToCache(key, buffer);
-        return buffer;
+        await this.writeToCache(storageKey, fileName, bytes);
+        return toExactArrayBuffer(bytes);
       })().finally(() => {
         if (entry) {
           entry.settled = true;
@@ -644,16 +888,22 @@ export class OpfsAssetCache {
   }
 
   async has(key: string): Promise<boolean> {
+    const { storageKey, fileName } = this.resolveLookupTarget(key);
     const dir = await this.getOpfsDirectory();
     if (dir) {
-      try {
-        await dir.getFileHandle(toSafeFileName(key));
+      const found = await this.withOpfsLock(async () => {
+        try {
+          await dir.getFileHandle(fileName);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (found) {
         return true;
-      } catch {
-        // Fall through to in-memory cache fallback.
       }
     }
-    return this.memory.has(key);
+    return this.memory.has(storageKey) || this.memory.has(key);
   }
 
   async evictAll(): Promise<void> {
@@ -661,40 +911,67 @@ export class OpfsAssetCache {
     this.memoryBytes = 0;
     const dir = await this.getOpfsDirectory();
     if (!dir) {
+      this.opfsGeneration += 1;
+      this.opfsIndex.clear();
+      this.opfsTotalBytes = 0;
+      this.aliasToStorage.clear();
       return;
     }
 
-    const names: string[] = [];
-    if (typeof dir.entries === 'function') {
-      for await (const [name] of dir.entries()) {
-        names.push(name);
-      }
-    } else if (typeof dir.keys === 'function') {
-      for await (const name of dir.keys()) {
-        names.push(name);
-      }
-    }
+    await this.withOpfsLock(async () => {
+      this.opfsGeneration += 1;
+      this.memory.clear();
+      this.memoryBytes = 0;
+      this.opfsIndex.clear();
+      this.opfsTotalBytes = 0;
+      this.aliasToStorage.clear();
 
-    for (const name of names) {
-      try {
-        await dir.removeEntry(name, { recursive: true });
-      } catch {
-        // Ignore removal errors for entries that vanished concurrently.
+      const names: string[] = [];
+      if (typeof dir.entries === 'function') {
+        for await (const [name] of dir.entries()) {
+          names.push(name);
+        }
+      } else if (typeof dir.keys === 'function') {
+        for await (const name of dir.keys()) {
+          names.push(name);
+        }
       }
-    }
+
+      for (const name of names) {
+        try {
+          await dir.removeEntry(name, { recursive: true });
+        } catch {
+          // Ignore removal errors for entries that vanished concurrently.
+        }
+      }
+    });
   }
 
   async getStats(): Promise<OpfsCacheStats> {
     const dir = await this.getOpfsDirectory();
     if (dir) {
-      let entries = 0;
-      let totalBytes = 0;
-      const opfsNames = new Set<string>();
-      if (typeof dir.entries === 'function') {
-        for await (const [name, handle] of dir.entries()) {
-          if (handle.kind === 'file' || typeof (handle as FileHandleLike).getFile === 'function') {
+      return this.withOpfsLock(async () => {
+        let entries = 0;
+        let totalBytes = 0;
+        const opfsNames = new Set<string>();
+        if (typeof dir.entries === 'function') {
+          for await (const [name, handle] of dir.entries()) {
+            if (handle.kind === 'file' || typeof (handle as FileHandleLike).getFile === 'function') {
+              try {
+                const file = await (handle as FileHandleLike).getFile();
+                entries++;
+                totalBytes += file.size;
+                opfsNames.add(name);
+              } catch {
+                // Skip unreadable entries.
+              }
+            }
+          }
+        } else if (typeof dir.keys === 'function') {
+          for await (const name of dir.keys()) {
             try {
-              const file = await (handle as FileHandleLike).getFile();
+              const handle = await dir.getFileHandle(name);
+              const file = await handle.getFile();
               entries++;
               totalBytes += file.size;
               opfsNames.add(name);
@@ -703,26 +980,17 @@ export class OpfsAssetCache {
             }
           }
         }
-      } else if (typeof dir.keys === 'function') {
-        for await (const name of dir.keys()) {
-          try {
-            const handle = await dir.getFileHandle(name);
-            const file = await handle.getFile();
+        for (const [storageKey, buf] of this.memory.entries()) {
+          const memFileName = storageKey.startsWith('sha256:')
+            ? toSha256FileName(storageKey.slice('sha256:'.length))
+            : toSafeFileName(storageKey);
+          if (!opfsNames.has(memFileName)) {
             entries++;
-            totalBytes += file.size;
-            opfsNames.add(name);
-          } catch {
-            // Skip unreadable entries.
+            totalBytes += buf.byteLength;
           }
         }
-      }
-      for (const [key, buf] of this.memory.entries()) {
-        if (!opfsNames.has(toSafeFileName(key))) {
-          entries++;
-          totalBytes += buf.byteLength;
-        }
-      }
-      return { entries, totalBytes, backend: 'opfs' };
+        return { entries, totalBytes, backend: 'opfs' };
+      });
     }
 
     let totalBytes = 0;

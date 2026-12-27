@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   TABGRID_RESTART_EXIT_CODE,
   validateJobSpec,
+  type ClusterSnapshot,
   type ExecutorKind,
   type JobRecord,
   type JobSpec,
@@ -50,12 +51,17 @@ const BOOLEAN_FLAGS = new Set([
   'gpu',
   'trust-proxy',
   'insecure',
-  'logs'
+  'logs',
+  'when-idle',
+  'hard',
+  'ephemeral-id'
 ]);
 
 const GLOBAL_FLAGS = new Set([
   'url',
   'auth-token',
+  'cf-access-client-id',
+  'cf-access-client-secret',
   'insecure',
   'json',
   'help',
@@ -87,7 +93,8 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'allow-trusted-commands',
     'allow-cmd',
     'allowed-command-prefixes',
-    'allowed-command-prefix'
+    'allowed-command-prefix',
+    'ephemeral-id'
   ]),
   subscribe: new Set([
     'name',
@@ -99,15 +106,18 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'allow-trusted-commands',
     'allow-cmd',
     'allowed-command-prefixes',
-    'allowed-command-prefix'
+    'allowed-command-prefix',
+    'ephemeral-id'
   ]),
   nodes: new Set([]),
+  fleet: new Set([]),
+  workers: new Set(['older-than']),
   telemetry: new Set(['since', 'limit']),
   metrics: new Set(['since', 'worker', 'job', 'limit']),
   history: new Set(['since', 'worker', 'job', 'limit']),
   errors: new Set(['source', 'level', 'worker', 'since', 'limit']),
   diagnostics: new Set(['source', 'level', 'worker', 'since', 'limit']),
-  reload: new Set(['worker', 'reason']),
+  reload: new Set(['worker', 'reason', 'when-idle', 'hard']),
   enqueue: new Set([
     'name',
     'executor',
@@ -127,6 +137,7 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'min-cpu-gflops',
     'min-gpu-gflops',
     'tag',
+    'owner',
     'wait',
     'timeout',
     'poll'
@@ -140,6 +151,7 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'gpu',
     'timeout',
     'name',
+    'owner',
     'wait',
     'poll'
   ]),
@@ -892,6 +904,32 @@ export function formatJobsTable(jobs: JobRecord[]): string {
   return formatTable(headers, rows);
 }
 
+function getOwnerFlag(flags: ParsedCliArgs['flags']): string | undefined {
+  if (flags.owner === undefined) {
+    return undefined;
+  }
+  const raw = getStringFlag(flags, 'owner');
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    throw new Error('--owner must be a non-empty string');
+  }
+  return trimmed;
+}
+
+function attachOwnerToJobSpec(spec: JobSpec, owner: string | undefined): JobSpec {
+  if (!owner) {
+    return spec;
+  }
+  return {
+    ...spec,
+    metadata: {
+      ...(spec.metadata ?? {}),
+      owner
+    },
+    owner
+  } as JobSpec;
+}
+
 /**
  * Builds a single-task JobSpec from CLI quick-enqueue flags.
  */
@@ -944,6 +982,7 @@ export function buildJobSpecFromFlags(flags: ParsedCliArgs['flags']): JobSpec {
   const tags = getTagsFlag(flags);
   if (tags.length > 0) requirements.tags = tags;
 
+  const owner = getOwnerFlag(flags);
   const priority = getNumberFlag(flags, 'priority');
   const maxAttempts = getNumberFlag(flags, 'max-attempts');
   const timeoutMs = getNumberFlag(flags, 'timeout-ms');
@@ -952,6 +991,7 @@ export function buildJobSpecFromFlags(flags: ParsedCliArgs['flags']): JobSpec {
   const spec: JobSpec = {
     name,
     priority,
+    ...(owner ? { metadata: { owner } } : {}),
     tasks: [
       {
         executor,
@@ -969,7 +1009,7 @@ export function buildJobSpecFromFlags(flags: ParsedCliArgs['flags']): JobSpec {
   if (!validated.ok) {
     throw new Error(validated.error);
   }
-  return validated.value;
+  return attachOwnerToJobSpec(validated.value, owner);
 }
 
 /**
@@ -1116,8 +1156,11 @@ export function buildTrainJobSpec(flags: ParsedCliArgs['flags']): {
     requirements.tags = tags;
   }
 
+  const owner = getOwnerFlag(flags);
+
   const spec: JobSpec = {
     name,
+    ...(owner ? { metadata: { owner } } : {}),
     tasks: [
       {
         executor: 'command',
@@ -1132,7 +1175,7 @@ export function buildTrainJobSpec(flags: ParsedCliArgs['flags']): {
   if (!validated.ok) {
     throw new Error(validated.error);
   }
-  return { spec: validated.value, timeoutSec };
+  return { spec: attachOwnerToJobSpec(validated.value, owner), timeoutSec };
 }
 
 const CLI_COMMANDS = [
@@ -1140,6 +1183,8 @@ const CLI_COMMANDS = [
   'join',
   'subscribe',
   'nodes',
+  'fleet',
+  'workers',
   'telemetry',
   'metrics',
   'history',
@@ -1164,12 +1209,14 @@ Usage:
   tabgrid <command> [options]
 
 Global Options:
-  --url <url>          Coordinator base URL (env TABGRID_URL, default http://127.0.0.1:8765)
-  --auth-token <token> Bearer auth token (env TABGRID_AUTH_TOKEN or TABGRID_TOKEN)
-  --insecure           Disable TLS certificate verification (env TABGRID_INSECURE=1)
-  --json               Emit structured JSON output
-  -v, --version        Show CLI version
-  -h, --help           Show this help text
+  --url <url>                      Coordinator base URL (env TABGRID_URL, default http://127.0.0.1:8765)
+  --auth-token <token>             Bearer auth token (env TABGRID_AUTH_TOKEN or TABGRID_TOKEN)
+  --cf-access-client-id <id>       Cloudflare Access service-token client ID (env CF_ACCESS_CLIENT_ID)
+  --cf-access-client-secret <sec>  Cloudflare Access service-token secret (env CF_ACCESS_CLIENT_SECRET)
+  --insecure                       Disable TLS certificate verification (env TABGRID_INSECURE=1)
+  --json                           Emit structured JSON output
+  -v, --version                    Show CLI version
+  -h, --help                       Show this help text
 
 Commands:
   serve              Start the coordinator HTTP/HTTPS/SSE server
@@ -1183,8 +1230,11 @@ Commands:
                      [--url http://127.0.0.1:8765] [--auth-token <token>] [--name <host>]
                      [--concurrency 1] [--gpu-concurrency <n>] [--tag <t>]
                      [--no-benchmark] [--allow-remote-js-modules]
-                     [--allow-trusted-commands] [--allow-cmd <csv>] [--allowed-command-prefixes <csv>] [--insecure] [--json]
+                     [--allow-trusted-commands] [--allow-cmd <csv>] [--allowed-command-prefixes <csv>] [--ephemeral-id] [--insecure] [--json]
   nodes              List connected/registered worker nodes and capabilities
+  fleet              Show 1-call fleet summary (online workers, GFLOPS, capabilities, active jobs, queue depth)
+                     [--json]
+  workers prune      Prune offline worker records [--older-than <dur>] [--json]
   telemetry <id>     Show recent runner performance & goal telemetry for a worker
                      [--since 1h|24h|7d|<ms>] [--limit 50] [--json]
   metrics            Show historical cluster summary and per-device leaderboard
@@ -1198,8 +1248,8 @@ Commands:
                      [--source ui|cli|engine|executor|coordinator]
                      [--level info|warn|error] [--worker <id>]
                      [--since 24h] [--limit 50] [--json]
-  reload             Broadcast a remote reload event to connected clients
-                     [--worker <id>] [--reason "..."] [--json]
+  reload [id|all]    Broadcast a remote reload event to connected clients
+                     [--worker <id>] [--when-idle] [--hard] [--reason "..."] [--json]
   enqueue <file|->   Submit a JobSpec JSON file (or stdin with '-')
                      Or quick single-task flags:
                      --name <str> --executor <js-module|wasm-kernel|webgpu-compute|onnx-runtime|builtin-demo>
@@ -1208,11 +1258,11 @@ Commands:
                      [--require-webgpu] [--require-f16] [--require-wasm-simd] [--require-npu]
                      [--min-cores N] [--min-ram N] [--min-buffer-bytes N] [--min-disk-bytes N]
                      [--min-cpu-gflops N] [--min-gpu-gflops N] [--tag <t>]
-                     [--wait] [--timeout 300] [--poll 1000]
+                     [--owner <agentId>] [--wait] [--timeout 300] [--poll 1000]
   train              Enqueue a trusted native command or training task
                      --cmd "<program>" [--args "<arg1> ..."] [--cwd <dir>]
                      [--tags cuda,mlx] [--gpu] [--timeout <sec>]
-                     [--name <name>] [--wait] [--poll 1000] [--json]
+                     [--name <name>] [--owner <agentId>] [--wait] [--poll 1000] [--json]
   jobs               List all jobs
   status <jobId>     Inspect job status and tasks [--logs]
   logs <id>          Fetch live or completed stdout/stderr/logs for a taskId or jobId
@@ -1304,17 +1354,279 @@ function formatNetworkError(url: string, err: unknown): Error {
   return new Error(`Request to ${url} failed${detailText}${hint}`, { cause: err });
 }
 
-async function fetchJson<T>(
+export interface CloudflareAccessCredentials {
+  clientId?: string;
+  clientSecret?: string;
+}
+
+function resolveCloudflareAccessCredentials(
+  clientId?: string,
+  clientSecret?: string,
+  env: NodeJS.ProcessEnv = process.env
+): CloudflareAccessCredentials {
+  const rawId = clientId ?? env.CF_ACCESS_CLIENT_ID;
+  const rawSecret = clientSecret ?? env.CF_ACCESS_CLIENT_SECRET;
+  const trimmedId = rawId?.trim();
+  const trimmedSecret = rawSecret?.trim();
+  return {
+    ...(trimmedId ? { clientId: trimmedId } : {}),
+    ...(trimmedSecret ? { clientSecret: trimmedSecret } : {})
+  };
+}
+
+export class HttpStatusError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HttpStatusError';
+    this.status = status;
+  }
+}
+
+const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504]);
+const TRANSIENT_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_HEADERS_TIMEOUT'
+]);
+const POLL_RETRY_BACKOFF_MS = [2000, 4000, 8000, 15000] as const;
+const MAX_CONSECUTIVE_POLL_FAILURES = 12;
+
+export function isTransientPollError(err: unknown): boolean {
+  if (err instanceof HttpStatusError) {
+    return TRANSIENT_HTTP_STATUSES.has(err.status);
+  }
+  let current: unknown = err;
+  for (let depth = 0; depth < 5 && current !== null && current !== undefined; depth++) {
+    if (typeof current === 'object') {
+      const rec = current as { code?: unknown; message?: unknown; cause?: unknown };
+      if (typeof rec.code === 'string' && TRANSIENT_ERROR_CODES.has(rec.code)) {
+        return true;
+      }
+      if (
+        typeof rec.message === 'string' &&
+        (/\b(ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|fetch failed|socket hang up|network\s*error)\b/i.test(
+          rec.message
+        ) ||
+          /\bHTTP\s+(502|503|504)\b/i.test(rec.message))
+      ) {
+        return true;
+      }
+      current = rec.cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+export interface FleetWorkerSummary {
+  id: string;
+  name?: string;
+  status: WorkerRecord['status'];
+  cpuGflops?: number;
+  gpuGflops?: number;
+  capabilities: WorkerRecord['capabilities'];
+  activeTaskId?: string;
+  completedTasks: number;
+  failedTasks: number;
+}
+
+export interface FleetActiveJobSummary {
+  jobId: string;
+  name: string;
+  status: JobRecord['status'];
+  owner: string | null;
+  totalTasks: number;
+  pendingTasks: number;
+  leasedTasks: number;
+  completedTasks: number;
+  failedTasks: number;
+}
+
+export interface FleetSummary {
+  timestamp: number;
+  buildVersion?: string;
+  onlineWorkers: FleetWorkerSummary[];
+  cpuGflops: number;
+  gpuGflops: number;
+  activeJobs: FleetActiveJobSummary[];
+  queueDepth: {
+    pendingTasks: number;
+    leasedTasks: number;
+    activeJobs: number;
+    total: number;
+  };
+  stats: ClusterSnapshot['stats'];
+}
+
+function extractJobOwner(job: JobRecord): string | null {
+  const direct = (job as JobRecord & { owner?: unknown }).owner;
+  if (typeof direct === 'string' && direct.trim().length > 0) {
+    return direct.trim();
+  }
+  const metaOwner = job.metadata?.owner;
+  if (typeof metaOwner === 'string' && metaOwner.trim().length > 0) {
+    return metaOwner.trim();
+  }
+  return null;
+}
+
+/**
+ * Builds a concise 1-call fleet summary from a `/api/snapshot` payload.
+ */
+export function buildFleetSummary(snapshot: ClusterSnapshot): FleetSummary {
+  const online = snapshot.workers.filter((w) => w.status !== 'offline');
+  let cpuSum = 0;
+  let gpuSum = 0;
+
+  const onlineWorkers: FleetWorkerSummary[] = online.map((w) => {
+    const cpu = w.capabilities.cpuGflops;
+    const gpu = w.capabilities.gpuGflops;
+    if (typeof cpu === 'number' && Number.isFinite(cpu)) {
+      cpuSum += cpu;
+    }
+    if (typeof gpu === 'number' && Number.isFinite(gpu)) {
+      gpuSum += gpu;
+    }
+    return {
+      id: w.id,
+      ...(w.name !== undefined ? { name: w.name } : {}),
+      status: w.status,
+      ...(cpu !== undefined ? { cpuGflops: cpu } : {}),
+      ...(gpu !== undefined ? { gpuGflops: gpu } : {}),
+      capabilities: w.capabilities,
+      ...(w.activeTaskId !== undefined ? { activeTaskId: w.activeTaskId } : {}),
+      completedTasks: w.completedTasks,
+      failedTasks: w.failedTasks
+    };
+  });
+
+  const activeJobs: FleetActiveJobSummary[] = snapshot.jobs
+    .filter((j) => j.status === 'pending' || j.status === 'running')
+    .map((j) => ({
+      jobId: j.id,
+      name: j.name,
+      status: j.status,
+      owner: extractJobOwner(j),
+      totalTasks: j.totalTasks,
+      pendingTasks: j.pendingTasks,
+      leasedTasks: j.leasedTasks,
+      completedTasks: j.completedTasks,
+      failedTasks: j.failedTasks
+    }));
+
+  return {
+    timestamp: snapshot.timestamp,
+    ...(snapshot.buildVersion !== undefined ? { buildVersion: snapshot.buildVersion } : {}),
+    onlineWorkers,
+    cpuGflops: Math.round(cpuSum * 100) / 100,
+    gpuGflops: Math.round(gpuSum * 100) / 100,
+    activeJobs,
+    queueDepth: {
+      pendingTasks: snapshot.stats.pendingTasks,
+      leasedTasks: snapshot.stats.leasedTasks,
+      activeJobs: snapshot.stats.activeJobs,
+      total: snapshot.stats.pendingTasks + snapshot.stats.leasedTasks
+    },
+    stats: snapshot.stats
+  };
+}
+
+/**
+ * Formats a FleetSummary into a concise terminal report.
+ */
+export function formatFleetReport(summary: FleetSummary): string {
+  const lines: string[] = [];
+  const busyCount = summary.onlineWorkers.filter((w) => w.status === 'busy').length;
+  lines.push(
+    `Fleet: ${summary.onlineWorkers.length} online (${busyCount} busy)  CPU=${summary.cpuGflops.toFixed(1)} GFLOPS  GPU=${summary.gpuGflops.toFixed(1)} GFLOPS  Queue: ${summary.queueDepth.pendingTasks} pending, ${summary.queueDepth.leasedTasks} leased (${summary.queueDepth.activeJobs} active job(s))`
+  );
+
+  if (summary.onlineWorkers.length > 0) {
+    lines.push('');
+    lines.push(
+      formatTable(
+        ['ID', 'NAME', 'STATUS', 'CPU/GPU GFLOPS', 'CAPS', 'TAGS'],
+        summary.onlineWorkers.map((w) => {
+          const c = w.capabilities;
+          const caps: string[] = [];
+          if (c.webgpu) caps.push(c.shaderF16 ? 'webgpu+f16' : 'webgpu');
+          if (c.wasmSimd) caps.push('simd');
+          if (c.npu) caps.push('npu');
+          if (c.commandExec) caps.push('cmd');
+          if (c.nativeGpuBackends?.length) caps.push(...c.nativeGpuBackends);
+          return [
+            w.id,
+            w.name ?? '-',
+            w.status,
+            `${w.cpuGflops !== undefined ? w.cpuGflops.toFixed(1) : '-'}/${w.gpuGflops !== undefined ? w.gpuGflops.toFixed(1) : '-'}`,
+            caps.length > 0 ? caps.join(',') : '-',
+            c.tags.length > 0 ? c.tags.join(',') : '-'
+          ];
+        })
+      )
+    );
+  } else {
+    lines.push('No online workers.');
+  }
+
+  if (summary.activeJobs.length > 0) {
+    lines.push('');
+    lines.push(
+      formatTable(
+        ['JOB ID', 'NAME', 'STATUS', 'OWNER', 'DONE/TOTAL', 'PEND/LEASE'],
+        summary.activeJobs.map((j) => [
+          j.jobId,
+          j.name,
+          j.status,
+          j.owner ?? '-',
+          `${j.completedTasks}/${j.totalTasks}`,
+          `${j.pendingTasks}/${j.leasedTasks}`
+        ])
+      )
+    );
+  } else {
+    lines.push('No active jobs.');
+  }
+
+  return lines.join('\n');
+}
+
+export async function fetchJson<T>(
   fetchFn: typeof fetch,
   url: string,
   init?: RequestInit,
-  authToken?: string
+  authToken?: string,
+  cfAccess?: CloudflareAccessCredentials
 ): Promise<T> {
+  const resolvedCf =
+    cfAccess !== undefined
+      ? {
+          clientId: cfAccess.clientId?.trim() || undefined,
+          clientSecret: cfAccess.clientSecret?.trim() || undefined
+        }
+      : resolveCloudflareAccessCredentials();
+
   let requestInit = init;
-  if (authToken) {
+  if (authToken || resolvedCf.clientId || resolvedCf.clientSecret) {
     const headers = new Headers(init?.headers);
-    if (!headers.has('authorization')) {
+    if (authToken && !headers.has('authorization')) {
       headers.set('Authorization', `Bearer ${authToken}`);
+    }
+    if (resolvedCf.clientId && !headers.has('cf-access-client-id')) {
+      headers.set('CF-Access-Client-Id', resolvedCf.clientId);
+    }
+    if (resolvedCf.clientSecret && !headers.has('cf-access-client-secret')) {
+      headers.set('CF-Access-Client-Secret', resolvedCf.clientSecret);
     }
     requestInit = { ...init, headers };
   }
@@ -1344,7 +1656,7 @@ async function fetchJson<T>(
       typeof (parsed as { error: unknown }).error === 'string'
         ? (parsed as { error: string }).error
         : `HTTP ${res.status} ${res.statusText}`;
-    throw new Error(errMsg);
+    throw new HttpStatusError(res.status, errMsg);
   }
   return parsed as T;
 }
@@ -1353,34 +1665,74 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function pollJobUntilTerminal(
+export interface PollJobOptions {
+  cfAccess?: CloudflareAccessCredentials;
+  maxTransientFailures?: number;
+  backoffScheduleMs?: readonly number[];
+  sleepFn?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Polls `/api/jobs/:id` until the job reaches a terminal state or `timeoutSec` elapses,
+ * retrying transient network errors and HTTP 502/503/504 responses with exponential backoff.
+ */
+export async function pollJobUntilTerminal(
   fetchFn: typeof fetch,
   baseUrl: string,
   jobId: string,
   timeoutSec: number,
   pollMs: number,
-  authToken?: string
+  authToken?: string,
+  options?: PollJobOptions
 ): Promise<{ data: { job: JobRecord; tasks: TaskRecord[] }; timedOut: boolean }> {
   const deadline = Date.now() + timeoutSec * 1000;
+  const maxFailures = options?.maxTransientFailures ?? MAX_CONSECUTIVE_POLL_FAILURES;
+  const schedule = options?.backoffScheduleMs ?? POLL_RETRY_BACKOFF_MS;
+  const waitFn = options?.sleepFn ?? sleep;
+  let consecutiveFailures = 0;
+  let lastData: { job: JobRecord; tasks: TaskRecord[] } | undefined;
 
   while (true) {
-    const data = await fetchJson<{ job: JobRecord; tasks: TaskRecord[] }>(
-      fetchFn,
-      `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`,
-      undefined,
-      authToken
-    );
+    try {
+      const data = await fetchJson<{ job: JobRecord; tasks: TaskRecord[] }>(
+        fetchFn,
+        `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`,
+        undefined,
+        authToken,
+        options?.cfAccess
+      );
+      consecutiveFailures = 0;
+      lastData = data;
 
-    if (isTerminalJobStatus(data.job.status)) {
-      return { data, timedOut: false };
+      if (isTerminalJobStatus(data.job.status)) {
+        return { data, timedOut: false };
+      }
+
+      if (Date.now() >= deadline) {
+        return { data, timedOut: true };
+      }
+
+      const remaining = Math.max(0, deadline - Date.now());
+      await waitFn(Math.min(pollMs, remaining));
+    } catch (err) {
+      if (!isTransientPollError(err)) {
+        throw err;
+      }
+      consecutiveFailures += 1;
+      if (consecutiveFailures > maxFailures) {
+        throw err;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        if (lastData !== undefined) {
+          return { data: lastData, timedOut: true };
+        }
+        throw err;
+      }
+      const backoffIdx = Math.min(consecutiveFailures - 1, Math.max(0, schedule.length - 1));
+      const backoffMs = schedule[backoffIdx] ?? 15000;
+      await waitFn(Math.min(backoffMs, remaining));
     }
-
-    if (Date.now() >= deadline) {
-      return { data, timedOut: true };
-    }
-
-    const remaining = Math.max(0, deadline - Date.now());
-    await sleep(Math.min(pollMs, remaining));
   }
 }
 
@@ -1392,7 +1744,8 @@ async function waitForJobTerminal(
   pollMs: number,
   jsonMode: boolean,
   io: CliIo,
-  authToken?: string
+  authToken?: string,
+  cfAccess?: CloudflareAccessCredentials
 ): Promise<number> {
   const { data, timedOut } = await pollJobUntilTerminal(
     fetchFn,
@@ -1400,7 +1753,8 @@ async function waitForJobTerminal(
     jobId,
     timeoutSec,
     pollMs,
-    authToken
+    authToken,
+    { cfAccess }
   );
 
   if (timedOut) {
@@ -1432,7 +1786,8 @@ async function waitForTrainJob(
   pollMs: number,
   jsonMode: boolean,
   io: CliIo,
-  authToken?: string
+  authToken?: string,
+  cfAccess?: CloudflareAccessCredentials
 ): Promise<number> {
   const { data, timedOut } = await pollJobUntilTerminal(
     fetchFn,
@@ -1440,7 +1795,8 @@ async function waitForTrainJob(
     jobId,
     timeoutSec,
     pollMs,
-    authToken
+    authToken,
+    { cfAccess }
   );
 
   if (timedOut) {
@@ -1592,7 +1948,7 @@ async function fetchLiveLogsForJobOrTask(
   fetchFn: typeof fetch,
   baseUrl: string,
   targetId: string,
-  opts: { taskIdFilter?: string; authToken?: string }
+  opts: { taskIdFilter?: string; authToken?: string; cfAccess?: CloudflareAccessCredentials }
 ): Promise<TaskLiveLogsResponse[]> {
   if (!opts.taskIdFilter) {
     try {
@@ -1600,13 +1956,20 @@ async function fetchLiveLogsForJobOrTask(
         fetchFn,
         `${baseUrl}/api/tasks/${encodeURIComponent(targetId)}/logs/live`,
         undefined,
-        opts.authToken
+        opts.authToken,
+        opts.cfAccess
       );
       return [taskLogs];
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!/not found/i.test(msg)) {
-        throw err;
+      if (err instanceof HttpStatusError) {
+        if (err.status !== 404) {
+          throw err;
+        }
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/not found/i.test(msg)) {
+          throw err;
+        }
       }
     }
   }
@@ -1615,7 +1978,8 @@ async function fetchLiveLogsForJobOrTask(
     fetchFn,
     `${baseUrl}/api/jobs/${encodeURIComponent(targetId)}`,
     undefined,
-    opts.authToken
+    opts.authToken,
+    opts.cfAccess
   );
 
   let tasks = jobData.tasks;
@@ -1646,7 +2010,8 @@ async function fetchLiveLogsForJobOrTask(
       fetchFn,
       `${baseUrl}/api/tasks/${encodeURIComponent(t.id)}/logs/live`,
       undefined,
-      opts.authToken
+      opts.authToken,
+      opts.cfAccess
     );
     results.push(item);
   }
@@ -1705,6 +2070,11 @@ export async function runCli(
     rawAuthToken !== undefined && rawAuthToken.trim().length > 0
       ? rawAuthToken.trim()
       : undefined;
+  const cfAccess = resolveCloudflareAccessCredentials(
+    getStringFlag(parsed.flags, 'cf-access-client-id'),
+    getStringFlag(parsed.flags, 'cf-access-client-secret'),
+    env
+  );
 
   if (getBoolFlag(parsed.flags, 'version')) {
     const version = readPackageVersion();
@@ -1990,12 +2360,15 @@ export async function runCli(
         } = {
           url: baseUrl,
           authToken,
+          ...(cfAccess.clientId ? { cfAccessClientId: cfAccess.clientId } : {}),
+          ...(cfAccess.clientSecret ? { cfAccessClientSecret: cfAccess.clientSecret } : {}),
           name,
           concurrency,
           gpuConcurrency,
           tags: tags.length > 0 ? tags : undefined,
           runBenchmark,
           allowRemoteJsModules,
+          ephemeralId: getBoolFlag(parsed.flags, 'ephemeral-id'),
           ...(hasExplicitAllowTrusted ? { allowTrustedCommands } : {}),
           ...(hasExplicitCommandPrefixes ? { allowedCommandPrefixes } : {}),
           json: jsonMode,
@@ -2027,12 +2400,67 @@ export async function runCli(
           fetchFn,
           `${baseUrl}/api/workers`,
           undefined,
-          authToken
+          authToken,
+          cfAccess
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
         } else {
           io.stdout(formatNodesTable(data.workers));
+        }
+        return 0;
+      }
+
+      case 'fleet': {
+        const snapshot = await fetchJson<ClusterSnapshot>(
+          fetchFn,
+          `${baseUrl}/api/snapshot`,
+          undefined,
+          authToken,
+          cfAccess
+        );
+        const summary = buildFleetSummary(snapshot);
+        if (jsonMode) {
+          io.stdout(JSON.stringify(summary));
+        } else {
+          io.stdout(formatFleetReport(summary));
+        }
+        return 0;
+      }
+
+      case 'workers': {
+        const subcommand = parsed.positionals[0];
+        if (subcommand !== 'prune' || parsed.positionals.length > 1) {
+          throw new Error('workers requires subcommand "prune" (e.g. tabgrid workers prune)');
+        }
+        const olderThanRaw = getStringFlag(parsed.flags, 'older-than');
+        let bodyPayload: Record<string, number> = {};
+        if (olderThanRaw !== undefined) {
+          const now = Date.now();
+          const before = parseDurationSince(olderThanRaw, now);
+          bodyPayload = { olderThanMs: Math.max(0, now - before) };
+        }
+        const data = await fetchJson<{
+          ok: boolean;
+          deletedCount: number;
+          deletedWorkerIds: string[];
+        }>(
+          fetchFn,
+          `${baseUrl}/api/workers/prune`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bodyPayload)
+          },
+          authToken,
+          cfAccess
+        );
+        if (jsonMode) {
+          io.stdout(JSON.stringify(data));
+        } else {
+          const idsSuffix =
+            data.deletedWorkerIds.length > 0 ? `: ${data.deletedWorkerIds.join(', ')}` : '';
+          io.stdout(`Pruned ${data.deletedCount} offline worker(s)${idsSuffix}.`);
         }
         return 0;
       }
@@ -2055,7 +2483,8 @@ export async function runCli(
           fetchFn,
           `${baseUrl}/api/workers/${encodeURIComponent(workerId)}/telemetry${query ? `?${query}` : ''}`,
           undefined,
-          authToken
+          authToken,
+          cfAccess
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -2087,7 +2516,8 @@ export async function runCli(
           fetchFn,
           `${baseUrl}/api/metrics${query ? `?${query}` : ''}`,
           undefined,
-          authToken
+          authToken,
+          cfAccess
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -2119,7 +2549,8 @@ export async function runCli(
           fetchFn,
           `${baseUrl}/api/metrics${query ? `?${query}` : ''}`,
           undefined,
-          authToken
+          authToken,
+          cfAccess
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -2156,7 +2587,8 @@ export async function runCli(
           fetchFn,
           `${baseUrl}/api/diagnostics${query ? `?${query}` : ''}`,
           undefined,
-          authToken
+          authToken,
+          cfAccess
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -2167,14 +2599,38 @@ export async function runCli(
       }
 
       case 'reload': {
-        const workerId = getStringFlag(parsed.flags, 'worker');
+        const positionalTarget = parsed.positionals[0];
+        const flagWorkerId = getStringFlag(parsed.flags, 'worker');
+        if (positionalTarget !== undefined && flagWorkerId !== undefined) {
+          throw new Error('Specify either <workerId|all> or --worker <id>, not both');
+        }
+        let workerId: string | undefined;
+        if (positionalTarget !== undefined) {
+          const trimmedTarget = positionalTarget.trim();
+          if (trimmedTarget.length === 0) {
+            throw new Error('reload target must not be empty');
+          }
+          if (trimmedTarget.toLowerCase() !== 'all') {
+            workerId = trimmedTarget;
+          }
+        } else if (flagWorkerId !== undefined) {
+          workerId = flagWorkerId;
+        }
         const reason = getStringFlag(parsed.flags, 'reason');
-        const payload: Record<string, string> = {};
+        const whenIdle = getBoolFlag(parsed.flags, 'when-idle');
+        const hard = getBoolFlag(parsed.flags, 'hard');
+        const payload: Record<string, unknown> = {};
         if (workerId !== undefined) {
           payload.workerId = workerId;
         }
         if (reason !== undefined) {
           payload.reason = reason;
+        }
+        if (whenIdle) {
+          payload.whenIdle = true;
+        }
+        if (hard) {
+          payload.mode = 'hard';
         }
         const data = await fetchJson<WorkerReloadResponse>(
           fetchFn,
@@ -2184,15 +2640,20 @@ export async function runCli(
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
           },
-          authToken
+          authToken,
+          cfAccess
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
         } else {
           const target = data.workerId ? `worker ${data.workerId}` : 'all connected clients';
+          const modifiers: string[] = [];
+          if (whenIdle) modifiers.push('when-idle');
+          if (hard) modifiers.push('hard');
+          const modSuffix = modifiers.length > 0 ? ` [${modifiers.join(', ')}]` : '';
           const reasonSuffix = data.reason ? ` (${data.reason})` : '';
           io.stdout(
-            `Reload requested for ${target} – buildVersion=${data.buildVersion}${reasonSuffix}.`
+            `Reload requested for ${target}${modSuffix} – buildVersion=${data.buildVersion}${reasonSuffix}.`
           );
         }
         return 0;
@@ -2215,6 +2676,7 @@ export async function runCli(
         const target = parsed.positionals[0];
         let spec: JobSpec;
         if (target) {
+          const owner = getOwnerFlag(parsed.flags);
           const raw =
             target === '-'
               ? await io.readStdin()
@@ -2229,7 +2691,7 @@ export async function runCli(
           if (!validated.ok) {
             throw new Error(validated.error);
           }
-          spec = validated.value;
+          spec = attachOwnerToJobSpec(validated.value, owner);
         } else {
           spec = buildJobSpecFromFlags(parsed.flags);
         }
@@ -2242,7 +2704,8 @@ export async function runCli(
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(spec)
           },
-          authToken
+          authToken,
+          cfAccess
         );
 
         if (shouldWait) {
@@ -2259,7 +2722,8 @@ export async function runCli(
             pollMs,
             jsonMode,
             io,
-            authToken
+            authToken,
+            cfAccess
           );
         }
 
@@ -2291,7 +2755,8 @@ export async function runCli(
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(spec)
           },
-          authToken
+          authToken,
+          cfAccess
         );
 
         if (shouldWait) {
@@ -2308,7 +2773,8 @@ export async function runCli(
             pollMs,
             jsonMode,
             io,
-            authToken
+            authToken,
+            cfAccess
           );
         }
 
@@ -2327,7 +2793,8 @@ export async function runCli(
           fetchFn,
           `${baseUrl}/api/jobs`,
           undefined,
-          authToken
+          authToken,
+          cfAccess
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -2347,7 +2814,8 @@ export async function runCli(
           fetchFn,
           `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`,
           undefined,
-          authToken
+          authToken,
+          cfAccess
         );
 
         const liveLogsByTask: Record<string, TaskLiveLogsResponse> = {};
@@ -2359,7 +2827,8 @@ export async function runCli(
                   fetchFn,
                   `${baseUrl}/api/tasks/${encodeURIComponent(t.id)}/logs/live`,
                   undefined,
-                  authToken
+                  authToken,
+                  cfAccess
                 );
                 liveLogsByTask[t.id] = logsRes;
               } catch {
@@ -2446,7 +2915,8 @@ export async function runCli(
 
         const entries = await fetchLiveLogsForJobOrTask(fetchFn, baseUrl, targetId, {
           ...(taskFilter !== undefined ? { taskIdFilter: taskFilter } : {}),
-          authToken
+          authToken,
+          cfAccess
         });
 
         if (jsonMode) {
@@ -2486,7 +2956,8 @@ export async function runCli(
           pollMs,
           jsonMode,
           io,
-          authToken
+          authToken,
+          cfAccess
         );
       }
 
@@ -2503,7 +2974,8 @@ export async function runCli(
           fetchFn,
           `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}/results`,
           undefined,
-          authToken
+          authToken,
+          cfAccess
         );
 
         const outPath = getStringFlag(parsed.flags, 'out');
@@ -2549,7 +3021,8 @@ export async function runCli(
           fetchFn,
           `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}/cancel`,
           { method: 'POST' },
-          authToken
+          authToken,
+          cfAccess
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -2573,7 +3046,8 @@ export async function runCli(
           fetchFn,
           `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}${force ? '?force=1' : ''}`,
           { method: 'DELETE' },
-          authToken
+          authToken,
+          cfAccess
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));
@@ -2604,7 +3078,8 @@ export async function runCli(
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ olderThanMs })
           },
-          authToken
+          authToken,
+          cfAccess
         );
         if (jsonMode) {
           io.stdout(JSON.stringify(data));

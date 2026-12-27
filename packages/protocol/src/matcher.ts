@@ -19,6 +19,17 @@ const GPU_REQUIREMENT_TAGS = new Set([
   'metal'
 ]);
 
+const SOFTWARE_GPU_RENDERER_RE =
+  /swiftshader|llvmpipe|softpipe|lavapipe|microsoft basic render/i;
+
+/**
+ * Returns true when a GPU renderer string identifies a software rasterizer
+ * rather than physical GPU hardware.
+ */
+export function isSoftwareGpuRenderer(gpuRenderer?: string): boolean {
+  return typeof gpuRenderer === 'string' && SOFTWARE_GPU_RENDERER_RE.test(gpuRenderer);
+}
+
 function normalizeTag(tag: string): string {
   return tag.trim().toLowerCase();
 }
@@ -38,7 +49,12 @@ export function isGpuTask(task: {
   if (!req) {
     return false;
   }
-  if (req.webgpu === true || req.shaderF16 === true || req.requireNativeGpu === true) {
+  if (
+    req.webgpu === true ||
+    req.shaderF16 === true ||
+    req.requireNativeGpu === true ||
+    req.gpuExclusive === true
+  ) {
     return true;
   }
   if (req.tags && req.tags.length > 0) {
@@ -88,8 +104,17 @@ export function matchesRequirements(
     return { ok: reasons.length === 0, reasons };
   }
 
-  if (req.webgpu === true && !caps.webgpu) {
-    reasons.push('Requires WebGPU support');
+  if (req.webgpu === true) {
+    if (!caps.webgpu) {
+      reasons.push('Requires WebGPU support');
+    } else if (
+      req.allowSoftwareWebGpu !== true &&
+      isSoftwareGpuRenderer(caps.gpuRenderer)
+    ) {
+      reasons.push(
+        `Requires hardware WebGPU (software renderer "${caps.gpuRenderer}" is rejected unless allowSoftwareWebGpu is true)`
+      );
+    }
   }
   if (req.shaderF16 === true && !caps.shaderF16) {
     reasons.push('Requires WebGPU shader-f16 support');
@@ -158,9 +183,9 @@ export function matchesRequirements(
 }
 
 /**
- * Scores how well a worker fits a task's requirements.
+ * Scores how well a worker fits a task's requirements and optional declared assets.
  *
- * Returns `-1` when the worker does not satisfy `req`.
+ * Returns `-1` when the worker does not satisfy `req` or `assets` byte budgets.
  * Otherwise returns a positive numeric score where higher is better:
  * - Rewards CPU core count, memory, and WebAssembly SIMD headroom.
  * - Strongly rewards WebGPU, shader-f16, buffer headroom, and GPU GFLOPS when requested.
@@ -173,9 +198,10 @@ export function matchesRequirements(
 export function scoreWorkerFit(
   caps: DeviceCapabilities,
   req?: TaskRequirements,
-  workerTagsSet?: ReadonlySet<string>
+  workerTagsSet?: ReadonlySet<string>,
+  assets?: readonly AssetRef[]
 ): number {
-  if (!matchesRequirements(caps, req, workerTagsSet).ok) {
+  if (!matchesRequirements(caps, req, workerTagsSet, assets).ok) {
     return -1;
   }
 
@@ -183,6 +209,7 @@ export function scoreWorkerFit(
     req?.webgpu ||
       req?.shaderF16 ||
       req?.requireNativeGpu ||
+      req?.gpuExclusive ||
       (req?.minBufferBytes ?? 0) > 0 ||
       (req?.minGpuGflops ?? 0) > 0
   );

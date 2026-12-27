@@ -1104,6 +1104,116 @@ export async function probeCapabilities(
   };
 }
 
+export type WebGpuFailureKind = 'adapter-null' | 'device-lost';
+
+const WEBGPU_ADAPTER_NULL_RE =
+  /(?:requestAdapter\(\)\s*(?:returned\s*)?null|failed to acquire a compatible GPU adapter|navigator\.gpu is missing|no compatible (?:web)?gpu adapter|adapter\s+(?:is\s+|returned\s+)?null)/i;
+const WEBGPU_DEVICE_LOST_RE =
+  /(?:(?:gpu\s*)?device\b.*\b(?:lost|destroyed)\b|\b(?:lost|destroyed)\b.*(?:gpu\s*)?device\b|device\.lost|devicelost|context\s*lost|instance\s*dropped)/i;
+const WEBGPU_CONTEXT_NAME_RE = /(?:webgpu|gpudevicelost|gpuerror|\bgpu\b|devicelost)/i;
+const WEBGPU_CONTEXT_MSG_RE =
+  /(?:webgpu|\bgpu\b|\bdevice\b|\badapter\b|\bwgsl\b|\bdawn\b|\bwgpu\b|context\s*lost|instance\s*dropped)/i;
+const MAX_WEBGPU_CAUSE_DEPTH = 8;
+
+function hasGpuErrorContext(record: {
+  name?: unknown;
+  message?: unknown;
+  constructor?: { name?: unknown };
+}): boolean {
+  if (typeof record.name === 'string' && WEBGPU_CONTEXT_NAME_RE.test(record.name)) {
+    return true;
+  }
+  if (
+    typeof record.constructor?.name === 'string' &&
+    WEBGPU_CONTEXT_NAME_RE.test(record.constructor.name)
+  ) {
+    return true;
+  }
+  if (typeof record.message === 'string' && WEBGPU_CONTEXT_MSG_RE.test(record.message)) {
+    return true;
+  }
+  if ('device' in record || 'adapter' in record || 'gpu' in record) {
+    return true;
+  }
+  return false;
+}
+
+function classifyWebGpuFailureInternal(
+  err: unknown,
+  seen: Set<unknown>,
+  depth: number
+): WebGpuFailureKind | null {
+  if (depth >= MAX_WEBGPU_CAUSE_DEPTH) {
+    return null;
+  }
+  if (typeof err === 'string') {
+    if (WEBGPU_ADAPTER_NULL_RE.test(err)) {
+      return 'adapter-null';
+    }
+    if (WEBGPU_DEVICE_LOST_RE.test(err)) {
+      return 'device-lost';
+    }
+    return null;
+  }
+  if (!err || typeof err !== 'object') {
+    return null;
+  }
+  if (seen.has(err)) {
+    return null;
+  }
+  seen.add(err);
+
+  const record = err as {
+    name?: unknown;
+    message?: unknown;
+    reason?: unknown;
+    cause?: unknown;
+    constructor?: { name?: unknown };
+  };
+  if (typeof record.message === 'string' && WEBGPU_ADAPTER_NULL_RE.test(record.message)) {
+    return 'adapter-null';
+  }
+  if (typeof record.name === 'string' && /devicelost/i.test(record.name)) {
+    return 'device-lost';
+  }
+  if (record.reason === 'destroyed') {
+    return 'device-lost';
+  }
+  if (record.reason === 'unknown' && hasGpuErrorContext(record)) {
+    return 'device-lost';
+  }
+  if (typeof record.message === 'string' && WEBGPU_DEVICE_LOST_RE.test(record.message)) {
+    return 'device-lost';
+  }
+  if (record.cause !== undefined) {
+    return classifyWebGpuFailureInternal(record.cause, seen, depth + 1);
+  }
+  return null;
+}
+
+/**
+ * Classifies a WebGPU task failure into `'adapter-null'` (e.g. Safari returned
+ * `null` from `navigator.gpu.requestAdapter()`), `'device-lost'` (unexpected
+ * `GPUDevice` loss/destruction), or `null` for non-WebGPU-availability errors.
+ */
+export function classifyWebGpuFailure(err: unknown): WebGpuFailureKind | null {
+  return classifyWebGpuFailureInternal(err, new Set<unknown>(), 0);
+}
+
+/**
+ * Returns a copy of `caps` with WebGPU quarantined (`webgpu: false`) so the
+ * coordinator stops dispatching WebGPU tasks to a poisoned browser tab.
+ */
+export function applyWebgpuQuarantine(caps: DeviceCapabilities): DeviceCapabilities {
+  return {
+    ...caps,
+    webgpu: false,
+    shaderF16: false,
+    maxBufferSize: 0,
+    gpuGflops: 0
+  };
+}
+
 /**
  * Formats a concise human-readable hardware badge summary, e.g.:
  * "macOS · WebGPU (FP16) · 14 cores · 18.2 GB disk"

@@ -39,6 +39,26 @@ export const VALID_DIAGNOSTIC_CATEGORIES: ReadonlySet<string> = new Set<Diagnost
 
 const MAX_RELOAD_WORKER_ID_LEN = 128;
 const MAX_RELOAD_REASON_LEN = 500;
+const MAX_JOB_OWNER_LEN = 128;
+
+const VALID_REQUIREMENT_KEYS: ReadonlySet<string> = new Set([
+  'webgpu',
+  'shaderF16',
+  'wasmSimd',
+  'npu',
+  'requireCommand',
+  'requireNativeGpu',
+  'allowSoftwareWebGpu',
+  'gpuExclusive',
+  'minCores',
+  'minMemoryGb',
+  'minBufferBytes',
+  'minDiskBytes',
+  'minCpuGflops',
+  'minGpuGflops',
+  'minAssetBudgetMb',
+  'tags'
+]);
 
 const VALID_CONNECTION_STATES: ReadonlySet<string> = new Set([
   'connected',
@@ -73,6 +93,7 @@ const VALID_ML_FRAMEWORKS: ReadonlySet<string> = new Set<MlFramework>([
 ]);
 
 const MAX_JOB_TASKS = 10_000;
+const MAX_JOB_DEPENDS_ON = 1024;
 const MAX_TAGS = 64;
 const MAX_ASSETS = 128;
 const MAX_ATTEMPTS = 100;
@@ -166,12 +187,19 @@ function validateEnumArray<T extends string>(
   return ok(result);
 }
 
-function validateRequirements(
+export function validateRequirements(
   value: unknown,
-  field: string
+  field = 'requirements'
 ): ValidationResult<TaskRequirements> {
   if (!isRecord(value)) {
     return err(`${field} must be an object`);
+  }
+
+  const unknownKeys = Object.keys(value).filter((k) => !VALID_REQUIREMENT_KEYS.has(k));
+  if (unknownKeys.length > 0) {
+    return err(
+      `${field} contains unknown key(s): ${unknownKeys.join(', ')}. Valid keys: ${Array.from(VALID_REQUIREMENT_KEYS).join(', ')}`
+    );
   }
 
   const out: TaskRequirements = {};
@@ -182,7 +210,9 @@ function validateRequirements(
     'wasmSimd',
     'npu',
     'requireCommand',
-    'requireNativeGpu'
+    'requireNativeGpu',
+    'allowSoftwareWebGpu',
+    'gpuExclusive'
   ] as const) {
     if (value[boolKey] !== undefined) {
       if (typeof value[boolKey] !== 'boolean') {
@@ -357,6 +387,12 @@ function validateCommandPayload(
     !isNonEmptyString(value.metricPattern)
   ) {
     return err(`${field}.metricPattern must be a non-empty string`);
+  }
+  if (
+    value.scriptAsset !== undefined &&
+    !isNonEmptyString(value.scriptAsset)
+  ) {
+    return err(`${field}.scriptAsset must be a non-empty string`);
   }
   return ok(value);
 }
@@ -575,6 +611,46 @@ export function validateCapabilities(
     }
   }
 
+  if (input.python !== undefined) {
+    if (!isRecord(input.python)) {
+      return err('capabilities.python must be an object');
+    }
+    if (!isNonEmptyString(input.python.path)) {
+      return err('capabilities.python.path must be a non-empty string');
+    }
+    const py: NonNullable<DeviceCapabilities['python']> = {
+      path: input.python.path.trim()
+    };
+    if (input.python.version !== undefined) {
+      if (typeof input.python.version !== 'string') {
+        return err('capabilities.python.version must be a string');
+      }
+      const trimmedPyVer = input.python.version.trim();
+      if (trimmedPyVer.length > 0) {
+        py.version = trimmedPyVer;
+      }
+    }
+    if (input.python.packages !== undefined) {
+      if (!isRecord(input.python.packages)) {
+        return err('capabilities.python.packages must be an object');
+      }
+      const packages: Record<string, string | boolean> = {};
+      for (const [k, v] of Object.entries(input.python.packages)) {
+        if (FORBIDDEN_METRIC_KEYS.has(k)) {
+          return err(`capabilities.python.packages key "${k}" is forbidden`);
+        }
+        if (typeof v !== 'string' && typeof v !== 'boolean') {
+          return err(
+            `capabilities.python.packages.${k} must be a string or boolean`
+          );
+        }
+        packages[k] = typeof v === 'string' ? v.trim() : v;
+      }
+      py.packages = packages;
+    }
+    out.python = py;
+  }
+
   return ok(out);
 }
 
@@ -605,6 +681,19 @@ export function validateJobSpec(input: unknown): ValidationResult<JobSpec> {
       return err('job.id must be a non-empty string');
     }
     job.id = input.id.trim();
+  }
+  if (input.owner !== undefined) {
+    if (typeof input.owner !== 'string') {
+      return err('job.owner must be a string');
+    }
+    const trimmedOwner = input.owner.trim();
+    if (trimmedOwner.length === 0) {
+      return err('job.owner must be a non-empty string');
+    }
+    if (trimmedOwner.length > MAX_JOB_OWNER_LEN) {
+      return err(`job.owner must be <= ${MAX_JOB_OWNER_LEN} characters`);
+    }
+    job.owner = trimmedOwner;
   }
   if (input.description !== undefined) {
     if (typeof input.description !== 'string') {
@@ -640,6 +729,31 @@ export function validateJobSpec(input: unknown): ValidationResult<JobSpec> {
       return err('job.priority must be a finite number');
     }
     job.priority = input.priority;
+  }
+  if (input.dependsOn !== undefined) {
+    if (!Array.isArray(input.dependsOn)) {
+      return err('job.dependsOn must be an array of non-empty strings');
+    }
+    if (input.dependsOn.length > MAX_JOB_DEPENDS_ON) {
+      return err(`job.dependsOn must not exceed ${MAX_JOB_DEPENDS_ON} entries`);
+    }
+    const deps: string[] = [];
+    const seenDeps = new Set<string>();
+    for (let i = 0; i < input.dependsOn.length; i++) {
+      const dep = input.dependsOn[i];
+      if (!isNonEmptyString(dep)) {
+        return err(`job.dependsOn[${i}] must be a non-empty string`);
+      }
+      const trimmedDep = dep.trim();
+      if (job.id !== undefined && trimmedDep === job.id) {
+        return err(`job.dependsOn[${i}] cannot reference the job itself ("${job.id}")`);
+      }
+      if (!seenDeps.has(trimmedDep)) {
+        seenDeps.add(trimmedDep);
+        deps.push(trimmedDep);
+      }
+    }
+    job.dependsOn = deps;
   }
 
   const seenTaskIds = new Set<string>();
@@ -1404,6 +1518,20 @@ export function validateWorkerReloadRequest(
     if (trimmed.length > 0) {
       out.reason = trimmed;
     }
+  }
+
+  if (input.whenIdle !== undefined) {
+    if (typeof input.whenIdle !== 'boolean') {
+      return err('whenIdle must be a boolean');
+    }
+    out.whenIdle = input.whenIdle;
+  }
+
+  if (input.mode !== undefined) {
+    if (input.mode !== 'soft' && input.mode !== 'hard') {
+      return err("mode must be 'soft' or 'hard'");
+    }
+    out.mode = input.mode;
   }
 
   return ok(out);

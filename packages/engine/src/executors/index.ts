@@ -13,10 +13,47 @@ export {
   JsModuleExecutor,
   validateModuleUrl,
   type JsModuleEntryFn,
+  type JsModuleExecutionContext,
   type JsModuleExecutorOptions,
   type JsModuleExports,
   type JsModuleLoader,
 } from './js_module.js';
+
+export {
+  WorkerHostBridge,
+  buildDedicatedWorkerBootstrapSource,
+  dispatchNormalizedLog,
+  isDedicatedWorkerSupported,
+  type DedicatedWorkerLike,
+  type OnnxCreateSessionRpcArgs,
+  type OnnxRunRpcArgs,
+  type WorkerBridgeHostMessage,
+  type WorkerBridgeRpcMethod,
+  type WorkerBridgeWorkerMessage,
+  type WorkerErrorEventLike,
+  type WorkerFactory,
+  type WorkerFactoryParams,
+  type WorkerHostBridgeOptions,
+  type WorkerMessageEventLike,
+} from './worker_bridge.js';
+
+export {
+  OnnxRuntimeExecutor,
+  OnnxSessionCache,
+  buildOnnxSessionCacheKey,
+  buildOrtFeeds,
+  serializeOrtTensor,
+  type OnnxRuntimeExecutorOptions,
+  type OnnxRuntimeTaskResult,
+  type OnnxSessionCacheKeyParams,
+  type OnnxSessionCacheOptions,
+  type OrtInferenceSessionLike,
+  type OrtRuntimeLike,
+  type OrtSessionOptionsLike,
+  type OrtTensorConstructorLike,
+  type OrtTensorLike,
+  type SerializedOnnxTensor,
+} from './onnx.js';
 
 export {
   WasmKernelExecutor,

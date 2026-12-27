@@ -1,10 +1,11 @@
 # TabGrid Architecture
 
-TabGrid is organized as four domain-agnostic workspace packages:
+TabGrid is organized as five domain-agnostic workspace packages:
 
 - `@tabgrid/protocol` – Shared TypeScript types, strict validators, and capability matching/scoring.
-- `@tabgrid/coordinator` – Node 24 HTTP/HTTPS/SSE coordinator, SQLite WAL lease engine, static asset host, headless Node worker, and `tabgrid` CLI.
-- `@tabgrid/engine` – Browser/worker runtime: hardware probe, GFLOPS micro-benchmarks, OPFS asset cache, Wake Lock wrapper, telemetry, executors, and `VolunteerNode` scheduler.
+- `@tabgrid/coordinator` – Node 24 HTTP/HTTPS/SSE coordinator, SQLite WAL lease engine, CAS/artifact host, headless Node worker, and `tabgrid` CLI.
+- `@tabgrid/engine` – Browser/worker runtime: hardware probe, GFLOPS micro-benchmarks, OPFS asset cache, Wake Lock wrapper, `GpuExclusiveLock`, `OnnxSessionCache`, `DedicatedWorker` bridge, telemetry, executors, and `VolunteerNode` scheduler.
+- `@tabgrid/mcp` – Lightweight Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`tabgrid-mcp`) wrapping the coordinator REST API.
 - `@tabgrid/ui` – Progressive-disclosure SolidJS WebUI built with Vite 8 (Rolldown + Oxc + Lightning CSS) and Tailwind CSS v4 (`@tailwindcss/vite`, Oxide engine).
 
 No application-specific logic belongs inside `packages/`. External domains plug in through `executor: "js-module"`, `wasm-kernel`, `webgpu-compute`, `onnx-runtime`, or opt-in `command` payloads and generic assets.
@@ -15,8 +16,8 @@ No application-specific logic belongs inside `packages/`. External domains plug 
 
 All coordinator endpoints validate inputs through pure validator functions returning `ValidationResult<T>`:
 
-- `validateJobSpec` – Validates job metadata, `defaultRequirements`, `defaultAssets`, and each `TaskSpec` (`executor`, `payload`, optional `entrypoint`, `assets`, `requirements` including `requireCommand` and `requireNativeGpu`, `priority`, `maxAttempts`, `timeoutMs`).
-- `validateCapabilities` – Validates a worker's `DeviceCapabilities` snapshot (`webgpu`, `shaderF16`, `maxBufferSize`, `wasmSimd`, `cores`, `memoryGb`, `opfs`, `wakeLock`, `platform`, `gpuVendor`, `gpuRenderer`, optional `npu`, `npuBackend`, `diskQuotaBytes`, `diskAvailableBytes`, `cpuGflops`, `gpuGflops`, `nativeGpuBackends`, `mlFrameworks`, `unifiedMemoryMb`, `commandExec`, `workerVersion`, `tags`).
+- `validateJobSpec` – Validates job metadata, `owner`, `dependsOn` (non-empty upstream job IDs, bounded length `MAX_JOB_DEPENDS_ON`, self-reference rejection), `defaultRequirements`, `defaultAssets`, and each `TaskSpec` (`executor`, `payload`, optional `entrypoint`, `assets`, `requirements` including `requireCommand`, `requireNativeGpu`, `gpuExclusive`, `allowSoftwareWebGpu`, and `minAssetBudgetMb`, `priority`, `maxAttempts`, `timeoutMs`).
+- `validateCapabilities` – Validates a worker's `DeviceCapabilities` snapshot (`webgpu`, `shaderF16`, `maxBufferSize`, `wasmSimd`, `cores`, `memoryGb`, `opfs`, `wakeLock`, `platform`, `gpuVendor`, `gpuRenderer`, optional `npu`, `npuBackend`, `diskQuotaBytes`, `diskAvailableBytes`, `cpuGflops`, `gpuGflops`, `nativeGpuBackends`, `mlFrameworks`, `unifiedMemoryMb`, `commandExec`, `workerVersion`, `maxAssetBytes`, `python`, `tags`).
 - `validateTaskSubmission` / `validateTaskFailure` / `validateProgressUpdate` – Validates lease-authenticated worker reports.
 - `validateRunnerTelemetry` / `validateTaskGoalTelemetry` / `validateCheckpointSubmission` – Validates periodic runner performance samples, structured goal-completion progress, and monotonic task checkpoint payloads.
 - `validateWorkerReloadRequest` – Validates optional target `workerId` and `reason` for remote client reload requests.
@@ -59,9 +60,17 @@ To prevent GPU memory contention on multi-lane workers (for example, `--concurre
 - `PRAGMA foreign_keys = ON;`
 - `PRAGMA busy_timeout = 5000;`
 
-Normalized tables store durable state: `jobs`, `workers` (including latest `telemetry_json` and `goal_json`), `tasks` (including `checkpoint_json`, `goal_json`, and `resumed_from_checkpoint`), `task_executions`, `worker_telemetry` (indexed by `(worker_id, sampled_at DESC)`), and `diagnostic_events` (indexed by `timestamp DESC` and `(category, timestamp DESC)`). `initSchema` also applies idempotent migrations to include `'command'` in legacy `executor` `CHECK` constraints without data loss.
+Normalized tables store durable state: `jobs` (including `owner` and `depends_on_json`), `workers` (including latest `telemetry_json` and `goal_json`), `tasks` (including `checkpoint_json`, `goal_json`, and `resumed_from_checkpoint`), `task_executions`, `worker_telemetry` (indexed by `(worker_id, sampled_at DESC)`), and `diagnostic_events` (indexed by `timestamp DESC` and `(category, timestamp DESC)`). `initSchema` also applies idempotent migrations to include `'command'` in legacy `executor` `CHECK` constraints without data loss.
 
 Every mutation in `GridStore` runs inside an explicit `BEGIN IMMEDIATE` / `COMMIT` transaction (with rollback on error). Server-Sent Events are emitted **only after** the transaction commits.
+
+### Generic Job DAGs (`dependsOn`)
+
+Jobs can declare upstream dependencies via `JobSpec.dependsOn`:
+
+- **Creation & Validation:** `GridStore.createJobWithEvents` rejects unknown upstream job IDs and self-references (`ValidationError`). If any declared upstream job is already `failed` or `cancelled`, the new job is created directly in `cancelled` status with all tasks cancelled.
+- **Claim Gating:** `claimTask` checks `isJobDependenciesSatisfied(depends_on_json)` before leasing any task – tasks belonging to a job with incomplete upstream dependencies stay `pending` until every upstream job reaches `completed`.
+- **Cascade Cancellation:** When an upstream job transitions to `failed` or `cancelled` (via failure, cancel, or force-delete), `cascadeCancelDependents` traverses downstream dependents via BFS, cancels their `pending` and `leased` tasks (`Upstream dependency <id> <status>`), releases active workers, and emits `task.cancelled` / `job.updated` SSE events.
 
 ### Constant Runner Telemetry
 
@@ -151,7 +160,9 @@ See [docs/protocol.md](docs/protocol.md) for exact event payloads and wire frami
 
 ---
 
-## 5. OPFS Asset Caching
+## 5. OPFS Cache, Content-Addressed Asset Store, & Binary Task Artifacts
+
+### Browser OPFS Asset Cache
 
 `OpfsAssetCache` (`packages/engine/src/opfs_cache.ts`) backs `ctx.fetchAsset(assetOrId)`:
 
@@ -160,6 +171,22 @@ See [docs/protocol.md](docs/protocol.md) for exact event payloads and wire frami
 - On cache hit, returns a cloned `ArrayBuffer`; if `asset.sha256` is specified, verifies the digest via `crypto.subtle.digest('SHA-256', ...)` and evicts/re-fetches if corrupted.
 - On cache miss, streams the HTTP response with progress callbacks, validates `sha256` when supplied (aborting storage on mismatch), and persists the bytes to OPFS.
 - Automatically falls back to an in-memory `Map` when OPFS is unavailable (Node CLI workers, restricted private browsing contexts, or quota errors).
+
+### Content-Addressed Asset Store (CAS)
+
+`storeContentAddressedAsset` (`packages/coordinator/src/assets.ts`) backs `POST /api/assets` and `GET|HEAD /api/assets/cas/:sha256`:
+
+- Streams incoming binary uploads through a SHA-256 hasher into `<assetsDir>/cas/.tmp-<uuid>` while enforcing `maxAssetUploadBytes` (default `256 MiB`, HTTP `413` on overflow).
+- Atomically renames the file to `<assetsDir>/cas/<sha256>` or unlinks the temp file when an identical digest already exists (`201 Created` on insert, `200 OK` with `deduplicated: true` on hit).
+- Serves immutable CAS blobs (`Cache-Control: public, max-age=31536000, immutable`, `ETag: "<sha256>"`, `X-TabGrid-Sha256`) with HTTP `Range` support.
+
+### Binary Task Artifact Store
+
+`storeTaskArtifact` and `listTaskArtifacts` (`packages/coordinator/src/assets.ts`) back per-task binary outputs (`artifactsDir`, defaulting to `<assetsDir>/artifacts`):
+
+- `POST /api/tasks/:id/artifacts` streams uploads (up to `maxArtifactUploadBytes`, default `128 MiB`) to `<artifactsDir>/<safeTaskId>/<safeName>` after validating filenames with `sanitizeArtifactName` (rejecting path separators, `..`, null bytes, control characters, and reserved `.tmp-` prefixes).
+- `GET /api/tasks/:id/artifacts` enumerates persisted task artifacts (`{ taskId, artifacts: [{ name, bytes, url }] }`).
+- `GET|HEAD /api/tasks/:id/artifacts/:name` serves artifact bytes via `serveStaticFile` with `Cache-Control: no-cache` and `sandboxActiveContent: true`.
 
 ---
 
@@ -180,14 +207,25 @@ interface ExecutorContext {
 }
 ```
 
-- **`js-module`** – Dynamically imports `task.entrypoint` and invokes `mod.run(payload, ctx)` or `mod.default(payload, ctx)`. `validateModuleUrl` restricts entrypoints to `http:`, `https:`, `blob:`, or relative URLs (rejecting control characters, protocol-relative `//` URLs, and disabling `data:` URLs unless explicitly opted in).
+- **`js-module`** – Dynamically imports `task.entrypoint` and invokes `mod.run(payload, ctx)` or `mod.default(payload, ctx)`. `validateModuleUrl` restricts entrypoints to `http:`, `https:`, `blob:`, or relative URLs (rejecting control characters, protocol-relative `//` URLs, and disabling `data:` URLs unless explicitly opted in). Supports `payload.executionContext` (`'main-thread'`, `'dedicated-worker'`, or `'auto'`, which switches to a `DedicatedWorker` when `webgpu`, `gpuExclusive`, `npu`, `useDedicatedWorker`, or ONNX flags are present).
 - **`wasm-kernel`** – Fetches the `.wasm` asset (`task.entrypoint` or `'wasm'`), instantiates it with `WebAssembly.instantiate`, and calls `payload.fn` (default `'run'`). Supports direct numeric calls and a WASI-free linear-memory JSON bridge (`memory`, `alloc`, `dealloc`).
 - **`webgpu-compute`** – Compiles WGSL shaders, checks `getCompilationInfo()`, binds `@binding(0)` Float32 input and `@binding(1)` Float32 output storage buffers, dispatches `ceil(outputLength / workgroupSize)` workgroups, reads back results, and destroys temporary buffers cleanly.
-- **`onnx-runtime`** – Runs ONNX models fetched via `modelAssetKey` or `modelUrl` using `onnxruntime-node` on terminal workers (supporting `coreml`, `cuda`, `tensorrt`, `directml`, and `cpu` execution providers) or WebGPU/WASM runtimes in browser modules.
-- **`command`** – Opt-in native CLI executor (`CommandExecutor`, enabled via `--allow-trusted-commands` / `TABGRID_ALLOW_TRUSTED_COMMANDS=1`) that spawns `CommandTaskPayload` processes with `shell: false`, enforces optional `allowedCommandPrefixes` (`--allow-cmd`) and blocked env overrides (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `NODE_OPTIONS`), parses training progress/metrics (`step=X/Y`, `loss`, `lr`, `progress`, custom `metricPattern`) into `reportProgress` / `reportGoal`, escalates `SIGTERM` to `SIGKILL`, hashes `verifyOutputs` files, and returns structured `CommandProvenance` (`stdoutSha256`, `stderrSha256`, `gitCommit`, `gitDirty`, `gpuBackends`, `gpuRenderer`, `requestedBackend`, `outputFileHashes`).
+- **`onnx-runtime`** – Runs ONNX models fetched via `modelAssetKey` or `modelUrl` using `onnxruntime-node` on terminal workers (supporting `coreml`, `cuda`, `tensorrt`, `directml`, and `cpu` execution providers) or WebGPU/WASM runtimes in browser modules, backed by `OnnxSessionCache`.
+- **`command`** – Opt-in native CLI executor (`CommandExecutor`, enabled via `--allow-trusted-commands` / `TABGRID_ALLOW_TRUSTED_COMMANDS=1`) that spawns `CommandTaskPayload` processes with `shell: false`, enforces optional `allowedCommandPrefixes` (`--allow-cmd`) and blocked env overrides (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `NODE_OPTIONS`), injects `TABGRID_PYTHON`, `TABGRID_ASSETS_DIR`, and `TABGRID_RESULT_DIR` (reading optional `$TABGRID_RESULT_DIR/result.json` into `structuredResult`), parses training progress/metrics into `reportProgress` / `reportGoal`, escalates `SIGTERM` to `SIGKILL`, hashes `verifyOutputs` files, and returns structured `CommandProvenance`.
 - **`builtin-demo`** – Ships three deterministic workloads (`prime-sieve`, `matmul`, `mandelbrot-tile`) for fleet smoke testing.
 
 Every task runs inside `runTaskWithTimeout`, guaranteeing worker lane release on timeout or abort even if an executor ignores `ctx.signal`.
+
+### `DedicatedWorker` Bridge, Warm `OnnxSessionCache`, & `GpuExclusiveLock`
+
+- **`DedicatedWorker` Isolation (`packages/engine/src/executors/worker_bridge.ts`):** When `JsModuleExecutor` launches a task in `dedicated-worker` or `auto` mode, `WorkerHostBridge` generates a self-contained ES module bootstrap worker (via `Blob` URL) that isolates JS/WASM/WebGPU execution off the main UI thread. Worker code accesses `ctx.fetchAsset`, `ctx.saveCheckpoint`, and host-backed `ctx.ort` (`ort.createSession`, `ort.run`, `ort.release`) over `postMessage` RPC, or uses a worker-local ORT LRU session cache when `ortUrl` is loaded directly in the worker. Falls back cleanly to main-thread execution when `globalThis.Worker` is unavailable.
+- **Warm `OnnxSessionCache` (`packages/engine/src/executors/onnx.ts`):** Bounded LRU cache (`maxSessions = 2` default) keyed by `${normalizedModelSha256 || modelUrl}|${executionProviders.join(',')}`. Deduplicates concurrent `InferenceSession.create` loads via in-flight waiter tracking and defers `session.release()` on evicted sessions until active inference leases finish, avoiding repeated WebGPU shader compilation across shards.
+- **`GpuExclusiveLock` (`packages/engine/src/gpu_lock.ts`):** Lightweight async FIFO mutex owned by `VolunteerNode`. Serializes startup GPU micro-benchmarks and any task declaring `requirements.gpuExclusive === true` or `payload.gpuExclusive === true` so concurrent worker lanes cannot oversubscribe WebGPU/MPS/CUDA memory.
+
+### Safari / Browser WebGPU Failure Quarantine & Low-Battery Auto-Pause
+
+- **WebGPU Quarantine (`packages/engine/src/scheduler.ts` & `capabilities.ts`):** `VolunteerNode.handleWebGpuTaskFailure` classifies runtime WebGPU failures via `classifyWebGpuFailure`. An `adapter-null` failure (`navigator.gpu.requestAdapter() returned null`) or `WEBGPU_DEVICE_LOST_THRESHOLD` unexpected `device.lost` events within a `60 s` window (`WEBGPU_DEVICE_LOST_WINDOW_MS`) immediately invokes `applyWebgpuQuarantine` (setting `webgpu: false`, `shaderF16: false`, `maxBufferSize: 0`, `gpuGflops: 0`) and sends an immediate capability heartbeat so poisoned Safari/browser tabs stop receiving WebGPU tasks while remaining available for CPU/WASM/JS work.
+- **Low-Battery Auto-Pause (`packages/engine/src/scheduler.ts`):** `VolunteerNode` monitors host/browser battery readings (`navigator.getBattery()` or custom `getBattery` hook) against `pauseOnLowBatteryPct` (default `DEFAULT_LOW_BATTERY_PAUSE_PCT = 20%`). When running unplugged below threshold, the node transitions to `'paused'`, halts new task claims, releases Screen Wake Lock, and automatically resumes claiming once plugged in or charged back above threshold.
 
 ---
 
@@ -237,3 +275,13 @@ The browser UI is built on a fast, zero-runtime-overhead toolchain:
 - **Collapsed-by-default drawers (`<details>`)** – Settings & Live Telemetry (concurrency lanes `1`–`8`, Wake Lock toggle, capability tags, device name, throughput sparkline), **Device Hardware** (`HardwareGrid` with 6 resource cards and `Re-benchmark`), **Join via Terminal** (`TerminalJoinCard`), and **Activity Log** (`ActivityFeed`).
 - **Per-resource browser+OS "How to enable" guidance (`enable_guidance.ts`)** – Tailored instructions per browser family (`safari`, `chrome`, `edge`, `firefox`) and OS (`macOS`, `iOS`, `Linux`, `Windows`).
 - **Secondary views & keyboard navigation** – Dedicated tabs for **Fleet**, **Jobs**, and **History & Metrics** (`1`–`4` shortcuts), plus a `⌘K` / `Ctrl+K` command palette and responsive mobile bottom tab bar.
+
+---
+
+## 9. MCP Stdio Server (`@tabgrid/mcp`)
+
+`@tabgrid/mcp` (`packages/mcp`) provides a zero-dependency JSON-RPC 2.0 Model Context Protocol server (`tabgrid-mcp` binary, `MCP_PROTOCOL_VERSION = '2024-11-05'`) so AI coding assistants can inspect and control a TabGrid cluster over stdio:
+
+- **`attachStdioTransport` (`packages/mcp/src/bin.ts`):** Reads newline-delimited JSON-RPC frames from `stdin` and writes responses strictly to `stdout` (diagnostic logs go to `stderr`).
+- **`TabGridMcpServer` (`packages/mcp/src/server.ts`):** Validates arguments strictly and dispatches 8 tools (`tabgrid_fleet_status`, `tabgrid_submit_job`, `tabgrid_job_status`, `tabgrid_job_results`, `tabgrid_worker_telemetry`, `tabgrid_cancel_task`, `tabgrid_drain_worker`, `tabgrid_reload_workers`).
+- **`TabGridHttpClient` (`packages/mcp/src/client.ts`):** Translates MCP tool calls to coordinator REST endpoints (`/api/workers`, `/api/jobs`, `/api/workers/:id/telemetry/live`, `/api/tasks/:id/cancel`, `/api/workers/:id/drain`, `/api/workers/reload`) using `TABGRID_URL`, `TABGRID_TOKEN`/`TABGRID_AUTH_TOKEN`, and optional Cloudflare Access credentials.

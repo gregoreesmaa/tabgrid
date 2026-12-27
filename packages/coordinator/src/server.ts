@@ -27,11 +27,22 @@ import {
   type WorkerRecord,
   type WorkerReloadResponse
 } from '@tabgrid/protocol';
-import { serveStaticFile, type ServeStaticOptions } from './assets.js';
+import {
+  isValidSha256Hex,
+  listTaskArtifacts,
+  resolveSafeTaskIdSegment,
+  sanitizeArtifactName,
+  serveStaticFile,
+  storeContentAddressedAsset,
+  storeTaskArtifact,
+  UploadPayloadTooLargeError,
+  type ServeStaticOptions
+} from './assets.js';
 import { SseBroker } from './sse.js';
 import {
   ConflictError,
   NotFoundError,
+  ValidationError,
   type DiagnosticEventInput,
   type GridStore
 } from './store.js';
@@ -47,6 +58,8 @@ export interface CoordinatorTlsOptions {
 export interface CoordinatorServerOptions {
   store: GridStore;
   assetsDir?: string;
+  /** Directory for storing task output artifacts (defaults to `<assetsDir>/artifacts` when `assetsDir` is set). */
+  artifactsDir?: string;
   uiDistDir?: string;
   /** Optional CORS Access-Control-Allow-Origin value (default null = same-origin only). */
   corsOrigin?: string | null;
@@ -59,6 +72,10 @@ export interface CoordinatorServerOptions {
   sseKeepaliveMs?: number;
   /** Maximum JSON request body size in bytes (default 16 MiB). */
   maxBodyBytes?: number;
+  /** Maximum binary upload size in bytes for POST /api/assets (default 256 MiB). */
+  maxAssetUploadBytes?: number;
+  /** Maximum binary upload size in bytes for POST /api/tasks/:id/artifacts (default 128 MiB). */
+  maxArtifactUploadBytes?: number;
   /** Maximum concurrent SSE clients (default 256). */
   sseMaxClients?: number;
   /** Maximum queued SSE writable bytes per client before disconnecting (default 2 MiB). */
@@ -82,6 +99,8 @@ export interface CoordinatorServer {
 }
 
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_ASSET_UPLOAD_BYTES = 256 * 1024 * 1024;
+const DEFAULT_MAX_ARTIFACT_UPLOAD_BYTES = 128 * 1024 * 1024;
 const DEFAULT_REAPER_INTERVAL_MS = 5_000;
 const DEFAULT_TELEMETRY_PULL_TIMEOUT_MS = 5_000;
 const MAX_SNAPSHOT_BLOB_BYTES = 4_096;
@@ -127,12 +146,15 @@ const PROTOCOL_VERSION = readPackageVersion(
   path.resolve(MODULE_DIR, '..', '..', 'protocol', 'package.json'),
   COORDINATOR_VERSION
 );
+const FALLBACK_UI_BUILD_VERSION = `${COORDINATOR_VERSION}-no-ui`;
+const FALLBACK_WORKER_BUNDLE_VERSION = `${COORDINATOR_VERSION}-no-bundle`;
 
 let joinBundleCache: {
   path: string;
   mtimeMs: number;
   size: number;
   content: string;
+  version: string;
 } | null = null;
 
 function sanitizeTaskForPublic(task: TaskRecord): TaskRecord {
@@ -395,11 +417,13 @@ async function readJoinBundle(): Promise<string | null> {
         return joinBundleCache.content;
       }
       const content = await readFile(candidate, 'utf8');
+      const bundleHash = createHash('sha256').update(content).digest('hex').slice(0, 16);
       joinBundleCache = {
         path: candidate,
         mtimeMs: info.mtimeMs,
         size: info.size,
-        content
+        content,
+        version: `${COORDINATOR_VERSION}-${bundleHash}`
       };
       return content;
     } catch (err) {
@@ -623,6 +647,12 @@ function getAllowedMethodsForApiPath(pathname: string): string[] | null {
   if (pathname === '/api/diagnostics' || pathname === '/api/jobs') {
     return ['GET', 'POST'];
   }
+  if (pathname === '/api/assets') {
+    return ['POST'];
+  }
+  if (/^\/api\/assets\/cas\/[^/]+$/.test(pathname)) {
+    return ['GET', 'HEAD'];
+  }
   if (
     pathname === '/api/workers/register' ||
     pathname === '/api/workers/reload' ||
@@ -637,7 +667,7 @@ function getAllowedMethodsForApiPath(pathname: string): string[] | null {
   if (/^\/api\/workers\/[^/]+\/telemetry\/live$/.test(pathname)) {
     return ['GET', 'POST'];
   }
-  if (/^\/api\/workers\/[^/]+\/(heartbeat|offline|claim)$/.test(pathname)) {
+  if (/^\/api\/workers\/[^/]+\/(heartbeat|offline|claim|drain)$/.test(pathname)) {
     return ['POST'];
   }
   if (/^\/api\/workers\/[^/]+$/.test(pathname)) {
@@ -646,7 +676,13 @@ function getAllowedMethodsForApiPath(pathname: string): string[] | null {
   if (/^\/api\/tasks\/[^/]+\/logs\/live$/.test(pathname)) {
     return ['GET'];
   }
-  if (/^\/api\/tasks\/[^/]+\/(complete|fail|checkpoint)$/.test(pathname)) {
+  if (/^\/api\/tasks\/[^/]+\/artifacts$/.test(pathname)) {
+    return ['GET', 'POST'];
+  }
+  if (/^\/api\/tasks\/[^/]+\/artifacts\/[^/]+$/.test(pathname)) {
+    return ['GET', 'HEAD'];
+  }
+  if (/^\/api\/tasks\/[^/]+\/(complete|fail|checkpoint|cancel|retry)$/.test(pathname)) {
     return ['POST'];
   }
   if (/^\/api\/jobs\/[^/]+\/results$/.test(pathname)) {
@@ -906,6 +942,7 @@ export function createCoordinatorServer(
   const {
     store,
     assetsDir,
+    artifactsDir,
     uiDistDir,
     corsOrigin = null,
     authToken,
@@ -913,12 +950,16 @@ export function createCoordinatorServer(
     crossOriginIsolation = false,
     sseKeepaliveMs = 15_000,
     maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+    maxAssetUploadBytes = DEFAULT_MAX_ASSET_UPLOAD_BYTES,
+    maxArtifactUploadBytes = DEFAULT_MAX_ARTIFACT_UPLOAD_BYTES,
     sseMaxClients,
     sseMaxBufferedBytes,
     trustProxy = false,
     tls,
     telemetryPullTimeoutMs = DEFAULT_TELEMETRY_PULL_TIMEOUT_MS
   } = opts;
+  const effectiveArtifactsDir =
+    artifactsDir ?? (assetsDir ? path.join(assetsDir, 'artifacts') : undefined);
 
   const expectedAuthTokenBuf =
     typeof authToken === 'string' && authToken.trim().length > 0
@@ -963,16 +1004,25 @@ export function createCoordinatorServer(
     }
   };
 
-  const getBuildVersion = async (): Promise<string> => {
+  const getUiAndLegacyBuildVersion = async (): Promise<{
+    buildVersion: string;
+    uiBuildVersion: string;
+  }> => {
     if (!uiDistDir) {
-      return fallbackBuildVersion;
+      return {
+        buildVersion: fallbackBuildVersion,
+        uiBuildVersion: FALLBACK_UI_BUILD_VERSION
+      };
     }
     const indexPath = path.join(uiDistDir, 'index.html');
     try {
       const info = await stat(indexPath);
       if (!info.isFile()) {
         buildVersionCache = null;
-        return fallbackBuildVersion;
+        return {
+          buildVersion: fallbackBuildVersion,
+          uiBuildVersion: FALLBACK_UI_BUILD_VERSION
+        };
       }
       if (
         buildVersionCache &&
@@ -980,7 +1030,10 @@ export function createCoordinatorServer(
         buildVersionCache.mtimeMs === info.mtimeMs &&
         buildVersionCache.size === info.size
       ) {
-        return buildVersionCache.version;
+        return {
+          buildVersion: buildVersionCache.version,
+          uiBuildVersion: buildVersionCache.version
+        };
       }
       const content = await readFile(indexPath);
       const hash = createHash('sha256').update(content).digest('hex').slice(0, 16);
@@ -991,11 +1044,45 @@ export function createCoordinatorServer(
         size: info.size,
         version
       };
-      return version;
+      return {
+        buildVersion: version,
+        uiBuildVersion: version
+      };
     } catch {
       buildVersionCache = null;
-      return fallbackBuildVersion;
+      return {
+        buildVersion: fallbackBuildVersion,
+        uiBuildVersion: FALLBACK_UI_BUILD_VERSION
+      };
     }
+  };
+
+  const getWorkerBundleVersion = async (): Promise<string> => {
+    try {
+      const content = await readJoinBundle();
+      if (content !== null && joinBundleCache) {
+        return joinBundleCache.version;
+      }
+    } catch {
+      // Fall back stably if bundle cannot be read.
+    }
+    return FALLBACK_WORKER_BUNDLE_VERSION;
+  };
+
+  const getBuildVersions = async (): Promise<{
+    buildVersion: string;
+    uiBuildVersion: string;
+    workerBundleVersion: string;
+  }> => {
+    const [uiVersions, workerBundleVersion] = await Promise.all([
+      getUiAndLegacyBuildVersion(),
+      getWorkerBundleVersion()
+    ]);
+    return {
+      buildVersion: uiVersions.buildVersion,
+      uiBuildVersion: uiVersions.uiBuildVersion,
+      workerBundleVersion
+    };
   };
 
   const requestHttpsUrl = (req: IncomingMessage): string | undefined => {
@@ -1107,9 +1194,11 @@ export function createCoordinatorServer(
     // ------------------------------------------------------------------
     // API Routes
     // ------------------------------------------------------------------
-    if (expectedAuthTokenBuf && pathname.startsWith('/api/')) {
+    if (expectedAuthTokenBuf && (pathname.startsWith('/api/') || rawPathname.startsWith('/api/'))) {
       const isPublicApiRoute =
-        method === 'GET' && (pathname === '/api/health' || pathname === '/api/version');
+        method === 'GET' &&
+        (pathname === '/api/health' || pathname === '/api/version') &&
+        (rawPathname === '/api/health' || rawPathname === '/api/version');
       if (!isPublicApiRoute) {
         const bearerToken = extractBearerToken(req);
         const allowQueryToken =
@@ -1130,10 +1219,12 @@ export function createCoordinatorServer(
     if (pathname === '/api/health' && method === 'GET') {
       const now = Date.now();
       const httpsUrl = requestHttpsUrl(req);
-      const buildVersion = await getBuildVersion();
+      const { buildVersion, uiBuildVersion, workerBundleVersion } = await getBuildVersions();
       sendJson(res, 200, {
         ok: true,
         buildVersion,
+        uiBuildVersion,
+        workerBundleVersion,
         uptimeMs: now - startedAt,
         now,
         ...(httpsUrl ? { httpsUrl } : {})
@@ -1142,10 +1233,12 @@ export function createCoordinatorServer(
     }
 
     if (pathname === '/api/version' && method === 'GET') {
-      const buildVersion = await getBuildVersion();
+      const { buildVersion, uiBuildVersion, workerBundleVersion } = await getBuildVersions();
       sendJson(res, 200, {
         version: COORDINATOR_VERSION,
         buildVersion,
+        uiBuildVersion,
+        workerBundleVersion,
         protocolVersion: PROTOCOL_VERSION,
         nodeVersion: process.version
       });
@@ -1154,10 +1247,12 @@ export function createCoordinatorServer(
 
     if (pathname === '/api/snapshot' && method === 'GET') {
       const httpsUrl = requestHttpsUrl(req);
-      const buildVersion = await getBuildVersion();
+      const { buildVersion, uiBuildVersion, workerBundleVersion } = await getBuildVersions();
       sendJson(res, 200, {
         ...sanitizeSnapshotForPublic(store.getSnapshot()),
         buildVersion,
+        uiBuildVersion,
+        workerBundleVersion,
         ...(httpsUrl ? { httpsUrl } : {})
       });
       return;
@@ -1255,10 +1350,12 @@ export function createCoordinatorServer(
         throw new HttpError(503, 'Too many SSE clients');
       }
       const httpsUrl = requestHttpsUrl(req);
-      const buildVersion = await getBuildVersion();
+      const { buildVersion, uiBuildVersion, workerBundleVersion } = await getBuildVersions();
       const snapshot: ClusterSnapshot = {
         ...sanitizeSnapshotForPublic(store.getSnapshot()),
         buildVersion,
+        uiBuildVersion,
+        workerBundleVersion,
         ...(httpsUrl ? { httpsUrl } : {})
       };
       const added = broker.addClient(res, snapshot);
@@ -1274,23 +1371,35 @@ export function createCoordinatorServer(
       if (!reloadRes.ok) {
         throw new HttpError(400, reloadRes.error);
       }
-      const { workerId, reason } = reloadRes.value;
-      const buildVersion = await getBuildVersion();
+      const { workerId, reason, whenIdle, mode } = reloadRes.value;
+      const { buildVersion, uiBuildVersion, workerBundleVersion } = await getBuildVersions();
       const now = Date.now();
+      const reloadEventData = {
+        ...(workerId ? { workerId } : {}),
+        ...(reason ? { reason } : {}),
+        buildVersion,
+        uiBuildVersion,
+        workerBundleVersion,
+        ...(whenIdle !== undefined ? { whenIdle } : {}),
+        ...(mode !== undefined ? { mode } : {})
+      };
       emit({
         type: 'worker.reload',
         timestamp: now,
-        data: {
-          ...(workerId ? { workerId } : {}),
-          ...(reason ? { reason } : {}),
-          buildVersion
-        }
+        data: reloadEventData as Extract<GridEvent, { type: 'worker.reload' }>['data']
       });
-      const response: WorkerReloadResponse = {
+      const response: WorkerReloadResponse & {
+        whenIdle?: boolean;
+        mode?: 'soft' | 'hard';
+      } = {
         ok: true,
         ...(workerId ? { workerId } : {}),
         ...(reason ? { reason } : {}),
         buildVersion,
+        uiBuildVersion,
+        workerBundleVersion,
+        ...(whenIdle !== undefined ? { whenIdle } : {}),
+        ...(mode !== undefined ? { mode } : {}),
         deliveredAt: now
       };
       sendJson(res, 200, response);
@@ -1470,12 +1579,99 @@ export function createCoordinatorServer(
       return;
     }
 
-    const workerMatch = /^\/api\/workers\/([^/]+)\/(heartbeat|offline|claim)$/.exec(
+    const workerMatch = /^\/api\/workers\/([^/]+)\/(heartbeat|offline|claim|drain)$/.exec(
       pathname
     );
     if (workerMatch && method === 'POST') {
       const workerId = decodeSegment(workerMatch[1]);
       const action = workerMatch[2];
+
+      if (action === 'drain') {
+        const body = await readJsonBody(req, maxBodyBytes);
+        if (!isRecord(body)) {
+          throw new HttpError(400, 'Request body must be an object');
+        }
+        let whenIdle: boolean | undefined;
+        if (body.whenIdle !== undefined) {
+          if (typeof body.whenIdle !== 'boolean') {
+            throw new HttpError(400, 'Field "whenIdle" must be a boolean');
+          }
+          whenIdle = body.whenIdle;
+        }
+        let reload: boolean | undefined;
+        if (body.reload !== undefined) {
+          if (typeof body.reload !== 'boolean') {
+            throw new HttpError(400, 'Field "reload" must be a boolean');
+          }
+          reload = body.reload;
+        }
+        let mode: 'soft' | 'hard' | undefined;
+        if (body.mode !== undefined) {
+          if (body.mode !== 'soft' && body.mode !== 'hard') {
+            throw new HttpError(400, "Field \"mode\" must be 'soft' or 'hard'");
+          }
+          mode = body.mode;
+        }
+        let reason: string | undefined;
+        if (body.reason !== undefined) {
+          if (typeof body.reason !== 'string') {
+            throw new HttpError(400, 'Field "reason" must be a string');
+          }
+          const trimmedReason = body.reason.trim();
+          if (trimmedReason.length > 500) {
+            throw new HttpError(400, 'Field "reason" must be <= 500 characters');
+          }
+          if (trimmedReason.length > 0) {
+            reason = trimmedReason;
+          }
+        }
+
+        const drained = store.setWorkerStatusWithEvents(workerId, 'draining');
+        if (!drained) {
+          throw new HttpError(404, `Worker "${workerId}" not found`);
+        }
+        for (const ev of drained.events) {
+          emit(ev);
+        }
+
+        const shouldReload = reload !== false && (reload === true || whenIdle === true);
+        if (shouldReload) {
+          const effectiveWhenIdle = whenIdle ?? true;
+          const { buildVersion, uiBuildVersion, workerBundleVersion } = await getBuildVersions();
+          const now = Date.now();
+          const reloadData = {
+            workerId,
+            ...(reason ? { reason } : {}),
+            buildVersion,
+            uiBuildVersion,
+            workerBundleVersion,
+            whenIdle: effectiveWhenIdle,
+            ...(mode !== undefined ? { mode } : {})
+          };
+          emit({
+            type: 'worker.reload',
+            timestamp: now,
+            data: reloadData as Extract<GridEvent, { type: 'worker.reload' }>['data']
+          });
+          sendJson(res, 200, {
+            ok: true,
+            worker: sanitizeWorkerForPublic(drained.worker),
+            reloadTriggered: true,
+            whenIdle: effectiveWhenIdle,
+            ...(mode !== undefined ? { mode } : {}),
+            buildVersion,
+            uiBuildVersion,
+            workerBundleVersion
+          });
+          return;
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          worker: sanitizeWorkerForPublic(drained.worker)
+        });
+        return;
+      }
 
       if (action === 'heartbeat') {
         const body = await readJsonBody(req, maxBodyBytes);
@@ -1618,10 +1814,12 @@ export function createCoordinatorServer(
           throw new HttpError(404, `Worker "${workerId}" not found`);
         }
         const body = await readJsonBody(req, maxBodyBytes);
-        const allowConcurrent = isRecord(body) && body.allowConcurrent === true;
-        const allowGpu = isRecord(body) && body.allowGpu === false ? false : true;
+        if (!isRecord(body)) {
+          throw new HttpError(400, 'Request body must be an object');
+        }
+        const allowConcurrent = body.allowConcurrent === true;
+        const allowGpu = body.allowGpu === false ? false : true;
         const preferredTaskId =
-          isRecord(body) &&
           typeof body.preferredTaskId === 'string' &&
           body.preferredTaskId.trim().length > 0
             ? body.preferredTaskId.trim()
@@ -1666,6 +1864,184 @@ export function createCoordinatorServer(
         });
         return;
       }
+    }
+
+    if (pathname === '/api/assets' && method === 'POST') {
+      if (!assetsDir) {
+        throw new HttpError(404, 'Asset store is not configured');
+      }
+      const rawQueryFilename =
+        parsedUrl.searchParams.get('filename') ?? parsedUrl.searchParams.get('name');
+      const rawHeaderFilename =
+        req.headers['x-asset-filename'] ?? req.headers['x-filename'];
+      const headerFilename = Array.isArray(rawHeaderFilename)
+        ? rawHeaderFilename[0]
+        : rawHeaderFilename;
+      const rawFilename = rawQueryFilename ?? headerFilename;
+      let filename: string | undefined;
+      if (rawFilename !== undefined) {
+        const trimmed = rawFilename.trim();
+        if (trimmed.length > 0) {
+          if (trimmed.length > 255 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+            throw new HttpError(400, 'Invalid asset filename metadata');
+          }
+          filename = trimmed;
+        }
+      }
+      const stored = await storeContentAddressedAsset(
+        req,
+        assetsDir,
+        maxAssetUploadBytes
+      );
+      sendJson(res, stored.deduplicated ? 200 : 201, {
+        sha256: stored.sha256,
+        bytes: stored.bytes,
+        url: `/api/assets/cas/${stored.sha256}`,
+        deduplicated: stored.deduplicated,
+        ...(filename !== undefined ? { filename } : {})
+      });
+      return;
+    }
+
+    const casAssetMatch = /^\/api\/assets\/cas\/(.+)$/.exec(rawPathname);
+    if (casAssetMatch && (method === 'GET' || method === 'HEAD')) {
+      const sha256 = decodeSegment(casAssetMatch[1]);
+      if (!isValidSha256Hex(sha256)) {
+        throw new HttpError(
+          400,
+          'Invalid SHA-256 digest: expected 64 lowercase hex characters'
+        );
+      }
+      if (!assetsDir) {
+        throw new HttpError(404, 'Asset store is not configured');
+      }
+      const casDir = path.join(assetsDir, 'cas');
+      const outcome = await serveStaticFile(req, res, casDir, sha256, {
+        contentType: 'application/octet-stream',
+        cacheControl: 'public, max-age=31536000, immutable',
+        etag: `"${sha256}"`,
+        extraHeaders: {
+          'X-TabGrid-Sha256': sha256
+        }
+      });
+      if (outcome === 'served') {
+        return;
+      }
+      if (outcome === 'forbidden') {
+        throw new HttpError(403, 'Forbidden');
+      }
+      if (outcome === 'bad_request') {
+        throw new HttpError(400, 'Bad Request');
+      }
+      throw new HttpError(404, `CAS asset "${sha256}" not found`);
+    }
+
+    const taskArtifactDownloadMatch = /^\/api\/tasks\/([^/]+)\/artifacts\/(.+)$/.exec(
+      rawPathname
+    );
+    if (taskArtifactDownloadMatch && (method === 'GET' || method === 'HEAD')) {
+      const taskId = decodeSegment(taskArtifactDownloadMatch[1]);
+      const rawName = decodeSegment(taskArtifactDownloadMatch[2]);
+      const nameRes = sanitizeArtifactName(rawName);
+      if (!nameRes.ok) {
+        throw new HttpError(400, nameRes.error);
+      }
+      const task = store.getTask(taskId);
+      if (!task) {
+        throw new HttpError(404, `Task "${taskId}" not found`);
+      }
+      if (!effectiveArtifactsDir) {
+        throw new HttpError(404, 'Artifact store is not configured');
+      }
+      const taskArtifactsDir = path.join(
+        effectiveArtifactsDir,
+        resolveSafeTaskIdSegment(taskId)
+      );
+      const outcome = await serveStaticFile(
+        req,
+        res,
+        taskArtifactsDir,
+        encodeURIComponent(nameRes.name),
+        {
+          cacheControl: 'no-cache',
+          sandboxActiveContent: true
+        }
+      );
+      if (outcome === 'served') {
+        return;
+      }
+      if (outcome === 'forbidden') {
+        throw new HttpError(403, 'Forbidden');
+      }
+      if (outcome === 'bad_request') {
+        throw new HttpError(400, 'Bad Request');
+      }
+      throw new HttpError(
+        404,
+        `Artifact "${nameRes.name}" not found for task "${taskId}"`
+      );
+    }
+
+    const taskArtifactsMatch = /^\/api\/tasks\/([^/]+)\/artifacts$/.exec(pathname);
+    if (taskArtifactsMatch && method === 'POST') {
+      const taskId = decodeSegment(taskArtifactsMatch[1]);
+      const queryName = parsedUrl.searchParams.get('name');
+      const rawHeaderName = req.headers['x-artifact-name'];
+      const headerName = Array.isArray(rawHeaderName)
+        ? rawHeaderName[0]
+        : rawHeaderName;
+      const rawName =
+        queryName !== null
+          ? queryName
+          : headerName !== undefined
+            ? headerName.trim()
+            : 'artifact.bin';
+      const nameRes = sanitizeArtifactName(rawName);
+      if (!nameRes.ok) {
+        throw new HttpError(400, nameRes.error);
+      }
+      const task = store.getTask(taskId);
+      if (!task) {
+        throw new HttpError(404, `Task "${taskId}" not found`);
+      }
+      if (!effectiveArtifactsDir) {
+        throw new HttpError(404, 'Artifact store is not configured');
+      }
+      const stored = await storeTaskArtifact(
+        req,
+        effectiveArtifactsDir,
+        taskId,
+        nameRes.name,
+        maxArtifactUploadBytes
+      );
+      sendJson(res, 201, {
+        taskId,
+        name: nameRes.name,
+        bytes: stored.bytes,
+        sha256: stored.sha256,
+        url: `/api/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(nameRes.name)}`
+      });
+      return;
+    }
+
+    if (taskArtifactsMatch && method === 'GET') {
+      const taskId = decodeSegment(taskArtifactsMatch[1]);
+      const task = store.getTask(taskId);
+      if (!task) {
+        throw new HttpError(404, `Task "${taskId}" not found`);
+      }
+      const listed = effectiveArtifactsDir
+        ? await listTaskArtifacts(effectiveArtifactsDir, taskId)
+        : [];
+      sendJson(res, 200, {
+        taskId,
+        artifacts: listed.map((item) => ({
+          name: item.name,
+          bytes: item.bytes,
+          url: `/api/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(item.name)}`
+        }))
+      });
+      return;
     }
 
     const taskLogsLiveMatch = /^\/api\/tasks\/([^/]+)\/logs\/live$/.exec(pathname);
@@ -1733,6 +2109,44 @@ export function createCoordinatorServer(
       return;
     }
 
+    const taskRetryMatch = /^\/api\/tasks\/([^/]+)\/retry$/.exec(pathname);
+    if (taskRetryMatch && method === 'POST') {
+      assertNotSimpleCsrfContentType(req);
+      const taskId = decodeSegment(taskRetryMatch[1]);
+      const retryResult = store.retryTaskWithEvents(taskId);
+      if (!retryResult) {
+        throw new HttpError(404, `Task "${taskId}" not found`);
+      }
+      for (const ev of retryResult.events) {
+        emit(ev);
+      }
+      sendJson(res, 200, {
+        ok: true,
+        task: sanitizeTaskForPublic(retryResult.task),
+        ...(retryResult.job ? { job: retryResult.job } : {})
+      });
+      return;
+    }
+
+    const taskCancelMatch = /^\/api\/tasks\/([^/]+)\/cancel$/.exec(pathname);
+    if (taskCancelMatch && method === 'POST') {
+      assertNotSimpleCsrfContentType(req);
+      const taskId = decodeSegment(taskCancelMatch[1]);
+      const cancelResult = store.cancelTaskWithEvents(taskId);
+      if (!cancelResult) {
+        throw new HttpError(404, `Task "${taskId}" not found`);
+      }
+      for (const ev of cancelResult.events) {
+        emit(ev);
+      }
+      sendJson(res, 200, {
+        ok: true,
+        task: sanitizeTaskForPublic(cancelResult.task),
+        ...(cancelResult.job ? { job: cancelResult.job } : {})
+      });
+      return;
+    }
+
     const taskMatch = /^\/api\/tasks\/([^/]+)\/(complete|fail|checkpoint)$/.exec(pathname);
     if (taskMatch && method === 'POST') {
       const taskId = decodeSegment(taskMatch[1]);
@@ -1764,15 +2178,13 @@ export function createCoordinatorServer(
           );
         }
         const now = Date.now();
-        if (prevWorkerStatus !== 'busy') {
-          const updatedWorker = store.getWorker(ckptRes.value.workerId);
-          if (updatedWorker) {
-            emit({
-              type: 'worker.updated',
-              timestamp: now,
-              data: sanitizeWorkerForPublic(updatedWorker)
-            });
-          }
+        const updatedWorker = store.getWorker(ckptRes.value.workerId);
+        if (updatedWorker && updatedWorker.status !== prevWorkerStatus) {
+          emit({
+            type: 'worker.updated',
+            timestamp: now,
+            data: sanitizeWorkerForPublic(updatedWorker)
+          });
         }
         emit({
           type: 'task.checkpointed',
@@ -1825,34 +2237,19 @@ export function createCoordinatorServer(
         ) {
           throw new HttpError(409, `Unable to complete task "${taskId}" (invalid lease or state)`);
         }
-        const task = store.completeTask(subRes.value);
-        if (!task) {
+        const completed = store.completeTaskWithEvents(subRes.value);
+        if (!completed) {
           throw new HttpError(409, `Unable to complete task "${taskId}" (invalid lease or state)`);
         }
-        const now = Date.now();
-        emit({
-          type: 'task.completed',
-          timestamp: now,
-          data: {
-            taskId: task.id,
-            jobId: task.jobId,
-            workerId: subRes.value.workerId,
-            durationMs: task.durationMs
-          }
+        for (const ev of completed.events) {
+          emit(ev);
+        }
+        const updatedJob = store.getJob(completed.task.jobId);
+        sendJson(res, 200, {
+          ok: true,
+          task: sanitizeTaskForPublic(completed.task),
+          job: updatedJob
         });
-        const updatedWorker = store.getWorker(subRes.value.workerId);
-        if (updatedWorker) {
-          emit({
-            type: 'worker.updated',
-            timestamp: now,
-            data: sanitizeWorkerForPublic(updatedWorker)
-          });
-        }
-        const updatedJob = store.getJob(task.jobId);
-        if (updatedJob) {
-          emit({ type: 'job.updated', timestamp: now, data: updatedJob });
-        }
-        sendJson(res, 200, { ok: true, task: sanitizeTaskForPublic(task), job: updatedJob });
         return;
       }
 
@@ -1878,49 +2275,18 @@ export function createCoordinatorServer(
         ) {
           throw new HttpError(409, `Unable to fail task "${taskId}" (invalid lease or state)`);
         }
-        const task = store.failTask(failRes.value);
-        if (!task) {
+        const failed = store.failTaskWithEvents(failRes.value);
+        if (!failed) {
           throw new HttpError(409, `Unable to fail task "${taskId}" (invalid lease or state)`);
         }
-        const now = Date.now();
-        const requeued = task.status === 'pending';
-        emit({
-          type: 'task.failed',
-          timestamp: now,
-          data: {
-            taskId: task.id,
-            jobId: task.jobId,
-            workerId: failRes.value.workerId,
-            error: failRes.value.error,
-            requeued
-          }
-        });
-        if (requeued) {
-          emit({
-            type: 'task.requeued',
-            timestamp: now,
-            data: {
-              taskId: task.id,
-              jobId: task.jobId,
-              reason: failRes.value.error
-            }
-          });
+        for (const ev of failed.events) {
+          emit(ev);
         }
-        const updatedWorker = store.getWorker(failRes.value.workerId);
-        if (updatedWorker) {
-          emit({
-            type: 'worker.updated',
-            timestamp: now,
-            data: sanitizeWorkerForPublic(updatedWorker)
-          });
-        }
-        const updatedJob = store.getJob(task.jobId);
-        if (updatedJob) {
-          emit({ type: 'job.updated', timestamp: now, data: updatedJob });
-        }
+        const requeued = failed.task.status === 'pending';
+        const updatedJob = store.getJob(failed.task.jobId);
         sendJson(res, 200, {
           ok: true,
-          task: sanitizeTaskForPublic(task),
+          task: sanitizeTaskForPublic(failed.task),
           job: updatedJob,
           requeued
         });
@@ -1939,12 +2305,10 @@ export function createCoordinatorServer(
       if (!jobRes.ok) {
         throw new HttpError(400, jobRes.error);
       }
-      const created = store.createJob(jobRes.value);
-      emit({
-        type: 'job.created',
-        timestamp: Date.now(),
-        data: created.job
-      });
+      const created = store.createJobWithEvents(jobRes.value);
+      for (const ev of created.events) {
+        emit(ev);
+      }
       sendJson(res, 201, {
         job: created.job,
         tasks: created.tasks.map(sanitizeTaskForPublic)
@@ -2462,6 +2826,11 @@ export function createCoordinatorServer(
         }
         return;
       }
+      if (err instanceof UploadPayloadTooLargeError) {
+        res.setHeader('Connection', 'close');
+        sendJson(res, 413, { error: err.message });
+        return;
+      }
       if (err instanceof HttpError) {
         if (err.headers) {
           for (const [name, value] of Object.entries(err.headers)) {
@@ -2477,6 +2846,10 @@ export function createCoordinatorServer(
         const clientMessage =
           err.statusCode === 500 ? 'Internal Server Error' : err.message;
         sendJson(res, err.statusCode, { error: clientMessage });
+        return;
+      }
+      if (err instanceof ValidationError) {
+        sendJson(res, 400, { error: err.message });
         return;
       }
       if (err instanceof NotFoundError) {
