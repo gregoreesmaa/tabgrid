@@ -2147,6 +2147,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
       workerName: deviceName().trim() || undefined,
       tags: parseTagsInput(tagsInput()),
       maxConcurrency: concurrency(),
+      gpuConcurrency: 1,
       useWakeLock: wakeLockEnabled(),
       wakeLock: nodeWakeLock,
       runBenchmarkOnProbe: true,

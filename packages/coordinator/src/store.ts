@@ -3394,7 +3394,8 @@ export class GridStore {
       default_scheduling_json: string | null;
       default_variants_json: string | null;
     },
-    allowGpu: boolean
+    allowGpu: boolean,
+    disallowGpuExclusive = false
   ): {
     score: number;
     executor: ExecutorKind;
@@ -3445,8 +3446,11 @@ export class GridStore {
         if (v.executor === 'webgpu-compute' && !capabilities.webgpu) {
           return false;
         }
+        const vReq = mergeRequirements(taskRequirements, v.requirements);
+        if (disallowGpuExclusive && vReq?.gpuExclusive === true) {
+          return false;
+        }
         if (!allowGpu) {
-          const vReq = mergeRequirements(taskRequirements, v.requirements);
           const vSched = mergeSchedulingHints(
             jobDefaultScheduling,
             mergeSchedulingHints(taskScheduling, v.scheduling)
@@ -3499,6 +3503,9 @@ export class GridStore {
         scheduling: mergedScheduling
       });
       if (!allowGpu && isGpu) {
+        return null;
+      }
+      if (disallowGpuExclusive && selected.expandedRequirements?.gpuExclusive === true) {
         return null;
       }
 
@@ -3555,6 +3562,9 @@ export class GridStore {
       if (!allowGpu && isGpu) {
         return null;
       }
+      if (disallowGpuExclusive && selected.expandedRequirements?.gpuExclusive === true) {
+        return null;
+      }
       return {
         score: selected.score,
         executor: taskMeta.executor,
@@ -3576,6 +3586,9 @@ export class GridStore {
       requirements: taskRequirements
     });
     if (!allowGpu && isGpu) {
+      return null;
+    }
+    if (disallowGpuExclusive && taskRequirements?.gpuExclusive === true) {
       return null;
     }
     const baseScore = scoreCoordinatorWorkerFit(
@@ -3677,13 +3690,15 @@ export class GridStore {
       default_scheduling_json: string | null;
       default_variants_json: string | null;
     },
-    allowGpu: boolean
+    allowGpu: boolean,
+    disallowGpuExclusive = false
   ): ReturnType<GridStore['materializeResolvedCandidate']> | null {
     const meta = this.resolveCandidateMetaForWorker(
       capabilities,
       workerTagsSet,
       task,
-      allowGpu
+      allowGpu,
+      disallowGpuExclusive
     );
     if (!meta) {
       return null;
@@ -3730,6 +3745,49 @@ export class GridStore {
         activeViews.find((v) => v.id === workerId) ??
         this.buildSchedulerWorkerView(workerRow, [], ewmaStats, now);
 
+      let claimingHasGpuExclusive = claimingView.activeTaskIsGpuExclusive === true;
+      let claimingHasActiveGpu = claimingHasGpuExclusive;
+      if (existingLease && opts.allowConcurrent && !claimingHasGpuExclusive) {
+        const activeLeases = this.db
+          .prepare(
+            `SELECT t.executor, t.requirements_json, COALESCE(t.scheduling_json, j.default_scheduling_json) AS scheduling_json
+             FROM tasks t
+             JOIN jobs j ON j.id = t.job_id
+             WHERE t.status = 'leased' AND t.worker_id = ? AND t.lease_expires_at > ?`
+          )
+          .all(workerId, now) as unknown as Array<{
+          executor: ExecutorKind;
+          requirements_json: string | null;
+          scheduling_json: string | null;
+        }>;
+        for (const lt of activeLeases) {
+          const ltReq =
+            lt.requirements_json !== null
+              ? (JSON.parse(lt.requirements_json) as TaskRequirements)
+              : undefined;
+          const ltSched =
+            lt.scheduling_json !== null
+              ? (JSON.parse(lt.scheduling_json) as SchedulingHints)
+              : undefined;
+          if (ltReq?.gpuExclusive === true) {
+            claimingHasGpuExclusive = true;
+            claimingHasActiveGpu = true;
+            break;
+          }
+          if (
+            isCoordinatorGpuTask({
+              executor: lt.executor,
+              requirements: ltReq,
+              scheduling: ltSched
+            })
+          ) {
+            claimingHasActiveGpu = true;
+          }
+        }
+      }
+      const effectiveAllowGpu = allowGpu && !claimingHasGpuExclusive;
+      const disallowGpuExclusive = claimingHasActiveGpu;
+
       let bestRow: TaskRow | undefined;
       let bestResolved:
         | ReturnType<GridStore['resolveCandidateForWorker']>
@@ -3772,7 +3830,8 @@ export class GridStore {
                 default_scheduling_json: preferredJob.default_scheduling_json,
                 default_variants_json: preferredJob.default_variants_json
               },
-              allowGpu
+              effectiveAllowGpu,
+              disallowGpuExclusive
             );
             if (resolved) {
               bestRow = preferred;
@@ -3899,7 +3958,8 @@ export class GridStore {
               capabilities,
               workerTagsSet,
               row,
-              allowGpu
+              effectiveAllowGpu,
+              disallowGpuExclusive
             );
             resolveCache.set(cacheKey, meta);
           }

@@ -2119,4 +2119,148 @@ describe('GridStore', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('enforces gpuExclusive mutual exclusion atomically in claimTask with allowConcurrent', () => {
+    store.registerWorker({
+      id: 'w-gpu-ex',
+      name: 'Mac GPU Browser',
+      capabilities: makeCaps({
+        webgpu: true,
+        shaderF16: true,
+        maxBufferSize: 512 * 1024 * 1024,
+        gpuGflops: 1200,
+        memoryGb: 32
+      })
+    });
+
+    store.createJob({
+      id: 'j-gpu-ex',
+      name: 'Exclusive GPU job',
+      tasks: [
+        {
+          id: 't-gex-1',
+          executor: 'js-module',
+          entrypoint: '/assets/g.mjs',
+          requirements: { webgpu: true, gpuExclusive: true },
+          payload: {}
+        },
+        {
+          id: 't-gex-2',
+          executor: 'js-module',
+          entrypoint: '/assets/g.mjs',
+          requirements: { webgpu: true, gpuExclusive: true },
+          payload: {}
+        },
+        {
+          id: 't-g-shared',
+          executor: 'webgpu-compute',
+          requirements: { webgpu: true },
+          payload: {}
+        }
+      ]
+    });
+
+    // Claim first gpuExclusive task.
+    const l1 = store.claimTask('w-gpu-ex', { allowConcurrent: true });
+    expect(l1?.task.id).toBe('t-gex-1');
+
+    // Second gpuExclusive OR non-exclusive GPU task must be blocked while t-gex-1 is leased.
+    expect(store.claimTask('w-gpu-ex', { allowConcurrent: true })).toBeNull();
+    expect(
+      store.claimTask('w-gpu-ex', { allowConcurrent: true, preferredTaskId: 't-gex-2' })
+    ).toBeNull();
+    expect(
+      store.claimTask('w-gpu-ex', { allowConcurrent: true, preferredTaskId: 't-g-shared' })
+    ).toBeNull();
+
+    // CPU task can still run concurrently alongside an active gpuExclusive task.
+    store.createJob({
+      id: 'j-cpu-alongside',
+      name: 'CPU alongside GPU',
+      tasks: [{ id: 't-cpu-ok', executor: 'builtin-demo', payload: {} }]
+    });
+    const lCpu = store.claimTask('w-gpu-ex', { allowConcurrent: true });
+    expect(lCpu?.task.id).toBe('t-cpu-ok');
+
+    // Completing t-gex-1 unblocks t-gex-2.
+    expect(
+      store.completeTask({
+        workerId: 'w-gpu-ex',
+        leaseToken: l1!.leaseToken,
+        taskId: l1!.task.id,
+        result: { ok: true }
+      })
+    ).not.toBeNull();
+    const l2 = store.claimTask('w-gpu-ex', { allowConcurrent: true });
+    expect(l2?.task.id).toBe('t-gex-2');
+    expect(
+      store.completeTask({
+        workerId: 'w-gpu-ex',
+        leaseToken: l2!.leaseToken,
+        taskId: l2!.task.id,
+        result: { ok: true }
+      })
+    ).not.toBeNull();
+    expect(
+      store.completeTask({
+        workerId: 'w-gpu-ex',
+        leaseToken: lCpu!.leaseToken,
+        taskId: lCpu!.task.id,
+        result: { ok: true }
+      })
+    ).not.toBeNull();
+
+    // Reverse case: active non-exclusive GPU task blocks claiming a gpuExclusive task,
+    // and selects a CPU variant when available.
+    const lShared = store.claimTask('w-gpu-ex', { allowConcurrent: true });
+    expect(lShared?.task.id).toBe('t-g-shared');
+
+    store.createJob({
+      id: 'j-gex-after-shared',
+      name: 'Exclusive after shared',
+      tasks: [
+        {
+          id: 't-gex-blocked',
+          executor: 'js-module',
+          entrypoint: '/assets/g.mjs',
+          requirements: { webgpu: true, gpuExclusive: true },
+          payload: {}
+        }
+      ]
+    });
+    expect(store.claimTask('w-gpu-ex', { allowConcurrent: true })).toBeNull();
+    expect(
+      store.claimTask('w-gpu-ex', { allowConcurrent: true, preferredTaskId: 't-gex-blocked' })
+    ).toBeNull();
+
+    store.createJob({
+      id: 'j-variant-fallback',
+      name: 'Variant CPU fallback',
+      priority: 10,
+      tasks: [
+        {
+          id: 't-var-1',
+          executor: 'js-module',
+          entrypoint: '/assets/v.mjs',
+          payload: {},
+          variants: [
+            {
+              id: 'v-gpu-ex',
+              executor: 'js-module',
+              entrypoint: '/assets/v_gpu.mjs',
+              requirements: { webgpu: true, gpuExclusive: true }
+            },
+            {
+              id: 'v-cpu',
+              executor: 'builtin-demo',
+              requirements: {}
+            }
+          ]
+        }
+      ]
+    });
+    const lVar = store.claimTask('w-gpu-ex', { allowConcurrent: true });
+    expect(lVar?.task.id).toBe('t-var-1');
+    expect(lVar?.task.selectedVariantId).toBe('v-cpu');
+  });
 });

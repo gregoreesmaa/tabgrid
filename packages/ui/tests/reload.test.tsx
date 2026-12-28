@@ -2145,4 +2145,31 @@ describe('localStorage auto-resubscribe persistence across Jetsam/crash reloads'
 
     await store.dispose();
   });
+
+  it('configures browser VolunteerNode with gpuConcurrency: 1 to prevent overlapping WebGPU leases', async () => {
+    installMockEventSource();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    let observedGpuConcurrency: number | undefined;
+    vi.spyOn(VolunteerNode.prototype, 'subscribe').mockImplementation(async function (
+      this: VolunteerNode
+    ) {
+      observedGpuConcurrency = this.getGpuConcurrency();
+      return makeWorker('w-gpu-cap');
+    });
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: { ...SAMPLE_CAPS, platform: 'macos', webgpu: true }
+    });
+    await store.init();
+    await store.subscribe();
+    expect(observedGpuConcurrency).toBe(1);
+    await store.dispose();
+  });
 });
