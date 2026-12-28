@@ -1008,6 +1008,11 @@ export class GridStore {
       return;
     }
     this.closed = true;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // Best-effort WAL truncation on close.
+    }
     this.db.close();
   }
 

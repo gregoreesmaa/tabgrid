@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -2080,6 +2080,40 @@ describe('GridStore', () => {
         }
       } finally {
         legacyStore.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sets PRAGMA journal_size_limit and truncates WAL on close', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tabgrid-wal-'));
+    const dbPath = join(dir, 'wal.db');
+    try {
+      const db = openDatabase(dbPath);
+      try {
+        const limitRow = db.prepare('PRAGMA journal_size_limit').get() as {
+          journal_size_limit: number;
+        };
+        expect(limitRow.journal_size_limit).toBe(67_108_864);
+      } finally {
+        db.close();
+      }
+
+      const walStore = new GridStore(dbPath);
+      try {
+        walStore.createJob({
+          id: 'j-wal-check',
+          name: 'WAL truncate test',
+          tasks: [{ id: 't-wal-1', executor: 'builtin-demo', payload: {} }]
+        });
+      } finally {
+        walStore.close();
+      }
+
+      const walPath = `${dbPath}-wal`;
+      if (existsSync(walPath)) {
+        expect(statSync(walPath).size).toBe(0);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

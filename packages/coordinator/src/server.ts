@@ -2864,6 +2864,26 @@ export function createCoordinatorServer(
     throw new HttpError(404, 'Not Found');
   };
 
+  const isClientAbortError = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    err: unknown
+  ): boolean => {
+    if (res.destroyed) {
+      return true;
+    }
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? (err as NodeJS.ErrnoException).code
+        : undefined;
+    const message = err instanceof Error ? err.message : '';
+    const isAbortErr =
+      message === 'aborted' ||
+      code === 'ECONNRESET' ||
+      code === 'ERR_STREAM_PREMATURE_CLOSE';
+    return isAbortErr && (!req.complete || req.destroyed);
+  };
+
   const requestListener = (req: IncomingMessage, res: ServerResponse): void => {
     void handleRequest(req, res).catch((err: unknown) => {
       if (res.headersSent) {
@@ -2904,6 +2924,12 @@ export function createCoordinatorServer(
       }
       if (err instanceof ConflictError) {
         sendJson(res, 409, { error: err.message });
+        return;
+      }
+      if (isClientAbortError(req, res, err)) {
+        if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
         return;
       }
       const message = err instanceof Error ? err.message : 'Internal Server Error';

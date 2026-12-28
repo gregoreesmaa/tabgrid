@@ -462,6 +462,14 @@ export function openDatabase(dbPath: string = ':memory:'): DatabaseSync {
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA journal_size_limit = 67108864;');
+  if (dbPath !== ':memory:') {
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // Best-effort WAL truncation on startup; never fail database open if busy.
+    }
+  }
   initSchema(db);
   return db;
 }

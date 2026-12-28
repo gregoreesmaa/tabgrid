@@ -12,6 +12,7 @@ import {
   isMacPlatform
 } from '../src/components/TerminalJoinCard';
 import { detectUiWorkerVersion } from '../src/state/gridStore';
+import type { TabgridRuntimeWindow } from '../src/utils/reload_control';
 
 afterEach(() => {
   cleanup();
@@ -554,6 +555,48 @@ describe('Worker version badge & detectUiWorkerVersion', () => {
     expect(detectUiWorkerVersion()).toBe('ui-BI91gxr6');
 
     document.head.innerHTML = '';
+  });
+
+  it('prefers __TABGRID_ACTIVE_SCRIPT_SRC__ and /_ui/ moduleUrl over stale DOM script tags after soft reload', () => {
+    document.head.innerHTML = '';
+    const staleScript = document.createElement('script');
+    staleScript.setAttribute('type', 'module');
+    staleScript.setAttribute('src', '/_ui/index-OldDom11.js');
+    document.head.appendChild(staleScript);
+
+    const runtimeWin = window as TabgridRuntimeWindow;
+    const prevActive = runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__;
+    try {
+      delete runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__;
+      // Non-/_ui/ moduleUrl falls through to the DOM script tag.
+      expect(
+        detectUiWorkerVersion(undefined, 'file:///repo/packages/ui/src/state/gridStore.ts')
+      ).toBe('ui-OldDom11');
+
+      // /_ui/ moduleUrl overrides the stale DOM script tag (first soft reload from older bundle).
+      expect(
+        detectUiWorkerVersion(
+          undefined,
+          'https://telkutaga.home.arpa:8443/_ui/index-MetaHash88.js?_v=123'
+        )
+      ).toBe('ui-MetaHash88');
+
+      // __TABGRID_ACTIVE_SCRIPT_SRC__ takes highest priority over both moduleUrl and DOM script.
+      runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__ = '/_ui/index-NewSoft99.js';
+      expect(
+        detectUiWorkerVersion(
+          undefined,
+          'https://telkutaga.home.arpa:8443/_ui/index-MetaHash88.js?_v=123'
+        )
+      ).toBe('ui-NewSoft99');
+    } finally {
+      if (prevActive === undefined) {
+        delete runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__;
+      } else {
+        runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__ = prevActive;
+      }
+      document.head.innerHTML = '';
+    }
   });
 });
 

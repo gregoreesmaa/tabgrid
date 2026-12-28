@@ -1602,6 +1602,57 @@ describe('zero-navigation soft reload', () => {
     expect(disposeSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('performSoftReload sets __TABGRID_ACTIVE_SCRIPT_SRC__ before importModule and restores it if import throws', async () => {
+    const runtimeWin = window as TabgridRuntimeWindow;
+    const origActive = runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__;
+    try {
+      runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__ = '/_ui/index-Prev1111.js';
+      const fetchOk = () =>
+        new Response(
+          '<html><head><script type="module" src="/_ui/index-Next2222.js"></script></head></html>',
+          { status: 200 }
+        );
+
+      let seenDuringImport: string | undefined;
+      const ok = await performSoftReload({
+        currentHref: 'http://127.0.0.1:8765/',
+        disposeCurrentApp: vi.fn(),
+        fetchImpl: vi.fn(async () => fetchOk()) as unknown as typeof fetch,
+        swapStylesheets: vi.fn(async () => {}),
+        importModule: vi.fn(async () => {
+          seenDuringImport = runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__;
+        })
+      });
+      expect(ok).toBe(true);
+      expect(seenDuringImport).toBe('/_ui/index-Next2222.js');
+      expect(runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__).toBe('/_ui/index-Next2222.js');
+
+      const failOk = await performSoftReload({
+        currentHref: 'http://127.0.0.1:8765/',
+        disposeCurrentApp: vi.fn(),
+        fetchImpl: vi.fn(async () =>
+          new Response(
+            '<html><head><script type="module" src="/_ui/index-Fail3333.js"></script></head></html>',
+            { status: 200 }
+          )
+        ) as unknown as typeof fetch,
+        swapStylesheets: vi.fn(async () => {}),
+        importModule: vi.fn(async () => {
+          expect(runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__).toBe('/_ui/index-Fail3333.js');
+          throw new Error('import boom');
+        })
+      });
+      expect(failOk).toBe(false);
+      expect(runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__).toBe('/_ui/index-Next2222.js');
+    } finally {
+      if (origActive === undefined) {
+        delete runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__;
+      } else {
+        runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__ = origActive;
+      }
+    }
+  });
+
   it('gridStore soft reloads in place without navigateTo, preserves persistent WakeLockManager, and falls back to hard reload on failure', async () => {
     const sse = installMockEventSource();
     const navigateTo = vi.fn();

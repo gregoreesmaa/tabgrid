@@ -2509,4 +2509,45 @@ describe('Coordinator HTTP/SSE server & CLI integration', () => {
       trustedStore.close();
     }
   });
+
+  it('does not log http_5xx diagnostics for client-aborted request bodies', async () => {
+    const abortStore = new GridStore(':memory:');
+    const abortCoord = createCoordinatorServer({
+      store: abortStore,
+      reaperIntervalMs: 0
+    });
+    const abortUrl = await abortCoord.start(0, '127.0.0.1');
+    const netMod = await import('node:net');
+
+    try {
+      const parsed = new URL(abortUrl);
+      await new Promise<void>((resolve, reject) => {
+        const socket = netMod.connect(Number(parsed.port), parsed.hostname, () => {
+          socket.write(
+            'POST /api/jobs HTTP/1.1\r\n' +
+              `Host: ${parsed.host}\r\n` +
+              'Content-Type: application/json\r\n' +
+              'Content-Length: 4096\r\n' +
+              'Connection: close\r\n\r\n' +
+              '{"name":"trunc'
+          );
+          setTimeout(() => {
+            socket.destroy();
+            resolve();
+          }, 20);
+        });
+        socket.on('error', reject);
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 120));
+
+      expect(abortStore.listDiagnostics({ category: 'http_5xx' })).toHaveLength(0);
+
+      const healthRes = await fetch(`${abortUrl}/api/health`);
+      expect(healthRes.status).toBe(200);
+    } finally {
+      await abortCoord.stop();
+      abortStore.close();
+    }
+  });
 });

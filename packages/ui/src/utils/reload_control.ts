@@ -16,6 +16,7 @@ export interface TabgridRuntimeWindow extends Window {
   __TABGRID_APP_DISPOSE__?: () => void;
   __TABGRID_PERSISTENT_WAKELOCK__?: unknown;
   __TABGRID_SOFT_RELOAD_ACTIVE__?: boolean;
+  __TABGRID_ACTIVE_SCRIPT_SRC__?: string;
 }
 
 export interface ParsedBundleAssets {
@@ -537,10 +538,28 @@ export async function performSoftReload(opts: SoftReloadOptions): Promise<boolea
 
     opts.disposeCurrentApp();
 
+    const runtimeWin =
+      typeof window !== 'undefined' ? (window as TabgridRuntimeWindow) : null;
+    const prevActiveScriptSrc = runtimeWin?.__TABGRID_ACTIVE_SCRIPT_SRC__;
+    if (runtimeWin) {
+      runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__ = scriptSrc;
+    }
+
     const importModule =
       opts.importModule ??
       ((url: string) => import(/* @vite-ignore */ url) as Promise<unknown>);
-    await importModule(buildModuleImportUrl(scriptSrc));
+    try {
+      await importModule(buildModuleImportUrl(scriptSrc));
+    } catch (importErr) {
+      if (runtimeWin) {
+        if (prevActiveScriptSrc === undefined) {
+          delete runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__;
+        } else {
+          runtimeWin.__TABGRID_ACTIVE_SCRIPT_SRC__ = prevActiveScriptSrc;
+        }
+      }
+      throw importErr;
+    }
     return true;
   } catch {
     return false;

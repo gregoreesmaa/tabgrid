@@ -478,7 +478,37 @@ function extractBundleHashFromScriptSrc(src: string | null | undefined): string 
  * (e.g. `/_ui/index-BI91gxr6.js` -> `ui-BI91gxr6`), falling back to
  * `meta[name="tabgrid-build-version"]`, `coordinatorBuildVersion`, or `'ui-dev'`.
  */
-export function detectUiWorkerVersion(coordinatorBuildVersion?: string): string {
+export function detectUiWorkerVersion(
+  coordinatorBuildVersion?: string,
+  moduleUrl?: string
+): string {
+  try {
+    const activeSrc = getRuntimeWindow()?.__TABGRID_ACTIVE_SCRIPT_SRC__;
+    const activeHash = extractBundleHashFromScriptSrc(activeSrc);
+    if (activeHash) {
+      return activeHash;
+    }
+  } catch {
+    // Ignore runtime window access errors in non-browser environments.
+  }
+
+  try {
+    const currentModuleUrl =
+      typeof moduleUrl === 'string'
+        ? moduleUrl
+        : typeof import.meta !== 'undefined' && typeof import.meta.url === 'string'
+          ? import.meta.url
+          : null;
+    if (currentModuleUrl && currentModuleUrl.includes('/_ui/')) {
+      const moduleHash = extractBundleHashFromScriptSrc(currentModuleUrl);
+      if (moduleHash) {
+        return moduleHash;
+      }
+    }
+  } catch {
+    // Ignore import.meta access errors in restricted environments.
+  }
+
   try {
     if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
       const uiScript = document.querySelector('script[type="module"][src*="/_ui/"]');
