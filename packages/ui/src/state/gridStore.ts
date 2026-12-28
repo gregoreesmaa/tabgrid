@@ -520,6 +520,7 @@ export interface GridStoreOptions {
   autoInit?: boolean;
   navigateTo?: (url: string) => void;
   softReload?: () => Promise<boolean>;
+  hardReload?: () => void | Promise<void>;
   reloadDrainTimeoutMs?: number;
 }
 
@@ -1396,6 +1397,21 @@ export function createGridStore(options: GridStoreOptions = {}) {
       }
     });
 
+  const hardReload =
+    options.hardReload !== undefined
+      ? () => options.hardReload!()
+      : (currentHref: string) => {
+          if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+            try {
+              window.location.reload();
+              return;
+            } catch {
+              // Fall back to cache-busted navigation if location.reload throws.
+            }
+          }
+          navigateTo(buildCacheBustedUrl(currentHref));
+        };
+
   function unsubscribeNodeInstance(target: ExtendedVolunteerNode) {
     const unsub = nodeUnsubscribes.get(target);
     if (unsub) {
@@ -1731,7 +1747,11 @@ export function createGridStore(options: GridStoreOptions = {}) {
 
   async function triggerGracefulReload(
     reason?: string,
-    opts?: { forceAutoResubscribe?: boolean }
+    opts?: {
+      forceAutoResubscribe?: boolean;
+      mode?: 'soft' | 'hard';
+      whenIdle?: boolean;
+    }
   ): Promise<void> {
     if (isReloading || disposed) {
       return;
@@ -1740,6 +1760,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     stopHealthPollTimer();
     stopSubscribeStuckTimer();
 
+    const isHardMode = opts?.mode === 'hard';
     const isUserDraining = drainingNode !== null && node === null;
     const targetNode = node ?? drainingNode;
     const status = nodeStatus();
@@ -1751,8 +1772,9 @@ export function createGridStore(options: GridStoreOptions = {}) {
         (Boolean(node) && nodeState !== 'idle' && nodeState !== 'error'));
 
     const shouldTrySoftReload =
-      typeof options.softReload === 'function' ||
-      (!options.navigateTo && typeof getAppDispose() === 'function');
+      !isHardMode &&
+      (typeof options.softReload === 'function' ||
+        (!options.navigateTo && typeof getAppDispose() === 'function'));
     const preserveWakeLockForReload = shouldTrySoftReload && wasSubscribed;
     if (preserveWakeLockForReload) {
       preservingWakeLockForSoftReload = true;
@@ -1770,21 +1792,31 @@ export function createGridStore(options: GridStoreOptions = {}) {
     pushActivity(
       'info',
       'coordinator',
-      reason ? `Reloading for update (${reason})...` : 'Reloading for updated build...'
+      isHardMode
+        ? reason
+          ? `Hard reloading tab (${reason})...`
+          : 'Hard reloading tab...'
+        : reason
+          ? `Reloading for update (${reason})...`
+          : 'Reloading for updated build...'
     );
 
     if ((wasSubscribed || isUserDraining) && targetNode) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          targetNode.drainAndStop().catch(() => {}),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, reloadDrainTimeoutMs);
-          })
-        ]);
-      } finally {
-        if (timer !== undefined) {
-          clearTimeout(timer);
+      if (opts?.whenIdle) {
+        await targetNode.drainAndStop().catch(() => {});
+      } else {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            targetNode.drainAndStop().catch(() => {}),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, reloadDrainTimeoutMs);
+            })
+          ]);
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
         }
       }
     }
@@ -1801,6 +1833,11 @@ export function createGridStore(options: GridStoreOptions = {}) {
       typeof window !== 'undefined' && window.location?.href
         ? window.location.href
         : `${coordinatorUrl()}/`;
+
+    if (isHardMode) {
+      await Promise.resolve(hardReload(currentHref)).catch(() => {});
+      return;
+    }
 
     if (shouldTrySoftReload) {
       const softReloadFn =
@@ -1877,7 +1914,10 @@ export function createGridStore(options: GridStoreOptions = {}) {
       handleSnapshotSuccess(event.data);
     } else if (event.type === 'worker.reload') {
       if (shouldHandleReloadEvent(event.data.workerId, workerId())) {
-        void triggerGracefulReload(event.data.reason);
+        void triggerGracefulReload(event.data.reason, {
+          mode: event.data.mode,
+          whenIdle: event.data.whenIdle
+        });
       }
     } else {
       pendingSseEvents.push(event);

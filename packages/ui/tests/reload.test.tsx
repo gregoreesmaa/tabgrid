@@ -1774,4 +1774,157 @@ describe('zero-navigation soft reload', () => {
       });
     }
   });
+
+  it('worker.reload with mode: "hard" invokes window.location.reload() (never performSoftReload) while mode: "soft" invokes softReload', async () => {
+    const sse = installMockEventSource();
+    const disposeAppSpy = vi.fn();
+    const win = window as TabgridRuntimeWindow;
+    win.__TABGRID_APP_DISPOSE__ = disposeAppSpy;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const origLocation = window.location;
+    const reloadSpy = vi.fn();
+    const replaceSpy = vi.fn();
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...origLocation,
+        href: origLocation.href,
+        origin: origLocation.origin,
+        pathname: origLocation.pathname,
+        search: origLocation.search,
+        hash: origLocation.hash,
+        reload: reloadSpy,
+        replace: replaceSpy
+      }
+    });
+
+    let softStore: ReturnType<typeof createGridStore> | undefined;
+    let hardStore: ReturnType<typeof createGridStore> | undefined;
+    try {
+      // 1) mode: 'soft' uses softReload and does NOT call window.location.reload().
+      const softReload = vi.fn(async () => true);
+      softStore = createGridStore({
+        initialCoordinatorUrl: 'http://127.0.0.1:8765',
+        initialCapabilities: SAMPLE_CAPS,
+        softReload
+      });
+      await softStore.init();
+      await flushAsync();
+
+      sse.emit({
+        type: 'worker.reload',
+        timestamp: Date.now(),
+        data: { reason: 'soft-update', mode: 'soft' }
+      });
+      await flushAsync();
+
+      expect(softReload).toHaveBeenCalledTimes(1);
+      expect(reloadSpy).not.toHaveBeenCalled();
+      expect(replaceSpy).not.toHaveBeenCalled();
+      await softStore.dispose();
+
+      // 2) mode: 'hard' bypasses performSoftReload / __TABGRID_APP_DISPOSE__ and calls window.location.reload().
+      const hardSoftReloadSpy = vi.fn(async () => true);
+      hardStore = createGridStore({
+        initialCoordinatorUrl: 'http://127.0.0.1:8765',
+        initialCapabilities: SAMPLE_CAPS,
+        softReload: hardSoftReloadSpy
+      });
+      await hardStore.init();
+      await flushAsync();
+
+      sse.emit({
+        type: 'worker.reload',
+        timestamp: Date.now(),
+        data: { reason: 'wasm-memory-reset', mode: 'hard' }
+      });
+      await flushAsync();
+
+      expect(hardSoftReloadSpy).not.toHaveBeenCalled();
+      expect(disposeAppSpy).not.toHaveBeenCalled();
+      expect(
+        (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.some(([u]) =>
+          String(u).startsWith('/?_v=')
+        )
+      ).toBe(false);
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+      expect(replaceSpy).not.toHaveBeenCalled();
+      expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBeNull();
+    } finally {
+      await softStore?.dispose();
+      await hardStore?.dispose();
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: origLocation
+      });
+    }
+  });
+
+  it('worker.reload with mode: "hard" and whenIdle: true waits for in-flight task completion before invoking hardReload', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const sse = installMockEventSource();
+    const hardReload = vi.fn();
+    const softReload = vi.fn(async () => true);
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    let resolveDrain!: () => void;
+    const drainPromise = new Promise<void>((resolve) => {
+      resolveDrain = resolve;
+    });
+    vi.spyOn(VolunteerNode.prototype, 'subscribe').mockResolvedValue(makeWorker('w-busy'));
+    const drainSpy = vi
+      .spyOn(VolunteerNode.prototype, 'drainAndStop')
+      .mockReturnValue(drainPromise);
+    vi.spyOn(VolunteerNode.prototype, 'getState').mockReturnValue('running');
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS,
+      softReload,
+      hardReload,
+      reloadDrainTimeoutMs: 100
+    });
+
+    await store.init();
+    await flushAsync();
+    await store.subscribe();
+
+    sse.emit({
+      type: 'worker.reload',
+      timestamp: Date.now(),
+      data: { workerId: 'w-busy', reason: 'reset-wasm-when-idle', mode: 'hard', whenIdle: true }
+    });
+    await flushAsync();
+
+    // Even well past reloadDrainTimeoutMs (100ms), whenIdle waits for drainAndStop() to finish.
+    await vi.advanceTimersByTimeAsync(500);
+    await flushAsync();
+    expect(drainSpy).toHaveBeenCalledTimes(1);
+    expect(hardReload).not.toHaveBeenCalled();
+    expect(softReload).not.toHaveBeenCalled();
+
+    // Once the in-flight task finishes and drainAndStop resolves, hardReload triggers.
+    resolveDrain();
+    await flushAsync();
+
+    expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBe('1');
+    expect(hardReload).toHaveBeenCalledTimes(1);
+    expect(softReload).not.toHaveBeenCalled();
+
+    await store.dispose();
+  });
 });
