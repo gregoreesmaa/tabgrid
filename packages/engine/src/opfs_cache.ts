@@ -356,7 +356,7 @@ export class OpfsAssetCache {
   private readonly directoryName: string;
   private readonly fetchImpl: typeof fetch;
   private readonly baseUrl?: string;
-  private readonly maxMemoryBytes: number;
+  private maxMemoryBytes: number;
   private readonly maxAssetBytes: number;
   private readonly opfsMaxBytes: number;
   private readonly memory = new Map<string, ArrayBuffer>();
@@ -585,6 +585,31 @@ export class OpfsAssetCache {
       this.memoryTouchSeq.delete(key);
       this.memoryBytes -= existing.byteLength;
     }
+  }
+
+  getMaxMemoryBytes(): number {
+    return this.maxMemoryBytes;
+  }
+
+  setMaxMemoryBytes(limitBytes: number): void {
+    const nextLimit =
+      typeof limitBytes === 'number' && Number.isFinite(limitBytes) && limitBytes >= 0
+        ? Math.floor(limitBytes)
+        : 0;
+    this.maxMemoryBytes = nextLimit;
+    while (this.memoryBytes > nextLimit && this.memory.size > 0) {
+      const oldestKey = this.memory.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.deleteMemory(oldestKey);
+    }
+  }
+
+  clearMemoryCache(): void {
+    this.memory.clear();
+    this.memoryTouchSeq.clear();
+    this.memoryBytes = 0;
   }
 
   private async getOpfsDirectory(): Promise<DirectoryHandleLike | null> {

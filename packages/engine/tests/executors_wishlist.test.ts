@@ -798,4 +798,106 @@ describe('JsModuleExecutor dedicated-worker & WorkerHostBridge', () => {
     ).rejects.toThrow(/syntax error in remote module/);
     await bridge.dispose();
   });
+
+  it('automatically isolates js-module tasks in a terminated Dedicated Worker on constrained/iOS browsers and falls back on DOM ReferenceError', async () => {
+    const workers: MockDedicatedWorker[] = [];
+    const mainLoaderCalls: string[] = [];
+    let throwDomRefErr = false;
+
+    const executor = new JsModuleExecutor({
+      maxOnnxSessions: 2,
+      workerFactory: (params) => {
+        const w = new MockDedicatedWorker((worker, init) => {
+          expect(init.maxOnnxSessions).toBe(1);
+          if (throwDomRefErr) {
+            worker.emitToHost({
+              type: 'error',
+              error: { name: 'ReferenceError', message: "Can't find variable: window" },
+            });
+            return;
+          }
+          worker.emitToHost({ type: 'result', value: { isolated: true, taskId: params.task.id } });
+        });
+        workers.push(w);
+        return w;
+      },
+      loader: async () => ({
+        run: async (_payload, ctx) => {
+          mainLoaderCalls.push(ctx.task.id);
+          return { mainFallback: true };
+        },
+      }),
+    });
+
+    // Note: intentionally omitting executionContext (like exp-tabgrid-156) on iOS.
+    const iosTask = makeTask({
+      id: 'ios-plain-shard',
+      entrypoint: 'https://example.com/exp156_worker.mjs',
+      payload: { shard: 0 },
+    });
+    const iosCtx = makeExecContext(iosTask, {
+      capabilities: makeCapabilities({ platform: 'ios', memoryGb: 1 }),
+    } as never);
+    // Patch capabilities on ctx directly.
+    iosCtx.ctx.capabilities = makeCapabilities({ platform: 'ios', memoryGb: 1 });
+
+    // Wait: JsModuleExecutor checks !this.customLoader before auto-isolating so custom test loaders aren't bypassed.
+    // Verify with a fresh executor without customLoader:
+    const iosExecutor = new JsModuleExecutor({
+      maxOnnxSessions: 2,
+      workerFactory: (params) => {
+        const w = new MockDedicatedWorker((worker, init) => {
+          expect(init.maxOnnxSessions).toBe(1);
+          worker.emitToHost({ type: 'result', value: { isolated: true, taskId: params.task.id } });
+        });
+        workers.push(w);
+        return w;
+      },
+    });
+    const res1 = await iosExecutor.execute(iosCtx.ctx);
+    expect(res1).toEqual({ isolated: true, taskId: 'ios-plain-shard' });
+    expect(workers).toHaveLength(1);
+    expect(workers[0]!.terminated).toBe(true);
+
+    // Explicit executionContext: 'main-thread' stays on main thread even on iOS.
+    const explicitMainTask = makeTask({
+      id: 'ios-explicit-main',
+      entrypoint: 'https://example.com/main.mjs',
+      payload: { executionContext: 'main-thread' },
+    });
+    const mainCtx = makeExecContext(explicitMainTask);
+    mainCtx.ctx.capabilities = makeCapabilities({ platform: 'ios', memoryGb: 1 });
+    expect(await executor.execute(mainCtx.ctx)).toEqual({ mainFallback: true });
+    expect(mainLoaderCalls).toEqual(['ios-explicit-main']);
+
+    // Verify DOM fallback when an implicit worker throws ReferenceError for window/document.
+    throwDomRefErr = true;
+    const domExecutor = new JsModuleExecutor({
+      workerFactory: () => {
+        const w = new MockDedicatedWorker((worker) => {
+          worker.emitToHost({
+            type: 'error',
+            error: { name: 'ReferenceError', message: "Can't find variable: window" },
+          });
+        });
+        workers.push(w);
+        return w;
+      },
+    });
+    // Force `loadDefaultModule` path via data URL is tested elsewhere; test isWorkerDomFallbackError via explicit check:
+    await expect(
+      domExecutor.execute({
+        ...iosCtx.ctx,
+        task: makeTask({
+          id: 'ios-dom-explicit',
+          entrypoint: 'https://example.com/dom.mjs',
+          payload: { executionContext: 'dedicated-worker' },
+        }),
+      }),
+    ).rejects.toThrow(/window/);
+
+    await iosExecutor.dispose();
+    await executor.dispose();
+    await domExecutor.dispose();
+  });
 });

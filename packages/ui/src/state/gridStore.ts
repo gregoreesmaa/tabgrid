@@ -44,8 +44,10 @@ import {
 import {
   buildCacheBustedUrl,
   consumeAutoResubscribeFlag,
+  getPersistedSubscribed,
   markReloadPending,
   performSoftReload,
+  setPersistedSubscribed,
   shouldHandleReloadEvent,
   stripCacheBustParam,
   type TabgridRuntimeWindow
@@ -1269,6 +1271,10 @@ export function createGridStore(options: GridStoreOptions = {}) {
   let shouldAutoResubscribe = false;
   let autoResubscribeDone = false;
   let autoResubscribeCancelled = false;
+  let explicitlyStopped = false;
+  let autoResubscribeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoResubscribeRetryAttempt = 0;
+  let cleanupLifecycleListeners: (() => void) | null = null;
   let switchingCoordinator = false;
   let switchSeq = 0;
   let initialProbePromise: Promise<void> | null = null;
@@ -1277,6 +1283,44 @@ export function createGridStore(options: GridStoreOptions = {}) {
   let subscribeStuckTimer: ReturnType<typeof setTimeout> | null = null;
   let subscribeStuckReported = false;
   const reloadDrainTimeoutMs = options.reloadDrainTimeoutMs ?? DEFAULT_RELOAD_DRAIN_TIMEOUT_MS;
+
+  function clearAutoResubscribeRetryTimer(): void {
+    if (autoResubscribeRetryTimer !== null) {
+      clearTimeout(autoResubscribeRetryTimer);
+      autoResubscribeRetryTimer = null;
+    }
+  }
+
+  function scheduleAutoResubscribeRetry(): void {
+    if (
+      disposed ||
+      explicitlyStopped ||
+      switchingCoordinator ||
+      !getPersistedSubscribed() ||
+      autoResubscribeRetryTimer !== null
+    ) {
+      return;
+    }
+    const delaysMs = [3_000, 6_000, 12_000, 15_000];
+    const delay =
+      delaysMs[Math.min(autoResubscribeRetryAttempt, delaysMs.length - 1)]!;
+    autoResubscribeRetryAttempt += 1;
+    autoResubscribeRetryTimer = setTimeout(() => {
+      autoResubscribeRetryTimer = null;
+      if (
+        disposed ||
+        explicitlyStopped ||
+        switchingCoordinator ||
+        !getPersistedSubscribed()
+      ) {
+        return;
+      }
+      const status = nodeStatus();
+      if (status === 'idle' || status === 'error') {
+        void subscribe({ fromAutoResubscribe: true });
+      }
+    }, delay);
+  }
 
   function stopHealthPollTimer(): void {
     if (healthPollTimer !== null) {
@@ -1768,6 +1812,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     const wasSubscribed =
       !isUserDraining &&
       (Boolean(opts?.forceAutoResubscribe) ||
+        getPersistedSubscribed() ||
         (status !== 'idle' && status !== 'error') ||
         (Boolean(node) && nodeState !== 'idle' && nodeState !== 'error'));
 
@@ -1884,14 +1929,20 @@ export function createGridStore(options: GridStoreOptions = {}) {
       if (shouldAutoResubscribe && !autoResubscribeDone) {
         autoResubscribeDone = true;
         shouldAutoResubscribe = false;
+        const runAutoSubscribe = () => {
+          if (
+            !disposed &&
+            !autoResubscribeCancelled &&
+            !explicitlyStopped &&
+            (nodeStatus() === 'idle' || nodeStatus() === 'error')
+          ) {
+            void subscribe({ fromAutoResubscribe: true });
+          }
+        };
         if (initialProbePromise) {
-          void initialProbePromise.finally(() => {
-            if (!disposed && !autoResubscribeCancelled && nodeStatus() === 'idle') {
-              void subscribe();
-            }
-          });
-        } else if (!disposed && !autoResubscribeCancelled && nodeStatus() === 'idle') {
-          void subscribe();
+          void initialProbePromise.finally(runAutoSubscribe);
+        } else {
+          runAutoSubscribe();
         }
       }
       return;
@@ -2241,7 +2292,54 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
     const sessionAutoResubscribe = consumeAutoResubscribeFlag();
     const memAutoResubscribe = consumeSoftReloadAutoResubscribe();
-    shouldAutoResubscribe = sessionAutoResubscribe || memAutoResubscribe;
+    const persistedSubscribed = getPersistedSubscribed();
+    shouldAutoResubscribe =
+      !autoResubscribeCancelled &&
+      !explicitlyStopped &&
+      (sessionAutoResubscribe || memAutoResubscribe || persistedSubscribed);
+    if (!cleanupLifecycleListeners) {
+      const cleanups: Array<() => void> = [];
+      const handleLifecycleRestore = (isBfcacheRestore: boolean) => {
+        if (disposed || explicitlyStopped || switchingCoordinator || isReloading) {
+          return;
+        }
+        if (isBfcacheRestore && !sseConnected()) {
+          connectClusterFeed();
+        }
+        if (!getPersistedSubscribed()) {
+          return;
+        }
+        const status = nodeStatus();
+        if (status === 'idle' || status === 'error') {
+          void subscribe({ fromAutoResubscribe: true });
+        }
+      };
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        const onPageShow = (event: PageTransitionEvent) => {
+          if (event.persisted) {
+            handleLifecycleRestore(true);
+          }
+        };
+        window.addEventListener('pageshow', onPageShow);
+        cleanups.push(() => window.removeEventListener('pageshow', onPageShow));
+      }
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        const onVisibilityChange = () => {
+          if (document.visibilityState === 'visible') {
+            handleLifecycleRestore(false);
+          }
+        };
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        cleanups.push(() =>
+          document.removeEventListener('visibilitychange', onVisibilityChange)
+        );
+      }
+      cleanupLifecycleListeners = () => {
+        for (const fn of cleanups) {
+          fn();
+        }
+      };
+    }
     if (!cleanupErrorCapture) {
       cleanupErrorCapture = installGlobalErrorCapture(
         () => coordinatorUrl(),
@@ -2268,6 +2366,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
     disposed = true;
     autoResubscribeCancelled = true;
+    clearAutoResubscribeRetryTimer();
     if (!preserveWakeLock) {
       setWakeLockNeedsGesture(false);
     }
@@ -2277,6 +2376,10 @@ export function createGridStore(options: GridStoreOptions = {}) {
     pendingSseEvents = [];
     flushPendingStorageWrites();
     clearAllToastTimers();
+    if (cleanupLifecycleListeners) {
+      cleanupLifecycleListeners();
+      cleanupLifecycleListeners = null;
+    }
     if (cleanupErrorCapture) {
       cleanupErrorCapture();
       cleanupErrorCapture = null;
@@ -2298,11 +2401,14 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
   }
 
-  async function subscribe() {
+  async function subscribe(subscribeOpts?: { fromAutoResubscribe?: boolean }) {
     autoResubscribeCancelled = true;
+    explicitlyStopped = false;
+    clearAutoResubscribeRetryTimer();
     if (switchingCoordinator || disposed) {
       return;
     }
+    setPersistedSubscribed(true);
     setErrorMessage(null);
     const activeNode = ensureNode();
     try {
@@ -2310,6 +2416,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
       if (disposed || activeNode !== node) {
         return;
       }
+      autoResubscribeRetryAttempt = 0;
       const label = worker.name || worker.id;
       setWorkerId(worker.id);
       setWorkers((prev) => upsertById(prev, worker));
@@ -2331,6 +2438,13 @@ export function createGridStore(options: GridStoreOptions = {}) {
         message: msg,
         ...(error instanceof Error && error.stack ? { stack: error.stack } : {})
       });
+      if (
+        subscribeOpts?.fromAutoResubscribe &&
+        getPersistedSubscribed() &&
+        !explicitlyStopped
+      ) {
+        scheduleAutoResubscribeRetry();
+      }
     }
   }
 
@@ -2378,6 +2492,10 @@ export function createGridStore(options: GridStoreOptions = {}) {
 
   async function drain() {
     autoResubscribeCancelled = true;
+    explicitlyStopped = true;
+    clearAutoResubscribeRetryTimer();
+    setPersistedSubscribed(false);
+    consumeAutoResubscribeFlag();
     if (!node) {
       setWakeLockNeedsGesture(false);
       return;
@@ -2420,6 +2538,10 @@ export function createGridStore(options: GridStoreOptions = {}) {
 
   async function stop() {
     autoResubscribeCancelled = true;
+    explicitlyStopped = true;
+    clearAutoResubscribeRetryTimer();
+    setPersistedSubscribed(false);
+    consumeAutoResubscribeFlag();
     setWakeLockNeedsGesture(false);
     await teardownNode(true);
     if (disposed) {

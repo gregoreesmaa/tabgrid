@@ -1,4 +1,5 @@
 export const AUTO_RESUBSCRIBE_KEY = 'tabgrid.autoResubscribe';
+export const SUBSCRIBED_STORAGE_KEY = 'tabgrid.subscribed';
 export const PENDING_RELOAD_FROM_KEY = 'tabgrid.pendingReloadFrom';
 export const LAST_BUILD_VERSION_KEY = 'tabgrid.lastBuildVersion';
 
@@ -41,6 +42,57 @@ function resolveSessionStorage(storage?: Storage): Storage | null {
       : null;
   } catch {
     return null;
+  }
+}
+
+function resolveLocalStorage(storage?: Storage): Storage | null {
+  if (storage) {
+    return storage;
+  }
+  try {
+    return typeof window !== 'undefined' && window.localStorage
+      ? window.localStorage
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read the user's persisted subscription opt-in flag from localStorage.
+ * Cleared only when the user explicitly clicks Drain & Stop or Force Stop.
+ */
+export function getPersistedSubscribed(storage?: Storage): boolean {
+  const target = resolveLocalStorage(storage);
+  if (!target) {
+    return false;
+  }
+  try {
+    return target.getItem(SUBSCRIBED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Persist or clear the user's subscription opt-in flag in localStorage.
+ */
+export function setPersistedSubscribed(
+  subscribed: boolean,
+  storage?: Storage
+): void {
+  const target = resolveLocalStorage(storage);
+  if (!target) {
+    return;
+  }
+  try {
+    if (subscribed) {
+      target.setItem(SUBSCRIBED_STORAGE_KEY, '1');
+    } else {
+      target.removeItem(SUBSCRIBED_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage access errors in private browsing or restricted contexts.
   }
 }
 

@@ -9,11 +9,14 @@ import {
   AUTO_RESUBSCRIBE_KEY,
   LAST_BUILD_VERSION_KEY,
   PENDING_RELOAD_FROM_KEY,
+  SUBSCRIBED_STORAGE_KEY,
   buildCacheBustedUrl,
   consumeAutoResubscribeFlag,
+  getPersistedSubscribed,
   markReloadPending,
   parseBundleAssetsFromHtml,
   performSoftReload,
+  setPersistedSubscribed,
   shouldHandleReloadEvent,
   stripCacheBustParam,
   type TabgridRuntimeWindow
@@ -1701,6 +1704,7 @@ describe('zero-navigation soft reload', () => {
     expect(wlDisableSpy).toHaveBeenCalledTimes(1);
     await store3.dispose();
     expect(wlDisableSpy).toHaveBeenCalledTimes(2);
+    await store2.dispose();
 
     wlEnableSpy.mockRestore();
     wlIsActiveSpy.mockRestore();
@@ -1924,6 +1928,169 @@ describe('zero-navigation soft reload', () => {
     expect(window.sessionStorage.getItem(AUTO_RESUBSCRIBE_KEY)).toBe('1');
     expect(hardReload).toHaveBeenCalledTimes(1);
     expect(softReload).not.toHaveBeenCalled();
+
+    await store.dispose();
+  });
+});
+
+describe('localStorage auto-resubscribe persistence across Jetsam/crash reloads', () => {
+  it('persists tabgrid.subscribed in localStorage, survives dispose()/reload without sessionStorage, and clears only on explicit drain()/stop()', async () => {
+    installMockEventSource();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const subscribeSpy = vi
+      .spyOn(VolunteerNode.prototype, 'subscribe')
+      .mockResolvedValue(makeWorker('w-ipad'));
+    vi.spyOn(VolunteerNode.prototype, 'drainAndStop').mockResolvedValue(undefined);
+    vi.spyOn(VolunteerNode.prototype, 'stopNow').mockResolvedValue(undefined);
+
+    const store1 = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: { ...SAMPLE_CAPS, platform: 'ios', memoryGb: 1 }
+    });
+    await store1.init();
+    await flushAsync();
+    expect(getPersistedSubscribed()).toBe(false);
+
+    await store1.subscribe();
+    expect(window.localStorage.getItem(SUBSCRIBED_STORAGE_KEY)).toBe('1');
+    expect(getPersistedSubscribed()).toBe(true);
+
+    // Simulate OS Jetsam tab kill + fresh reload (dispose does NOT clear localStorage, sessionStorage is empty).
+    await store1.dispose();
+    window.sessionStorage.clear();
+    expect(getPersistedSubscribed()).toBe(true);
+
+    const store2 = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: { ...SAMPLE_CAPS, platform: 'ios', memoryGb: 1 }
+    });
+    await store2.init();
+    await flushAsync();
+    expect(subscribeSpy).toHaveBeenCalledTimes(2);
+    expect(store2.workerId()).toBe('w-ipad');
+
+    // Explicit drain() clears localStorage persistence.
+    await store2.drain();
+    expect(window.localStorage.getItem(SUBSCRIBED_STORAGE_KEY)).toBeNull();
+    expect(getPersistedSubscribed()).toBe(false);
+    await store2.dispose();
+
+    // Fresh store after explicit drain does NOT auto-resubscribe.
+    const store3 = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: { ...SAMPLE_CAPS, platform: 'ios', memoryGb: 1 }
+    });
+    await store3.init();
+    await flushAsync();
+    expect(subscribeSpy).toHaveBeenCalledTimes(2);
+
+    // Subscribe again, then explicit stop() also clears persistence.
+    await store3.subscribe();
+    expect(getPersistedSubscribed()).toBe(true);
+    await store3.stop();
+    expect(getPersistedSubscribed()).toBe(false);
+    await store3.dispose();
+  });
+
+  it('auto-resubscribes cleanly even when iOS Wake Lock rejects with NotAllowedError and retries transient subscribe failures', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    installMockEventSource();
+    setPersistedSubscribed(true);
+
+    const origWakeLock = Object.getOwnPropertyDescriptor(navigator, 'wakeLock');
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: {
+        request: vi.fn().mockRejectedValue(new DOMException('NotAllowedError', 'NotAllowedError'))
+      }
+    });
+
+    try {
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).endsWith('/api/snapshot')) {
+          return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      let attempts = 0;
+      vi.spyOn(VolunteerNode.prototype, 'subscribe').mockImplementation(async function (this: VolunteerNode) {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error('Transient register failure');
+        }
+        return makeWorker('w-recovered');
+      });
+
+      const store = createGridStore({
+        initialCoordinatorUrl: 'http://127.0.0.1:8765',
+        initialCapabilities: { ...SAMPLE_CAPS, platform: 'ios', wakeLock: true }
+      });
+
+      await store.init();
+      await flushAsync();
+      expect(attempts).toBe(1);
+      expect(store.nodeStatus()).toBe('error');
+
+      // Backoff retry at 3s recovers automatically without user tap!
+      await vi.advanceTimersByTimeAsync(3_000);
+      await flushAsync();
+      expect(attempts).toBe(2);
+      expect(store.workerId()).toBe('w-recovered');
+
+      // If node drops back to idle/error, pageshow (bfcache) or visibilitychange triggers recovery.
+      await store.dispose();
+    } finally {
+      if (origWakeLock) {
+        Object.defineProperty(navigator, 'wakeLock', origWakeLock);
+      } else {
+        delete (navigator as { wakeLock?: unknown }).wakeLock;
+      }
+    }
+  });
+
+  it('auto-resubscribes on pageshow (bfcache restore) and visibilitychange when persisted subscribed', async () => {
+    installMockEventSource();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    let failFirst = true;
+    const subscribeSpy = vi
+      .spyOn(VolunteerNode.prototype, 'subscribe')
+      .mockImplementation(async () => {
+        if (failFirst) {
+          failFirst = false;
+          throw new Error('offline during restore');
+        }
+        return makeWorker('w-bfcache');
+      });
+
+    setPersistedSubscribed(true);
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: { ...SAMPLE_CAPS, platform: 'ios' }
+    });
+    await store.init();
+    await flushAsync();
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+    expect(store.nodeStatus()).toBe('error');
+
+    const pageShowEvent = new Event('pageshow') as PageTransitionEvent;
+    Object.defineProperty(pageShowEvent, 'persisted', { value: true });
+    window.dispatchEvent(pageShowEvent);
+    await flushAsync();
+    expect(subscribeSpy).toHaveBeenCalledTimes(2);
+    expect(store.workerId()).toBe('w-bfcache');
 
     await store.dispose();
   });

@@ -1,3 +1,4 @@
+import { isConstrainedBrowser } from '../capabilities.js';
 import { yieldToPaint } from '../paint_yield.js';
 import type { OnnxSessionCache, OrtRuntimeLike } from './onnx.js';
 import {
@@ -139,10 +140,15 @@ export class JsModuleExecutor implements TaskExecutor {
     await this.workerBridge.dispose();
   }
 
-  private resolveExecutionContext(payload: Record<string, unknown>): JsModuleExecutionContext {
+  private resolveExecutionContext(
+    payload: Record<string, unknown>,
+    ctx: ExecutorContext,
+  ): JsModuleExecutionContext {
     const raw = payload.executionContext;
     if (raw === undefined || raw === null) {
-      return 'main-thread';
+      return isConstrainedBrowser(ctx.capabilities) && !this.customLoader
+        ? 'auto'
+        : 'main-thread';
     }
     if (raw === 'main-thread' || raw === 'dedicated-worker' || raw === 'auto') {
       return raw;
@@ -168,10 +174,20 @@ export class JsModuleExecutor implements TaskExecutor {
           req?.npu === true ||
           payload.useDedicatedWorker === true ||
           payload.ort !== undefined ||
-          payload.onnx !== undefined,
+          payload.onnx !== undefined ||
+          (isConstrainedBrowser(ctx.capabilities) && !this.customLoader),
       );
     }
     return false;
+  }
+
+  private isWorkerDomFallbackError(err: unknown): boolean {
+    if (!(err instanceof Error) || err.name !== 'ReferenceError') {
+      return false;
+    }
+    return /\b(?:window|document|HTMLElement|HTMLCanvasElement|Image|localStorage|sessionStorage)\b/.test(
+      err.message,
+    );
   }
 
   async execute(ctx: ExecutorContext): Promise<unknown> {
@@ -191,7 +207,8 @@ export class JsModuleExecutor implements TaskExecutor {
     });
 
     const payload = ctx.task.payload ?? {};
-    const execMode = this.resolveExecutionContext(payload);
+    const rawExecMode = payload.executionContext;
+    const execMode = this.resolveExecutionContext(payload, ctx);
     if (this.shouldAttemptDedicatedWorker(execMode, ctx)) {
       if (this.ortUrl !== undefined) {
         resolveValidatedModuleUrl(this.ortUrl, {
@@ -213,20 +230,33 @@ export class JsModuleExecutor implements TaskExecutor {
       }
       if (isDedicatedWorkerSupported(this.workerFactory)) {
         ctx.reportProgress(clampProgress(0.1), `Launching dedicated worker for ${resolvedUrl}`);
-        const workerResult = await this.workerBridge.execute({
-          moduleUrl: resolvedUrl,
-          ctx,
-        });
-        throwIfAborted(ctx.signal);
-        ctx.reportProgress(1, 'Module execution completed');
-        return workerResult;
-      }
-
-      const diag = `JsModuleExecutor: executionContext="${execMode}" requested for "${resolvedUrl}" but global Worker is unavailable; falling back to main-thread execution`;
-      ctx.appendLog?.('system', 'warn', diag);
-      this.onDiagnostic?.(diag);
-      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-        console.warn(diag);
+        try {
+          const workerResult = await this.workerBridge.execute({
+            moduleUrl: resolvedUrl,
+            ctx,
+          });
+          throwIfAborted(ctx.signal);
+          ctx.reportProgress(1, 'Module execution completed');
+          return workerResult;
+        } catch (err) {
+          const allowMainFallback =
+            rawExecMode !== 'dedicated-worker' &&
+            !ctx.signal.aborted &&
+            this.isWorkerDomFallbackError(err);
+          if (!allowMainFallback) {
+            throw err;
+          }
+          const diag = `JsModuleExecutor: dedicated worker lacked DOM global (${err instanceof Error ? err.message : String(err)}); retrying on main thread`;
+          ctx.appendLog?.('system', 'warn', diag);
+          this.onDiagnostic?.(diag);
+        }
+      } else {
+        const diag = `JsModuleExecutor: executionContext="${execMode}" requested for "${resolvedUrl}" but global Worker is unavailable; falling back to main-thread execution`;
+        ctx.appendLog?.('system', 'warn', diag);
+        this.onDiagnostic?.(diag);
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn(diag);
+        }
       }
     }
 

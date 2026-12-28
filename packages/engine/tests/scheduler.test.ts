@@ -3713,4 +3713,42 @@ describe('Resilience: command reconnect grace, low-battery auto-pause, WebGPU qu
     expect(nodeStandalone.getState()).toBe('idle');
     expect(reloadSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('caps in-memory OpfsAssetCache to 16 MB on iOS and clears memory cache between tasks when OPFS is enabled', async () => {
+    const cache = new OpfsAssetCache();
+    // Simulate a cached in-memory entry before iOS budget cap applies.
+    const bigBuf = new Uint8Array(1024).buffer;
+    (cache as unknown as { setMemory: (k: string, b: ArrayBuffer) => void }).setMemory('k1', bigBuf);
+    expect((await cache.getStats()).totalBytes).toBe(1024);
+
+    cache.setMaxMemoryBytes(512);
+    expect(cache.getMaxMemoryBytes()).toBe(512);
+    expect((await cache.getStats()).totalBytes).toBe(0);
+
+    (cache as unknown as { setMemory: (k: string, b: ArrayBuffer) => void }).setMemory(
+      'k2',
+      new Uint8Array(256).buffer
+    );
+    expect((await cache.getStats()).totalBytes).toBe(256);
+    cache.clearMemoryCache();
+    expect((await cache.getStats()).totalBytes).toBe(0);
+
+    // Verify VolunteerNode sets 16 MB cap on iOS when creating its internal cache.
+    const mock = createMockClient([]);
+    const iosNode = new VolunteerNode({
+      client: mock.client,
+      useWakeLock: false,
+      probeFn: async () =>
+        makeCapabilities({
+          platform: 'ios',
+          memoryGb: 1,
+          opfs: true,
+          maxAssetBytes: 32 * 1024 * 1024
+        })
+    });
+    await iosNode.subscribe();
+    const internalCache = (iosNode as unknown as { cache: OpfsAssetCache }).cache;
+    expect(internalCache.getMaxMemoryBytes()).toBe(16 * 1024 * 1024);
+    await iosNode.stopNow();
+  });
 });

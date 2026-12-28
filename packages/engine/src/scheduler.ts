@@ -419,6 +419,7 @@ export class VolunteerNode {
   private readonly client: GridClient;
   private readonly registry: ExecutorRegistry;
   private readonly cache: OpfsAssetCache;
+  private readonly explicitCacheProvided: boolean;
   private readonly wakeLock: WakeLockManager;
   private readonly telemetry: TelemetryTracker;
   private readonly gpuExclusiveLock: GpuExclusiveLock;
@@ -556,6 +557,7 @@ export class VolunteerNode {
     const baseUrl =
       typeof this.client.getBaseUrl === 'function' ? this.client.getBaseUrl() : undefined;
     this.registry = opts.registry ?? createDefaultRegistry({ baseUrl });
+    this.explicitCacheProvided = Boolean(opts.cache);
     this.cache = opts.cache ?? new OpfsAssetCache({ baseUrl });
     this.wakeLock = opts.wakeLock ?? new WakeLockManager();
     this.telemetry = opts.telemetry ?? new TelemetryTracker({ now: opts.now });
@@ -1100,6 +1102,7 @@ export class VolunteerNode {
     if (!this.explicitMaxConcurrency && isConstrainedBrowser(nextCaps)) {
       this.maxConcurrency = 1;
     }
+    this.applyConstrainedCacheBudget(nextCaps);
     this.recordActivity(
       'info',
       runBenchmark
@@ -1196,6 +1199,7 @@ export class VolunteerNode {
     if (!this.explicitMaxConcurrency && isConstrainedBrowser(capabilities)) {
       this.maxConcurrency = 1;
     }
+    this.applyConstrainedCacheBudget(capabilities);
 
     const cachedHashes = this.getCachedAssetHashes();
     const registerCapabilities: DeviceCapabilities =
@@ -2030,6 +2034,7 @@ export class VolunteerNode {
       if (!this.explicitMaxConcurrency && isConstrainedBrowser(capabilities)) {
         this.maxConcurrency = 1;
       }
+      this.applyConstrainedCacheBudget(capabilities);
 
       const cachedHashes = this.getCachedAssetHashes();
       const registerCapabilities: DeviceCapabilities =
@@ -2921,6 +2926,15 @@ export class VolunteerNode {
       if (this.activeLanes.get(task.id) === lane) {
         this.activeLanes.delete(task.id);
       }
+      if (
+        this.activeLanes.size === 0 &&
+        this.capabilities &&
+        isConstrainedBrowser(this.capabilities)
+      ) {
+        if (this.capabilities.opfs) {
+          this.cache.clearMemoryCache?.();
+        }
+      }
       this.releaseConsoleCaptureIfIdle();
       this.telemetry.setActiveLanes(this.activeLanes.size);
       if (this.activeLanes.size === 0 && this.state === 'running') {
@@ -3356,6 +3370,17 @@ export class VolunteerNode {
       ...(extra.taskId ? { taskId: extra.taskId } : {})
     });
     this.onActivityCallback?.(entry);
+  }
+
+  private applyConstrainedCacheBudget(capabilities: DeviceCapabilities): void {
+    if (this.explicitCacheProvided || !isConstrainedBrowser(capabilities)) {
+      return;
+    }
+    const maxMemoryBytes =
+      capabilities.platform.trim().toLowerCase() === 'ios'
+        ? 16 * 1024 * 1024
+        : 32 * 1024 * 1024;
+    this.cache.setMaxMemoryBytes?.(maxMemoryBytes);
   }
 
   private getCachedAssetHashes(): string[] | undefined {

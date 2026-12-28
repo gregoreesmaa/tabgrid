@@ -815,6 +815,11 @@ export class WorkerHostBridge {
         };
       }
 
+      const effectiveMaxOnnxSessions =
+        ctx.capabilities.platform.trim().toLowerCase() === 'ios'
+          ? Math.min(this.maxOnnxSessions, 1)
+          : this.maxOnnxSessions;
+
       const initMsg: WorkerBridgeHostMessage = {
         type: 'init',
         moduleUrl: resolvedModuleUrl,
@@ -824,7 +829,7 @@ export class WorkerHostBridge {
         ...(payloadProviders && payloadProviders.length > 0
           ? { ortExecutionProviders: payloadProviders }
           : {}),
-        maxOnnxSessions: this.maxOnnxSessions,
+        maxOnnxSessions: effectiveMaxOnnxSessions,
       };
       worker.postMessage(initMsg);
     });
