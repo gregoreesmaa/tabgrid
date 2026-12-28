@@ -3751,4 +3751,111 @@ describe('Resilience: command reconnect grace, low-battery auto-pause, WebGPU qu
     expect(internalCache.getMaxMemoryBytes()).toBe(16 * 1024 * 1024);
     await iosNode.stopNow();
   });
+
+  it('aborts stalled GridClient.claimTask requests after timeoutMs instead of hanging forever', async () => {
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) {
+          return;
+        }
+        const onAbort = () => {
+          reject(signal.reason ?? new Error('Aborted'));
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+    });
+
+    const client = new GridClient('http://127.0.0.1:8765', {
+      fetchImpl: fetchMock as unknown as typeof fetch
+    });
+
+    const claimPromise = client.claimTask('w-timeout', { timeoutMs: 25 });
+    const assertion = expect(claimPromise).rejects.toThrow(/timed out after 25ms/i);
+    if (vi.isFakeTimers()) {
+      await vi.advanceTimersByTimeAsync(30);
+    }
+    await assertion;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+  });
+
+  it('immediately re-pumps when a GPU lane finishes while an overlapping allowGpu=false claim is still in flight', async () => {
+    const gpu1 = makeTask({
+      id: 't-repump-gpu-1',
+      key: 'gpu-1',
+      executor: 'webgpu-compute',
+      requirements: { webgpu: true, gpuExclusive: true }
+    });
+    const gpu2 = makeTask({
+      id: 't-repump-gpu-2',
+      key: 'gpu-2',
+      executor: 'webgpu-compute',
+      requirements: { webgpu: true, gpuExclusive: true }
+    });
+
+    const gpu1Done = createDeferred<string>();
+    const overlappingClaim = createDeferred<LeaseGrant | null>();
+    const started: string[] = [];
+    let claimCount = 0;
+
+    const mock = createMockClient([]);
+    mock.claimTask.mockImplementation(async (_workerId, opts) => {
+      claimCount += 1;
+      if (claimCount === 1) {
+        return makeLease(gpu1, 'tok-gpu-1');
+      }
+      if (claimCount === 2) {
+        expect(opts?.allowGpu).toBe(false);
+        return overlappingClaim.promise;
+      }
+      if (claimCount === 3) {
+        expect(opts?.allowGpu).not.toBe(false);
+        return makeLease(gpu2, 'tok-gpu-2');
+      }
+      return null;
+    });
+
+    const node = new VolunteerNode({
+      client: mock.client,
+      maxConcurrency: 2,
+      gpuConcurrency: 1,
+      pollMinBackoffMs: 60_000,
+      pollMaxBackoffMs: 60_000,
+      useWakeLock: false,
+      probeFn: async () => makeCapabilities({ webgpu: true, shaderF16: true }),
+      registry: new ExecutorRegistry().register({
+        kind: 'webgpu-compute',
+        execute: async (ctx) => {
+          started.push(ctx.task.id);
+          if (ctx.task.id === 't-repump-gpu-1') {
+            return gpu1Done.promise;
+          }
+          return 'ok-2';
+        }
+      })
+    });
+
+    await node.subscribe();
+    await flushMicrotasks(20);
+    expect(started).toEqual(['t-repump-gpu-1']);
+    expect(claimCount).toBe(2);
+
+    // Finish gpu1 WHILE the overlapping allowGpu=false claim is still in flight.
+    gpu1Done.resolve('ok-1');
+    await flushMicrotasks(20);
+
+    // Now resolve the overlapping claim with null; pumpPending must re-pump immediately
+    // (NOT wait for the 60s poll backoff!).
+    overlappingClaim.resolve(null);
+    await flushMicrotasks(30);
+
+    expect(claimCount).toBeGreaterThanOrEqual(3);
+    expect(started).toEqual(['t-repump-gpu-1', 't-repump-gpu-2']);
+    await node.stopNow();
+  });
 });

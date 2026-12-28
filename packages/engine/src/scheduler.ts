@@ -2951,7 +2951,7 @@ export class VolunteerNode {
         !this.forceStopping
       ) {
         await this.finalizeShutdown(this.connectionState === 'connected');
-      } else if (this.state === 'running' && !this.isClaiming) {
+      } else if (this.state === 'running') {
         this.schedulePump(0);
       }
     }

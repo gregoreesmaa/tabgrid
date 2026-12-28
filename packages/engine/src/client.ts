@@ -49,6 +49,7 @@ export interface ClaimTaskOptions {
   allowConcurrent?: boolean;
   preferredTaskId?: string;
   allowGpu?: boolean;
+  timeoutMs?: number;
 }
 
 export interface HealthPingResponse {
@@ -108,6 +109,40 @@ export const SSE_EVENT_TYPES = [
 const DEFAULT_SSE_RECONNECT_BASE_MS = 500;
 const DEFAULT_SSE_RECONNECT_MAX_MS = 10_000;
 const DEFAULT_HEALTH_TIMEOUT_MS = 5_000;
+const DEFAULT_CLAIM_TIMEOUT_MS = 15_000;
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 15_000;
+const DEFAULT_REGISTER_TIMEOUT_MS = 30_000;
+const DEFAULT_OFFLINE_TIMEOUT_MS = 5_000;
+
+function createTimeoutAbort(timeoutMs: number): {
+  signal: AbortSignal | undefined;
+  cleanup: () => void;
+} {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return { signal: undefined, cleanup: () => {} };
+  }
+  if (typeof AbortController === 'function') {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      try {
+        controller.abort(new Error(`Coordinator request timed out after ${timeoutMs}ms`));
+      } catch {
+        controller.abort();
+      }
+    }, timeoutMs);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+    return {
+      signal: controller.signal,
+      cleanup: () => clearTimeout(timer)
+    };
+  }
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return { signal: AbortSignal.timeout(timeoutMs), cleanup: () => {} };
+  }
+  return { signal: undefined, cleanup: () => {} };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -240,7 +275,12 @@ export class GridClient {
   }
 
   async register(input: RegisterWorkerInput): Promise<WorkerRecord> {
-    return this.requestJson<WorkerRecord>('POST', '/api/workers/register', input);
+    return this.requestJson<WorkerRecord>(
+      'POST',
+      '/api/workers/register',
+      input,
+      DEFAULT_REGISTER_TIMEOUT_MS
+    );
   }
 
   async heartbeat(workerId: string, body: HeartbeatBody = {}): Promise<HeartbeatResponse> {
@@ -278,7 +318,8 @@ export class GridClient {
     const raw = await this.requestJson<unknown>(
       'POST',
       `/api/workers/${encodeURIComponent(workerId)}/heartbeat`,
-      wireBody
+      wireBody,
+      DEFAULT_HEARTBEAT_TIMEOUT_MS
     );
     const rttMs = Math.max(0, Date.now() - t0);
 
@@ -300,7 +341,8 @@ export class GridClient {
     await this.requestJson<void>(
       'POST',
       `/api/workers/${encodeURIComponent(workerId)}/offline`,
-      {}
+      {},
+      DEFAULT_OFFLINE_TIMEOUT_MS
     );
   }
 
@@ -316,38 +358,44 @@ export class GridClient {
       wireBody.allowGpu = opts.allowGpu;
     }
 
-    const res = await this.rawFetch(
-      'POST',
-      `/api/workers/${encodeURIComponent(workerId)}/claim`,
-      wireBody
-    );
+    const { signal, cleanup } = createTimeoutAbort(opts?.timeoutMs ?? DEFAULT_CLAIM_TIMEOUT_MS);
+    try {
+      const res = await this.rawFetch(
+        'POST',
+        `/api/workers/${encodeURIComponent(workerId)}/claim`,
+        wireBody,
+        signal
+      );
 
-    if (res.status === 204) {
-      return null;
+      if (res.status === 204) {
+        return null;
+      }
+
+      const text = await res.text();
+      if (!res.ok) {
+        const body = this.tryParseBody(text);
+        throw new GridClientError(extractErrorMessage(res.status, body), res.status, body);
+      }
+
+      const trimmed = text.trim();
+      if (trimmed.length === 0 || trimmed === 'null') {
+        return null;
+      }
+
+      const parsed = JSON.parse(trimmed) as unknown;
+      const lease = (
+        isRecord(parsed) && 'lease' in parsed ? parsed.lease : parsed
+      ) as LeaseGrant | null;
+
+      if (!lease) {
+        return null;
+      }
+
+      this.leaseTaskIds.set(lease.leaseToken, lease.task.id);
+      return lease;
+    } finally {
+      cleanup();
     }
-
-    const text = await res.text();
-    if (!res.ok) {
-      const body = this.tryParseBody(text);
-      throw new GridClientError(extractErrorMessage(res.status, body), res.status, body);
-    }
-
-    const trimmed = text.trim();
-    if (trimmed.length === 0 || trimmed === 'null') {
-      return null;
-    }
-
-    const parsed = JSON.parse(trimmed) as unknown;
-    const lease = (
-      isRecord(parsed) && 'lease' in parsed ? parsed.lease : parsed
-    ) as LeaseGrant | null;
-
-    if (!lease) {
-      return null;
-    }
-
-    this.leaseTaskIds.set(lease.leaseToken, lease.task.id);
-    return lease;
   }
 
   async saveCheckpoint(
@@ -627,21 +675,32 @@ export class GridClient {
     };
   }
 
-  private async requestJson<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const res = await this.rawFetch(method, path, body);
+  private async requestJson<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    timeoutMs?: number
+  ): Promise<T> {
+    const { signal, cleanup } =
+      timeoutMs !== undefined ? createTimeoutAbort(timeoutMs) : { signal: undefined, cleanup: () => {} };
+    try {
+      const res = await this.rawFetch(method, path, body, signal);
 
-    if (res.status === 204) {
-      return undefined as T;
+      if (res.status === 204) {
+        return undefined as T;
+      }
+
+      const text = await res.text();
+      const parsed = this.tryParseBody(text);
+
+      if (!res.ok) {
+        throw new GridClientError(extractErrorMessage(res.status, parsed), res.status, parsed);
+      }
+
+      return parsed as T;
+    } finally {
+      cleanup();
     }
-
-    const text = await res.text();
-    const parsed = this.tryParseBody(text);
-
-    if (!res.ok) {
-      throw new GridClientError(extractErrorMessage(res.status, parsed), res.status, parsed);
-    }
-
-    return parsed as T;
   }
 
   private async rawFetch(
