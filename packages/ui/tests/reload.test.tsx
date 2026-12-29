@@ -2,7 +2,7 @@
 import '@testing-library/jest-dom/vitest';
 import indexHtml from '../index.html?raw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { VolunteerNode, WakeLockManager } from '@tabgrid/engine';
+import { VolunteerNode, WAKE_LOCK_API_VERSION, WakeLockManager } from '@tabgrid/engine';
 import type { ClusterSnapshot, DeviceCapabilities, GridEvent, WorkerRecord } from '@tabgrid/protocol';
 import { createGridStore } from '../src/state/gridStore';
 import {
@@ -1981,6 +1981,150 @@ describe('zero-navigation soft reload', () => {
     expect(softReload).not.toHaveBeenCalled();
 
     await store.dispose();
+  });
+
+  it('reuses a cross-bundle duck-typed WakeLockManager matching WAKE_LOCK_API_VERSION without calling disable', async () => {
+    installMockEventSource();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const disableSpy = vi.fn(async () => {});
+    const enableSpy = vi.fn(async () => true);
+    const duckTypedV2 = {
+      wakeLockApiVersion: WAKE_LOCK_API_VERSION,
+      enable: enableSpy,
+      disable: disableSpy,
+      isActive: () => true,
+      getNeedsGesture: () => false,
+      getLastNativeError: () => null,
+      getState: () => ({
+        active: true,
+        needsGesture: false,
+        layers: { native: true, video: false, audio: false, webLock: true }
+      }),
+      onStateChange: () => () => {}
+    };
+    const win = window as TabgridRuntimeWindow;
+    win.__TABGRID_PERSISTENT_WAKELOCK__ = duckTypedV2;
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS
+    });
+    expect(store.wakeLockActive()).toBe(true);
+    expect(win.__TABGRID_PERSISTENT_WAKELOCK__).toBe(duckTypedV2);
+    expect(disableSpy).not.toHaveBeenCalled();
+
+    await store.dispose();
+  });
+
+  it('disables and replaces an incompatible legacy v1 persistent WakeLockManager', async () => {
+    installMockEventSource();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const legacyDisable = vi.fn(async () => {});
+    const legacyV1 = {
+      enable: vi.fn(async () => true),
+      disable: legacyDisable,
+      isActive: () => true,
+      getState: () => ({ active: true, needsGesture: false }),
+      onStateChange: () => () => {}
+    };
+    const win = window as TabgridRuntimeWindow;
+    win.__TABGRID_PERSISTENT_WAKELOCK__ = legacyV1;
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: SAMPLE_CAPS
+    });
+    expect(legacyDisable).toHaveBeenCalledTimes(1);
+    expect(win.__TABGRID_PERSISTENT_WAKELOCK__).not.toBe(legacyV1);
+    expect(win.__TABGRID_PERSISTENT_WAKELOCK__).toBeInstanceOf(WakeLockManager);
+
+    await store.dispose();
+  });
+
+  it('retryWakeLockFromGesture forwards fromGesture: true and keeps wakeLockNeedsGesture true when only media fallback is active', async () => {
+    installMockEventSource();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/snapshot')) {
+        return new Response(JSON.stringify(makeSnapshot('0.1.0-v1')), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const enableSpy = vi.fn(async () => true);
+    const duckTypedV2 = {
+      wakeLockApiVersion: WAKE_LOCK_API_VERSION,
+      enable: enableSpy,
+      disable: vi.fn(async () => {}),
+      isActive: () => true,
+      getNeedsGesture: () => true,
+      getLastNativeError: () => 'NotAllowedError: denied',
+      getState: () => ({
+        active: true,
+        needsGesture: true,
+        layers: { native: false, video: true, audio: false, webLock: false }
+      }),
+      onStateChange: () => () => {}
+    };
+    const win = window as TabgridRuntimeWindow;
+    win.__TABGRID_PERSISTENT_WAKELOCK__ = duckTypedV2;
+
+    let emitNodeState: ((state: string, snapshot: unknown) => void) | undefined;
+    vi.spyOn(VolunteerNode.prototype, 'onStateChange').mockImplementation((listener) => {
+      emitNodeState = listener as (state: string, snapshot: unknown) => void;
+      return () => {
+        emitNodeState = undefined;
+      };
+    });
+    const worker = makeWorker('w-gesture');
+    vi.spyOn(VolunteerNode.prototype, 'subscribe').mockImplementation(async () => {
+      emitNodeState?.('running', {
+        state: 'running',
+        worker,
+        capabilities: { ...SAMPLE_CAPS, platform: 'ios', wakeLock: true },
+        wakeLockActive: true,
+        wakeLockNeedsGesture: true,
+        activeTasks: [],
+        telemetry: { completed: 0, failed: 0, avgMs: 0, samples: [] },
+        reconnectAttempts: 0,
+        lastTelemetry: null,
+        lastError: null
+      });
+      return worker;
+    });
+    vi.spyOn(VolunteerNode.prototype, 'getState').mockReturnValue('running');
+
+    const store = createGridStore({
+      initialCoordinatorUrl: 'http://127.0.0.1:8765',
+      initialCapabilities: { ...SAMPLE_CAPS, platform: 'ios', wakeLock: true }
+    });
+    try {
+      await store.init();
+      await flushAsync();
+      await store.subscribe();
+      expect(store.nodeStatus()).toBe('online');
+
+      enableSpy.mockClear();
+      store.retryWakeLockFromGesture();
+      await flushAsync();
+
+      expect(enableSpy).toHaveBeenCalledWith({ fromGesture: true });
+      expect(store.wakeLockActive()).toBe(true);
+      expect(store.wakeLockNeedsGesture()).toBe(true);
+    } finally {
+      await store.dispose();
+    }
   });
 });
 

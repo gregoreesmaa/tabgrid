@@ -1763,16 +1763,22 @@ describe('WakeLockManager', () => {
       })
     };
 
+    let lastSentinelTarget: ReturnType<typeof createMockEventTarget> | null = null;
+    let lastSentinelObj: { released: boolean } | null = null;
     const request = vi.fn(() => {
       if (wakeLockShouldReject) {
         return Promise.reject(new DOMException('NotAllowedError', 'NotAllowedError'));
       }
-      return Promise.resolve({
+      const target = createMockEventTarget();
+      const sentinel = {
         released: false,
         release: vi.fn().mockResolvedValue(undefined),
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn()
-      });
+        addEventListener: target.addEventListener,
+        removeEventListener: target.removeEventListener
+      };
+      lastSentinelTarget = target;
+      lastSentinelObj = sentinel;
+      return Promise.resolve(sentinel);
     });
 
     setMockDocument(doc);
@@ -1837,8 +1843,32 @@ describe('WakeLockManager', () => {
     expect(winTarget.listenerCount('touchend')).toBe(1);
     expect(winTarget.listenerCount('keydown')).toBe(1);
 
-    // Simulate user touchend where native Wake Lock still fails (iOS fallback) but <video>.play() succeeds!
+    // Simulate user touchend where native Wake Lock still fails (iOS) while muted <video>.play() succeeds:
+    // muted video alone does NOT prevent iPadOS auto-lock when navigator.wakeLock is available, so
+    // needsGesture must remain true and gesture listeners must stay armed until native succeeds.
     playShouldReject = false;
+    winTarget.dispatch('touchend');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(wake.isActive).toBe(true);
+    expect(wake.needsGesture).toBe(true);
+    expect(winTarget.listenerCount('click')).toBe(1);
+    expect(winTarget.listenerCount('touchend')).toBe(1);
+    expect(winTarget.listenerCount('keydown')).toBe(1);
+    expect(states[states.length - 1]).toEqual({
+      active: true,
+      needsGesture: true,
+      layers: { native: false, video: true, audio: false, webLock: false }
+    });
+
+    const activeVideo = videos[videos.length - 1]!;
+    expect(activeVideo.paused).toBe(false);
+    expect(activeVideo.removed).toBe(false);
+
+    // Once native wakeLock succeeds on the next user tap, needsGesture clears and listeners detach.
+    wakeLockShouldReject = false;
     winTarget.dispatch('touchend');
     await Promise.resolve();
     await Promise.resolve();
@@ -1852,12 +1882,8 @@ describe('WakeLockManager', () => {
     expect(states[states.length - 1]).toEqual({
       active: true,
       needsGesture: false,
-      layers: { native: false, video: true, audio: false, webLock: false }
+      layers: { native: true, video: true, audio: false, webLock: false }
     });
-
-    const activeVideo = videos[videos.length - 1]!;
-    expect(activeVideo.paused).toBe(false);
-    expect(activeVideo.removed).toBe(false);
 
     // timeupdate seeks back to 0 once currentTime >= 0.7 so iOS AVPlayer stays active.
     activeVideo.currentTime = 0.5;
@@ -1877,10 +1903,13 @@ describe('WakeLockManager', () => {
     });
     expect(() => activeVideo.dispatch('timeupdate')).not.toThrow();
 
-    // Simulate visibilitychange -> visible while native wakeLock succeeds now.
-    wakeLockShouldReject = false;
+    // Simulate visibilitychange -> visible after video pauses and native sentinel releases.
     activeVideo.paused = true;
     activeVideo.dispatch('pause');
+    expect(wake.getState().layers?.video).toBe(false);
+    expect(wake.isActive).toBe(true);
+    lastSentinelObj!.released = true;
+    lastSentinelTarget!.dispatch('release');
     expect(wake.isActive).toBe(false);
     doc.visibilityState = 'visible';
     docTarget.dispatch('visibilitychange');
@@ -2404,8 +2433,33 @@ describe('WakeLockManager', () => {
     expect(mgr.getNeedsGesture()).toBe(true);
     expect(winTarget.listenerCount('click')).toBe(1);
 
-    // Once video succeeds on click, needsGesture clears and gesture listeners detach.
+    // Even when muted video succeeds, navigator.wakeLock is still failing so needsGesture stays true.
     allowVideoPlay = true;
+    winTarget.dispatch('click');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mgr.isActive()).toBe(true);
+    expect(mgr.getNeedsGesture()).toBe(true);
+    expect(mgr.getState().layers).toEqual({
+      native: false,
+      video: true,
+      audio: true,
+      webLock: false
+    });
+    expect(winTarget.listenerCount('click')).toBe(1);
+
+    // Once native wakeLock succeeds on click, needsGesture clears and gesture listeners detach.
+    setMockNavigator({
+      wakeLock: {
+        request: vi.fn().mockResolvedValue({
+          released: false,
+          release: vi.fn().mockResolvedValue(undefined),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn()
+        })
+      }
+    });
     winTarget.dispatch('click');
     await Promise.resolve();
     await Promise.resolve();
@@ -2413,7 +2467,7 @@ describe('WakeLockManager', () => {
     expect(mgr.isActive()).toBe(true);
     expect(mgr.getNeedsGesture()).toBe(false);
     expect(mgr.getState().layers).toEqual({
-      native: false,
+      native: true,
       video: true,
       audio: true,
       webLock: false
@@ -2525,6 +2579,233 @@ describe('WakeLockManager', () => {
       webLock: false
     });
     await mgr2.disable();
+  });
+
+  it('clears needsGesture via muted video on legacy browsers without navigator.wakeLock', async () => {
+    const winTarget = createMockEventTarget();
+    let allowVideoPlay = false;
+    const createVideo = () => {
+      const target = createMockEventTarget();
+      const video = {
+        src: '',
+        muted: false,
+        defaultMuted: false,
+        loop: false,
+        playsInline: false,
+        width: 0,
+        height: 0,
+        currentTime: 0,
+        paused: true,
+        style: { cssText: '' },
+        setAttribute: vi.fn(),
+        play: vi.fn(async () => {
+          if (!allowVideoPlay) {
+            throw new DOMException('NotAllowedError', 'NotAllowedError');
+          }
+          video.paused = false;
+        }),
+        pause: vi.fn(() => {
+          video.paused = true;
+        }),
+        load: vi.fn(),
+        remove: vi.fn(),
+        addEventListener: target.addEventListener,
+        removeEventListener: target.removeEventListener
+      };
+      return video;
+    };
+    setMockNavigator({});
+    setMockDocument({
+      visibilityState: 'visible',
+      body: { appendChild: vi.fn() },
+      createElement: vi.fn(createVideo),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    });
+    setMockWindow({
+      addEventListener: winTarget.addEventListener,
+      removeEventListener: winTarget.removeEventListener
+    });
+
+    const mgr = new WakeLockManager();
+    expect(await mgr.enable()).toBe(false);
+    expect(mgr.getNeedsGesture()).toBe(true);
+    expect(winTarget.listenerCount('click')).toBe(1);
+
+    allowVideoPlay = true;
+    winTarget.dispatch('click');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mgr.isActive()).toBe(true);
+    expect(mgr.getNeedsGesture()).toBe(false);
+    expect(winTarget.listenerCount('click')).toBe(0);
+    await mgr.disable();
+  });
+
+  it('lets a user gesture supersede an in-flight non-gesture acquire and releases the stale sentinel', async () => {
+    const winTarget = createMockEventTarget();
+    let resolveStale!: (sentinel: {
+      released: boolean;
+      release: ReturnType<typeof vi.fn>;
+      addEventListener: ReturnType<typeof vi.fn>;
+      removeEventListener: ReturnType<typeof vi.fn>;
+    }) => void;
+    const staleRelease = vi.fn(async () => {});
+    const freshSentinel = {
+      released: false,
+      release: vi.fn(async () => {}),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    };
+    const request = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStale = resolve;
+          })
+      )
+      .mockResolvedValueOnce(freshSentinel);
+
+    setMockNavigator({ wakeLock: { request } });
+    setMockWindow({
+      addEventListener: winTarget.addEventListener,
+      removeEventListener: winTarget.removeEventListener
+    });
+
+    const mgr = new WakeLockManager();
+    const stalePromise = mgr.enable();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // Gesture call supersedes the hanging non-gesture acquire synchronously.
+    const gesturePromise = mgr.enable({ fromGesture: true });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(await gesturePromise).toBe(true);
+    expect(mgr.isActive()).toBe(true);
+    expect(mgr.getNeedsGesture()).toBe(false);
+
+    // Late resolution of stale non-gesture sentinel must release immediately without clobbering fresh one.
+    resolveStale({
+      released: false,
+      release: staleRelease,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    });
+    expect(await stalePromise).toBe(false);
+    expect(staleRelease).toHaveBeenCalledTimes(1);
+    expect(freshSentinel.release).not.toHaveBeenCalled();
+    expect(mgr.isActive()).toBe(true);
+
+    await mgr.disable();
+    expect(freshSentinel.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-arms needsGesture and capture-phase gesture listeners on sentinel release, tracks lastNativeError, and handles pageshow', async () => {
+    const docTarget = createMockEventTarget();
+    const winTarget = createMockEventTarget();
+    const doc = {
+      visibilityState: 'visible',
+      addEventListener: docTarget.addEventListener,
+      removeEventListener: docTarget.removeEventListener
+    };
+    const winAddSpy = vi.fn(
+      (type: string, listener: () => void, _opts?: AddEventListenerOptions | boolean) => {
+        winTarget.addEventListener(type, listener);
+      }
+    );
+    const winRemoveSpy = vi.fn(
+      (type: string, listener: () => void, _opts?: EventListenerOptions | boolean) => {
+        winTarget.removeEventListener(type, listener);
+      }
+    );
+
+    const makeSentinel = () => {
+      const target = createMockEventTarget();
+      return {
+        released: false,
+        addEventListener: target.addEventListener,
+        removeEventListener: target.removeEventListener,
+        release: vi.fn(async () => {}),
+        dispatch: target.dispatch
+      };
+    };
+    const s1 = makeSentinel();
+    const s2 = makeSentinel();
+    const s3 = makeSentinel();
+    const request = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException('Permission denied', 'NotAllowedError'))
+      .mockResolvedValueOnce(s1)
+      .mockResolvedValueOnce(s2)
+      .mockResolvedValueOnce(s3);
+
+    setMockDocument(doc);
+    setMockWindow({ addEventListener: winAddSpy, removeEventListener: winRemoveSpy });
+    setMockNavigator({ wakeLock: { request } });
+
+    const mgr = new WakeLockManager();
+    expect(mgr.getLastNativeError()).toBeNull();
+    expect(await mgr.enable()).toBe(false);
+    expect(mgr.getNeedsGesture()).toBe(true);
+    expect(mgr.getLastNativeError()).toBe('NotAllowedError: Permission denied');
+    expect(winAddSpy).toHaveBeenCalledWith('click', expect.any(Function), {
+      passive: true,
+      capture: true
+    });
+    expect(winTarget.listenerCount('pageshow')).toBe(1);
+
+    // Tap succeeds -> clears lastNativeError and detaches capture-phase listeners.
+    winTarget.dispatch('touchend');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mgr.isActive()).toBe(true);
+    expect(mgr.getNeedsGesture()).toBe(false);
+    expect(mgr.getLastNativeError()).toBeNull();
+    expect(winRemoveSpy).toHaveBeenCalledWith('click', expect.any(Function), true);
+
+    // Sentinel release re-arms needsGesture & capture listeners without synchronously calling request().
+    s1.released = true;
+    s1.dispatch('release');
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(mgr.isActive()).toBe(false);
+    expect(mgr.getNeedsGesture()).toBe(true);
+    expect(winTarget.listenerCount('click')).toBe(1);
+
+    // visibilitychange -> visible re-acquires s2.
+    docTarget.dispatch('visibilitychange');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(mgr.isActive()).toBe(true);
+    expect(mgr.getNeedsGesture()).toBe(false);
+
+    // Release again, then pageshow (bfcache restore) re-acquires s3.
+    s2.released = true;
+    s2.dispatch('release');
+    expect(mgr.isActive()).toBe(false);
+    winTarget.dispatch('pageshow');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(mgr.isActive()).toBe(true);
+
+    // Sync throw records error string; disable clears it and detaches pageshow.
+    s3.released = true;
+    s3.dispatch('release');
+    request.mockImplementationOnce(() => {
+      throw new Error('sync boom');
+    });
+    await mgr.enable({ fromGesture: true });
+    expect(mgr.getLastNativeError()).toBe('Error: sync boom');
+
+    await mgr.disable();
+    expect(mgr.getLastNativeError()).toBeNull();
+    expect(winTarget.listenerCount('pageshow')).toBe(0);
+    expect(docTarget.listenerCount('visibilitychange')).toBe(0);
   });
 });
 

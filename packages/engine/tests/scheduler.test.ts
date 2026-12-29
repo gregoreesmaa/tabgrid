@@ -2228,6 +2228,67 @@ describe('VolunteerNode', () => {
     expect(node.getWakeLockState()).toEqual({ active: false, needsGesture: false });
   });
 
+  it('calls wakeLock.enable({ fromGesture: true }) synchronously in resume() before getBattery resolves and disables on low battery', async () => {
+    const resumeBatteryDeferred = createDeferred<{
+      batteryLevel: number;
+      batteryCharging: boolean;
+    }>();
+    const getBatteryFn = vi.fn(async () => ({
+      batteryLevel: 0.9,
+      batteryCharging: true
+    }));
+
+    const wakeLock = {
+      active: false,
+      enable: vi.fn(async function (this: { active: boolean }) {
+        this.active = true;
+        return true;
+      }),
+      disable: vi.fn(async function (this: { active: boolean }) {
+        this.active = false;
+      }),
+      isActive: function () {
+        return this.active;
+      }
+    };
+
+    const mock = createMockClient([]);
+    const node = new VolunteerNode({
+      client: mock.client,
+      wakeLock: wakeLock as unknown as never,
+      useWakeLock: true,
+      getBattery: getBatteryFn,
+      probeFn: async () => makeCapabilities({ platform: 'ios' }),
+      registry: new ExecutorRegistry()
+    });
+
+    await node.subscribe();
+    expect(wakeLock.enable).toHaveBeenCalledTimes(1);
+
+    node.pause();
+    expect(node.getState()).toBe('paused');
+    wakeLock.enable.mockClear();
+    wakeLock.disable.mockClear();
+
+    const callsBeforeResume = getBatteryFn.mock.calls.length;
+    getBatteryFn.mockReturnValueOnce(resumeBatteryDeferred.promise);
+    const resumePromise = node.resume();
+    // MUST fire synchronously BEFORE getBattery() resolves to keep Safari user gesture.
+    expect(wakeLock.enable).toHaveBeenCalledTimes(1);
+    expect(wakeLock.enable).toHaveBeenCalledWith({ fromGesture: true });
+
+    resumeBatteryDeferred.resolve({
+      batteryLevel: 0.05,
+      batteryCharging: false
+    });
+    await resumePromise;
+    expect(getBatteryFn).toHaveBeenCalledTimes(callsBeforeResume + 1);
+    expect(node.getState()).toBe('paused');
+    expect(wakeLock.disable).toHaveBeenCalledTimes(1);
+
+    await node.stopNow();
+  });
+
   it('keeps pause() a no-op during draining, rejects subscribe() during draining, and guards reconnecting subscribe()', async () => {
     const taskDeferred = createDeferred<string>();
     const task = makeTask({ id: 't-drain-guard', key: 'drain-guard', timeoutMs: 30_000 });

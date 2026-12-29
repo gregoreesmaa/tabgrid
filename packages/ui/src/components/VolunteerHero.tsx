@@ -1283,6 +1283,9 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     if (!props.wakeLockSupported) {
       return 'Unsupported';
     }
+    if (props.wakeLockNeedsGesture && isSubscribed()) {
+      return 'Tap to keep awake';
+    }
     if (props.wakeLockActive) {
       return 'Active · awake';
     }
@@ -1692,11 +1695,13 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                 <span class="inline-flex min-w-0 items-center gap-2">
                   <span
                     class={`h-2 w-2 shrink-0 rounded-full ${
-                      props.wakeLockActive
-                        ? 'bg-ok'
-                        : props.wakeLockEnabled && props.wakeLockSupported
-                          ? 'bg-accent'
-                          : 'bg-dim'
+                      props.wakeLockNeedsGesture && isSubscribed()
+                        ? 'bg-warn'
+                        : props.wakeLockActive
+                          ? 'bg-ok'
+                          : props.wakeLockEnabled && props.wakeLockSupported
+                            ? 'bg-accent'
+                            : 'bg-dim'
                     }`}
                     aria-hidden="true"
                   />
@@ -1707,9 +1712,11 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                 <span
                   class={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
                     props.wakeLockEnabled && props.wakeLockSupported
-                      ? props.wakeLockActive
-                        ? 'bg-ok'
-                        : 'bg-accent-strong'
+                      ? props.wakeLockNeedsGesture && isSubscribed()
+                        ? 'bg-warn'
+                        : props.wakeLockActive
+                          ? 'bg-ok'
+                          : 'bg-accent-strong'
                       : 'bg-border-strong'
                   }`}
                   aria-hidden="true"

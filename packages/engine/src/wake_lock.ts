@@ -78,8 +78,22 @@ interface DocumentLike {
 interface WindowLike {
   AudioContext?: AudioContextConstructor;
   webkitAudioContext?: AudioContextConstructor;
-  addEventListener?(type: string, listener: () => void, options?: AddEventListenerOptions): void;
-  removeEventListener?(type: string, listener: () => void): void;
+  addEventListener?(
+    type: string,
+    listener: () => void,
+    options?: AddEventListenerOptions | boolean
+  ): void;
+  removeEventListener?(
+    type: string,
+    listener: () => void,
+    options?: EventListenerOptions | boolean
+  ): void;
+}
+
+export const WAKE_LOCK_API_VERSION = 2;
+
+export interface WakeLockEnableOptions {
+  fromGesture?: boolean;
 }
 
 export interface WakeLockLayers {
@@ -172,6 +186,7 @@ function getAudioContextConstructor(): AudioContextConstructor | null {
  * is reported until a screen layer succeeds.
  */
 export class WakeLockManager {
+  readonly wakeLockApiVersion = WAKE_LOCK_API_VERSION;
   private enabled = false;
   private sentinel: WakeLockSentinelLike | null = null;
   private sentinelReleaseListener: (() => void) | null = null;
@@ -188,8 +203,11 @@ export class WakeLockManager {
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private needsGestureFlag = false;
   private acquirePromise: Promise<boolean> | null = null;
+  private acquireInFlightFromGesture = false;
   private acquireEpoch = 0;
+  private lastNativeErrorValue: string | null = null;
   private visibilityListenerAttached = false;
+  private pageShowListenerAttached = false;
   private gestureListenersAttached = false;
   private lastEmittedState = {
     active: false,
@@ -260,6 +278,46 @@ export class WakeLockManager {
     return typeof nav?.locks?.request === 'function';
   }
 
+  private hasNativeWakeLockApi(): boolean {
+    const nav = (globalThis as { navigator?: NavigatorWithWakeLock }).navigator;
+    return typeof nav?.wakeLock?.request === 'function';
+  }
+
+  private hasScreenWakeLock(): boolean {
+    return this.hasNativeWakeLockApi() ? this.hasActiveSentinel() : this.videoActive;
+  }
+
+  private formatError(err: unknown): string {
+    if (err && typeof err === 'object') {
+      const name =
+        typeof (err as { name?: unknown }).name === 'string'
+          ? (err as { name: string }).name.trim()
+          : '';
+      const message =
+        typeof (err as { message?: unknown }).message === 'string'
+          ? (err as { message: string }).message.trim()
+          : '';
+      if (name) {
+        return message ? `${name}: ${message}` : name;
+      }
+      if (message) {
+        return message;
+      }
+    }
+    return String(err);
+  }
+
+  private markNeedsGestureIfScreenUnprotected(): void {
+    if (this.enabled && !this.hasScreenWakeLock()) {
+      this.needsGestureFlag = true;
+      this.attachGestureListeners();
+    }
+  }
+
+  private readonly onPageShow = (): void => {
+    this.onVisibilityChange();
+  };
+
   private readonly onVisibilityChange = (): void => {
     const doc = (globalThis as { document?: DocumentLike }).document;
     if (!this.enabled || doc?.visibilityState !== 'visible') {
@@ -268,18 +326,22 @@ export class WakeLockManager {
     if (this.hasWebLocksApi() && this.webLockRelease === null) {
       this.acquireWebLock();
     }
+    if (!this.hasScreenWakeLock()) {
+      this.markNeedsGestureIfScreenUnprotected();
+      this.emitStateIfChanged();
+    }
     const needsAudio =
       this.audioCtx !== null
         ? this.isAudioNeedsResume() || !this.audioActive
         : !this.audioActive && getAudioContextConstructor() !== null;
     if (!this.hasActiveSentinel() || !this.videoActive || needsAudio) {
-      void this.acquire();
+      void this.acquire(false);
     }
   };
 
   private readonly onUserGesture = (): void => {
     if (this.enabled) {
-      void this.enable();
+      void this.enable({ fromGesture: true });
     }
   };
 
@@ -292,8 +354,7 @@ export class WakeLockManager {
     if (doc?.visibilityState === 'hidden') {
       return;
     }
-    const nav = (globalThis as { navigator?: NavigatorWithWakeLock }).navigator;
-    const nativeSupported = typeof nav?.wakeLock?.request === 'function';
+    const nativeSupported = this.hasNativeWakeLockApi();
     const needsNative = nativeSupported && !this.hasActiveSentinel();
 
     let needsVideo = false;
@@ -320,9 +381,14 @@ export class WakeLockManager {
       this.acquireWebLock();
     }
 
+    if (!this.hasScreenWakeLock()) {
+      this.markNeedsGestureIfScreenUnprotected();
+      this.emitStateIfChanged();
+    }
+
     if (needsNative || needsVideo || needsAudio) {
       this.emitStateIfChanged();
-      void this.acquire();
+      void this.acquire(false);
     }
   }
 
@@ -392,25 +458,37 @@ export class WakeLockManager {
   }
 
   private attachVisibilityListener(): void {
-    if (this.visibilityListenerAttached) {
-      return;
+    if (!this.visibilityListenerAttached) {
+      const doc = (globalThis as { document?: DocumentLike }).document;
+      if (typeof doc?.addEventListener === 'function') {
+        doc.addEventListener('visibilitychange', this.onVisibilityChange);
+        this.visibilityListenerAttached = true;
+      }
     }
-    const doc = (globalThis as { document?: DocumentLike }).document;
-    if (typeof doc?.addEventListener === 'function') {
-      doc.addEventListener('visibilitychange', this.onVisibilityChange);
-      this.visibilityListenerAttached = true;
+    if (!this.pageShowListenerAttached) {
+      const win = (globalThis as { window?: WindowLike }).window;
+      if (typeof win?.addEventListener === 'function') {
+        win.addEventListener('pageshow', this.onPageShow);
+        this.pageShowListenerAttached = true;
+      }
     }
   }
 
   private detachVisibilityListener(): void {
-    if (!this.visibilityListenerAttached) {
-      return;
+    if (this.visibilityListenerAttached) {
+      const doc = (globalThis as { document?: DocumentLike }).document;
+      if (typeof doc?.removeEventListener === 'function') {
+        doc.removeEventListener('visibilitychange', this.onVisibilityChange);
+      }
+      this.visibilityListenerAttached = false;
     }
-    const doc = (globalThis as { document?: DocumentLike }).document;
-    if (typeof doc?.removeEventListener === 'function') {
-      doc.removeEventListener('visibilitychange', this.onVisibilityChange);
+    if (this.pageShowListenerAttached) {
+      const win = (globalThis as { window?: WindowLike }).window;
+      if (typeof win?.removeEventListener === 'function') {
+        win.removeEventListener('pageshow', this.onPageShow);
+      }
+      this.pageShowListenerAttached = false;
     }
-    this.visibilityListenerAttached = false;
   }
 
   private attachGestureListeners(): void {
@@ -422,7 +500,7 @@ export class WakeLockManager {
       return;
     }
     for (const eventName of GESTURE_EVENTS) {
-      win.addEventListener(eventName, this.onUserGesture, { passive: true });
+      win.addEventListener(eventName, this.onUserGesture, { passive: true, capture: true });
     }
     this.gestureListenersAttached = true;
   }
@@ -434,7 +512,7 @@ export class WakeLockManager {
     const win = (globalThis as { window?: WindowLike }).window;
     if (typeof win?.removeEventListener === 'function') {
       for (const eventName of GESTURE_EVENTS) {
-        win.removeEventListener(eventName, this.onUserGesture);
+        win.removeEventListener(eventName, this.onUserGesture, true);
       }
     }
     this.gestureListenersAttached = false;
@@ -665,9 +743,14 @@ export class WakeLockManager {
     }
   }
 
-  private acquire(): Promise<boolean> {
+  private acquire(fromGesture = false): Promise<boolean> {
     if (this.acquirePromise) {
-      return this.acquirePromise;
+      if (!fromGesture || this.acquireInFlightFromGesture) {
+        return this.acquirePromise;
+      }
+      // Supersede an in-flight non-gesture acquire so user activation is used synchronously.
+      this.acquirePromise = null;
+      this.acquireInFlightFromGesture = false;
     }
 
     const nav = (globalThis as { navigator?: NavigatorWithWakeLock }).navigator;
@@ -692,16 +775,21 @@ export class WakeLockManager {
     }
 
     const epoch = ++this.acquireEpoch;
+    this.acquireInFlightFromGesture = fromGesture;
 
     // Layer 1: Start native Wake Lock synchronously before any await to preserve user gesture.
     let nativeAttempted = false;
     let nativePromise: Promise<WakeLockSentinelLike | null> | null = null;
+    let nativeThrewSync = false;
+    let nativeSyncError: unknown = null;
     if (canTryNative) {
       nativeAttempted = true;
       try {
         nativePromise = wakeLock!.request('screen');
-      } catch {
+      } catch (err) {
         nativePromise = null;
+        nativeThrewSync = true;
+        nativeSyncError = err;
       }
     }
 
@@ -845,6 +933,7 @@ export class WakeLockManager {
             if (this.sentinel) {
               this.detachSentinelListener(this.sentinel);
             }
+            this.lastNativeErrorValue = null;
             const acquiredSentinel = sentinel;
             const onRelease = (): void => {
               if (this.sentinel !== acquiredSentinel) {
@@ -852,6 +941,9 @@ export class WakeLockManager {
               }
               this.detachSentinelListener(acquiredSentinel);
               this.sentinel = null;
+              if (this.enabled) {
+                this.markNeedsGestureIfScreenUnprotected();
+              }
               this.emitStateIfChanged();
             };
             this.sentinel = acquiredSentinel;
@@ -862,6 +954,11 @@ export class WakeLockManager {
               this.detachSentinelListener(this.sentinel);
             }
             this.sentinel = null;
+            this.lastNativeErrorValue = nativeThrewSync
+              ? this.formatError(nativeSyncError)
+              : nativeResult.status === 'rejected'
+                ? this.formatError(nativeResult.reason)
+                : 'Screen wake lock unavailable';
           }
         }
 
@@ -880,7 +977,7 @@ export class WakeLockManager {
         }
 
         const active = this.isActive();
-        const screenActive = this.hasActiveSentinel() || this.videoActive;
+        const screenActive = this.hasScreenWakeLock();
         if (screenActive) {
           this.needsGestureFlag = false;
           this.detachGestureListeners();
@@ -894,6 +991,7 @@ export class WakeLockManager {
       } finally {
         if (this.acquireEpoch === epoch) {
           this.acquirePromise = null;
+          this.acquireInFlightFromGesture = false;
         }
       }
     })();
@@ -909,18 +1007,20 @@ export class WakeLockManager {
     };
   }
 
-  enable(): Promise<boolean> {
+  enable(opts?: WakeLockEnableOptions): Promise<boolean> {
     this.enabled = true;
     this.attachVisibilityListener();
     this.startWatchdog();
-    return this.acquire();
+    return this.acquire(Boolean(opts?.fromGesture));
   }
 
   async disable(): Promise<void> {
     this.enabled = false;
     this.acquireEpoch += 1;
     this.acquirePromise = null;
+    this.acquireInFlightFromGesture = false;
     this.needsGestureFlag = false;
+    this.lastNativeErrorValue = null;
     this.stopWatchdog();
     this.detachVisibilityListener();
     this.detachGestureListeners();
@@ -955,6 +1055,10 @@ export class WakeLockManager {
     return this.needsGestureFlag;
   }
 
+  getLastNativeError(): string | null {
+    return this.lastNativeErrorValue;
+  }
+
   getState(): WakeLockState {
     return {
       active: this.isActive(),
@@ -983,6 +1087,10 @@ export class ScreenWakeLock {
     return this.manager.getNeedsGesture();
   }
 
+  getLastNativeError(): string | null {
+    return this.manager.getLastNativeError();
+  }
+
   getState(): WakeLockState {
     return this.manager.getState();
   }
@@ -991,8 +1099,8 @@ export class ScreenWakeLock {
     return this.manager.onStateChange(listener);
   }
 
-  enable(): Promise<boolean> {
-    return this.manager.enable();
+  enable(opts?: WakeLockEnableOptions): Promise<boolean> {
+    return this.manager.enable(opts);
   }
 
   disable(): Promise<void> {

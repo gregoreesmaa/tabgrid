@@ -2,6 +2,7 @@ import { batch, createSignal } from 'solid-js';
 import {
   GridClient,
   VolunteerNode,
+  WAKE_LOCK_API_VERSION,
   WakeLockManager,
   isConstrainedBrowser,
   probeCapabilities,
@@ -647,12 +648,36 @@ function consumeSoftReloadAutoResubscribe(): boolean {
   return active;
 }
 
+function isCompatibleWakeLockManager(candidate: unknown): candidate is WakeLockManager {
+  if (!candidate || typeof candidate !== 'object') {
+    return false;
+  }
+  const obj = candidate as Record<string, unknown>;
+  return (
+    obj.wakeLockApiVersion === WAKE_LOCK_API_VERSION &&
+    typeof obj.enable === 'function' &&
+    typeof obj.disable === 'function' &&
+    typeof obj.isActive === 'function' &&
+    typeof obj.getState === 'function' &&
+    typeof obj.onStateChange === 'function'
+  );
+}
+
 function getOrCreatePersistentWakeLockManager(): WakeLockManager {
   const win = getRuntimeWindow();
   if (win) {
     const existing = win.__TABGRID_PERSISTENT_WAKELOCK__;
-    if (existing instanceof WakeLockManager) {
+    if (isCompatibleWakeLockManager(existing)) {
       return existing;
+    }
+    if (
+      existing &&
+      typeof existing === 'object' &&
+      typeof (existing as { disable?: unknown }).disable === 'function'
+    ) {
+      void Promise.resolve((existing as { disable: () => unknown }).disable()).catch(
+        () => {}
+      );
     }
     const created = new WakeLockManager();
     win.__TABGRID_PERSISTENT_WAKELOCK__ = created;
@@ -1236,7 +1261,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   }
 
   const nodeWakeLock = {
-    enable: () => wakeLockManager.enable(),
+    enable: (opts?: { fromGesture?: boolean }) => wakeLockManager.enable(opts),
     disable: () => {
       if (shouldPreserveWakeLock()) {
         return Promise.resolve();
@@ -1248,6 +1273,10 @@ export function createGridStore(options: GridStoreOptions = {}) {
       typeof wakeLockManager.getNeedsGesture === 'function'
         ? wakeLockManager.getNeedsGesture()
         : false,
+    getLastNativeError: () =>
+      typeof wakeLockManager.getLastNativeError === 'function'
+        ? wakeLockManager.getLastNativeError()
+        : null,
     getState: (): WakeLockState =>
       typeof wakeLockManager.getState === 'function'
         ? wakeLockManager.getState()
@@ -1288,6 +1317,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
   let unsubscribeSse: (() => void) | null = null;
   let cleanupErrorCapture: (() => void) | null = null;
   let lastReportedNodeError: string | null = null;
+  let lastReportedWakeLockError: string | null = null;
   let sseSnapshotReceived = false;
   let metricsInitialized = false;
   let disposed = false;
@@ -2082,6 +2112,7 @@ export function createGridStore(options: GridStoreOptions = {}) {
         setCapabilities(snapshot.capabilities);
       }
       setWakeLockActive(snapshot.wakeLockActive);
+      setWakeLockNeedsGesture(Boolean(snapshot.wakeLockNeedsGesture));
       setCompletedCount(snapshot.telemetry.completed);
       setFailedCount(snapshot.telemetry.failed);
       setAvgDurationMs(
@@ -2167,10 +2198,33 @@ export function createGridStore(options: GridStoreOptions = {}) {
         }
         return withVersion;
       },
-      onWakeLockChange: (state: { active: boolean; needsGesture: boolean }) => {
+      onWakeLockChange: (state: WakeLockState) => {
         if (!disposed && (instance === node || (node === null && instance === drainingNode))) {
           setWakeLockActive(state.active);
           setWakeLockNeedsGesture(state.needsGesture);
+          if (state.needsGesture) {
+            const nativeErr =
+              typeof wakeLockManager.getLastNativeError === 'function'
+                ? wakeLockManager.getLastNativeError()
+                : null;
+            if (nativeErr && nativeErr !== lastReportedWakeLockError) {
+              lastReportedWakeLockError = nativeErr;
+              reportClientDiagnostic(coordinatorUrl(), {
+                source: 'engine',
+                level: 'warn',
+                category: 'worker.wake_lock',
+                message: `Screen wake lock waiting for tap: ${nativeErr}`,
+                ...(workerId() ? { workerId: workerId()! } : {}),
+                context: {
+                  layers: state.layers,
+                  visibilityState:
+                    typeof document !== 'undefined' ? document.visibilityState : 'unknown'
+                }
+              });
+            }
+          } else if (state.layers?.native) {
+            lastReportedWakeLockError = null;
+          }
         }
       },
       onActivity: (entry: EngineActivityEntry) => {
@@ -2610,15 +2664,21 @@ export function createGridStore(options: GridStoreOptions = {}) {
         .then(() => {
           if (!disposed && seq === wakeLockSeq) {
             setWakeLockActive(false);
+            setWakeLockNeedsGesture(false);
           }
         })
         .catch(() => {});
     } else if (nodeStatus() === 'online' || nodeStatus() === 'busy') {
       void wakeLockManager
-        .enable()
+        .enable({ fromGesture: true })
         .then((active) => {
           if (!disposed && seq === wakeLockSeq) {
-            setWakeLockActive(active);
+            const wlState =
+              typeof wakeLockManager.getState === 'function'
+                ? wakeLockManager.getState()
+                : { active, needsGesture: false };
+            setWakeLockActive(wlState.active);
+            setWakeLockNeedsGesture(wlState.needsGesture);
           }
         })
         .catch(() => {});
@@ -2635,13 +2695,15 @@ export function createGridStore(options: GridStoreOptions = {}) {
     }
     const seq = ++wakeLockSeq;
     void wakeLockManager
-      .enable()
+      .enable({ fromGesture: true })
       .then((active) => {
         if (!disposed && seq === wakeLockSeq) {
-          setWakeLockActive(active);
-          if (active) {
-            setWakeLockNeedsGesture(false);
-          }
+          const wlState =
+            typeof wakeLockManager.getState === 'function'
+              ? wakeLockManager.getState()
+              : { active, needsGesture: false };
+          setWakeLockActive(wlState.active);
+          setWakeLockNeedsGesture(wlState.needsGesture);
         }
       })
       .catch(() => {});

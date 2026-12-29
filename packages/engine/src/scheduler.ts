@@ -859,17 +859,32 @@ export class VolunteerNode {
     }
 
     this.pausedIntent = false;
+    // Start wake lock synchronously BEFORE awaiting battery status so Safari
+    // preserves transient user activation from the Resume tap.
+    const startedWakeLock = this.useWakeLock;
+    if (startedWakeLock) {
+      void this.tryEnableWakeLock(true);
+    }
     await this.evaluateBatteryStatus(false);
     if (this.stopRequested || this.state !== 'paused') {
+      if (startedWakeLock && this.state === 'paused') {
+        void this.wakeLock.disable().catch(() => {});
+      }
       return;
     }
     if (this.lowBatteryPaused) {
+      if (startedWakeLock) {
+        void this.wakeLock.disable().catch(() => {});
+      }
       this.recordActivity('info', 'Volunteer resume deferred (paused: low battery)');
       this.emitState();
       return;
     }
 
     if (this.connectionState !== 'connected') {
+      if (startedWakeLock) {
+        void this.wakeLock.disable().catch(() => {});
+      }
       this.enterReconnectingState('resume-disconnected');
       this.clearReconnectTimer();
       if (this.reconnectInFlight) {
@@ -880,9 +895,6 @@ export class VolunteerNode {
       return;
     }
 
-    if (this.useWakeLock) {
-      await this.tryEnableWakeLock();
-    }
     if (
       this.stopRequested ||
       this.state !== 'paused' ||
@@ -970,7 +982,7 @@ export class VolunteerNode {
     }
     this.useWakeLock = next;
     if (next && (this.state === 'running' || this.state === 'draining')) {
-      void this.tryEnableWakeLock();
+      void this.tryEnableWakeLock(true);
     } else if (!next) {
       void this.wakeLock.disable().catch(() => {});
     }
@@ -1291,9 +1303,9 @@ export class VolunteerNode {
     return worker;
   }
 
-  private async tryEnableWakeLock(): Promise<void> {
+  private async tryEnableWakeLock(fromGesture = false): Promise<void> {
     try {
-      await this.wakeLock.enable();
+      await this.wakeLock.enable(fromGesture ? { fromGesture: true } : undefined);
     } catch (err) {
       this.recordActivity('warn', 'Could not acquire screen wake lock', {
         error: errorToString(err)
