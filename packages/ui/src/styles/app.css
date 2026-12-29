@@ -293,6 +293,12 @@
   min-height: 0;
 }
 
+.tg-feed-viewport {
+  max-height: 182px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 ol.tg-feed-list {
   position: relative;
   margin: 0;
@@ -323,7 +329,7 @@ ol.tg-feed-list > .tg-feed-slot[data-phase="exiting"] {
 
 ol.tg-feed-list > .tg-feed-slot[data-phase="entering"] {
   opacity: 0;
-  transform: translate3d(0, -14px, 0) scale(0.985);
+  transform: translate3d(0, calc(var(--tg-slot-index, 0) * 44px - 10px), 0) scale(0.985);
 }
 
 ol.tg-feed-list > .tg-feed-slot[data-phase="open"] {

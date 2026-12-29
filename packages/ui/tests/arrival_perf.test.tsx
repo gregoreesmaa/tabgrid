@@ -485,5 +485,86 @@ describe('Task-arrival UI freeze & burst regression tests', () => {
     expect(feedSlotBlock).toContain('contain: layout style paint;');
     expect(feedSlotBlock).not.toContain('will-change');
     expect(activePhaseBlock).toContain('will-change: transform, opacity;');
+
+    const viewportBlock = css.match(/\.tg-feed-viewport\s*\{[^}]*\}/)?.[0] ?? '';
+    const enteringBlock =
+      css.match(/ol\.tg-feed-list\s*>\s*\.tg-feed-slot\[data-phase="entering"\]\s*\{[^}]*\}/)?.[0] ??
+      '';
+    expect(viewportBlock).toContain('max-height: 182px;');
+    expect(viewportBlock).toContain('overflow-y: auto;');
+    expect(enteringBlock).toContain('var(--tg-slot-index, 0)');
+    expect(enteringBlock).not.toContain('-14px');
+  });
+
+  it('bounds the 8-lane tasklist viewport and pins surviving active rows to their slots', () => {
+    const now = Date.now();
+    const makeActive = (id: string): ActiveTaskView => ({
+      task: makeTask(id, `lane-${id}`),
+      progress: 0.25,
+      startedAt: now
+    });
+
+    const initial = Array.from({ length: 8 }, (_, idx) => makeActive(`t${idx}`));
+    const [activeTasks, setActiveTasks] = createSignal<ActiveTaskView[]>(initial);
+
+    render(() => (
+      <VolunteerHero
+        status="busy"
+        workerId="w-8"
+        deviceName="Desktop"
+        concurrency={8}
+        wakeLockEnabled={false}
+        wakeLockSupported={false}
+        wakeLockActive={false}
+        tagsInput=""
+        coordinatorUrl="http://127.0.0.1:8765"
+        activeTasks={activeTasks()}
+        recentRuns={[]}
+        completedCount={0}
+        failedCount={0}
+        avgDurationMs={null}
+        errorMessage={null}
+        lastTelemetry={null}
+        throughputSamples={[]}
+        onDeviceNameChange={vi.fn()}
+        onConcurrencyChange={vi.fn()}
+        onWakeLockToggle={vi.fn()}
+        onTagsInputChange={vi.fn()}
+        onCoordinatorUrlApply={vi.fn()}
+        onSubscribe={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDrain={vi.fn()}
+        onStop={vi.fn()}
+      />
+    ));
+
+    const viewport = screen.getByTestId('feed-viewport');
+    expect(viewport).toHaveClass('tg-feed-viewport');
+    expect(screen.getByTestId('feed-footer-slot')).toHaveTextContent(
+      '8 active lanes · scroll for more'
+    );
+
+    const primaryList = screen.getByTestId('recent-local-runs');
+    const nodesBefore = new Map<string, HTMLLIElement>();
+    for (let i = 0; i < 8; i += 1) {
+      const el = primaryList.querySelector(`li[data-task-id="t${i}"]`) as HTMLLIElement;
+      expect(el).toBeTruthy();
+      expect(el).toHaveAttribute('data-slot-index', String(i));
+      nodesBefore.set(`t${i}`, el);
+    }
+
+    // Replace t0 with t8 -> t8 reuses vacated slot 0 while t1..t7 stay pinned to slots 1..7
+    setActiveTasks([...initial.slice(1), makeActive('t8')]);
+
+    const t8El = primaryList.querySelector('li[data-task-id="t8"]') as HTMLLIElement;
+    expect(t8El).toBeTruthy();
+    expect(t8El).toHaveAttribute('data-slot-index', '0');
+
+    for (let i = 1; i < 8; i += 1) {
+      const currentEl = primaryList.querySelector(`li[data-task-id="t${i}"]`) as HTMLLIElement;
+      expect(currentEl).toBe(nodesBefore.get(`t${i}`));
+      expect(currentEl).toHaveAttribute('data-slot-index', String(i));
+    }
   });
 });

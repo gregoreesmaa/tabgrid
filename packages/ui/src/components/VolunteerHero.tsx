@@ -410,6 +410,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
 
   const rowCache = new Map<string, FeedRowHandle>();
   let prevActiveKeyToSlotId = new Map<string, string>();
+  let activeSlotOrder: string[] = [];
   let prevPrimaryFinishedIds = new Set<string>();
   const exitingMap = new Map<string, FeedRowHandle>();
   const enterTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -585,6 +586,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
     clearFeedTimers();
     rowCache.clear();
     prevActiveKeyToSlotId.clear();
+    activeSlotOrder = [];
   });
 
   const handleSettingsToggleClick = (event: MouseEvent) => {
@@ -859,7 +861,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
       return handle;
     };
 
-    const activeHandles: FeedRowHandle[] = [];
+    const activeBySlotId = new Map<string, FeedRowHandle>();
     for (const entry of activeEntries) {
       const id = entry.task.id;
       if (activeIds.has(id)) {
@@ -872,7 +874,8 @@ export function VolunteerHero(props: VolunteerHeroProps) {
       if (!nextActiveKeyToSlotId.has(entry.task.key)) {
         nextActiveKeyToSlotId.set(entry.task.key, slotId);
       }
-      activeHandles.push(
+      activeBySlotId.set(
+        slotId,
         acquireHandle(slotId, {
           kind: 'active',
           slotId,
@@ -883,6 +886,33 @@ export function VolunteerHero(props: VolunteerHeroProps) {
         })
       );
     }
+
+    let orderedActiveIds: string[] = [];
+    if (activeBySlotId.size > 0) {
+      const nextOrder: Array<string | null> = activeSlotOrder.map((slotId) =>
+        activeBySlotId.has(slotId) ? slotId : null
+      );
+      const placed = new Set<string>();
+      for (const slotId of nextOrder) {
+        if (slotId !== null) {
+          placed.add(slotId);
+        }
+      }
+      for (const slotId of activeBySlotId.keys()) {
+        if (placed.has(slotId)) {
+          continue;
+        }
+        const vacantIdx = nextOrder.indexOf(null);
+        if (vacantIdx !== -1) {
+          nextOrder[vacantIdx] = slotId;
+        } else {
+          nextOrder.push(slotId);
+        }
+      }
+      orderedActiveIds = nextOrder.filter((slotId): slotId is string => slotId !== null);
+    }
+    activeSlotOrder = orderedActiveIds;
+    const activeHandles = orderedActiveIds.map((slotId) => activeBySlotId.get(slotId)!);
 
     const historyHandles: FeedRowHandle[] = [];
     const seenHistoryCounts = new Map<string, number>();
@@ -1424,7 +1454,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
         {/* Single unified, calm task feed (active tasks + recent completed/failed) */}
         <Show when={unifiedFeed().primary.length > 0 || unifiedFeed().overflow.length > 0}>
           <div class="mt-4 w-full max-w-md overflow-hidden rounded-xl border border-border/75 bg-subtle/40 text-left text-xs tabular-nums transition-colors duration-200">
-            <div class="p-1.5">
+            <div class="tg-feed-viewport p-1.5" data-testid="feed-viewport">
               <ol
                 class="tg-feed-list"
                 style={{ height: `${feedListHeightPx()}px` }}
@@ -1447,7 +1477,7 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                 <div class="tg-collapse-inner">
                   <ul
                     id="older-local-runs"
-                    class="tg-feed-overflow-list space-y-1.5 border-t border-border/60 p-1.5"
+                    class="tg-feed-overflow-list max-h-[220px] space-y-1.5 overflow-y-auto overscroll-contain border-t border-border/60 p-1.5"
                     aria-label="Older task runs"
                   >
                     <For each={unifiedFeed().overflow}>
@@ -1469,9 +1499,11 @@ export function VolunteerHero(props: VolunteerHeroProps) {
                     class="flex h-full w-full select-none items-center justify-center text-[11px] font-medium text-dim/75"
                     aria-hidden="true"
                   >
-                    {(props.recentRuns?.length ?? 0) > 0
-                      ? 'Latest runs'
-                      : 'Active runs'}
+                    {props.activeTasks.length > DEFAULT_VISIBLE_RUNS
+                      ? `${props.activeTasks.length} active lanes · scroll for more`
+                      : (props.recentRuns?.length ?? 0) > 0
+                        ? 'Latest runs'
+                        : 'Active runs'}
                   </div>
                 }
               >
