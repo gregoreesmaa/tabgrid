@@ -29,14 +29,43 @@ import {
   type WorkerReloadResponse
 } from '@tabgrid/protocol';
 import {
+  ASSET_CAP_TOKEN_PREFIX,
+  AssetTokenService,
+  AssetTokenValidationError,
+  encryptEnvelopeSlice,
+  isStrictLoopbackRequest,
+  normalizeCapabilityAssetPath,
+  type AssetTokenClaims
+} from './asset_tokens.js';
+import {
+  AssetBadRequestError,
+  AssetForbiddenError,
+  AssetNotFoundError,
+  CasAssetIndex,
+  completeChunkedUpload,
+  DEFAULT_MAX_CHUNK_PART_BYTES,
+  DEFAULT_MAX_CHUNKED_UPLOAD_BYTES,
+  deleteChunkedUpload,
+  initChunkedUpload,
   isValidSha256Hex,
+  isValidUploadId,
   listTaskArtifacts,
+  MAX_ENCRYPTED_SLICE_BYTES,
+  parseChunkPartNumber,
+  parseRangeHeader,
+  pruneAssets,
+  readFileByteSlice,
+  registerLocalAsset,
+  resolveSafeAssetPath,
   resolveSafeTaskIdSegment,
   sanitizeArtifactName,
   serveStaticFile,
   storeContentAddressedAsset,
   storeTaskArtifact,
+  uploadChunkPart,
   UploadPayloadTooLargeError,
+  ZERO_CDN_CACHE_HEADERS,
+  type CompleteChunkedUploadBody,
   type ServeStaticOptions
 } from './assets.js';
 import { SseBroker } from './sse.js';
@@ -77,6 +106,12 @@ export interface CoordinatorServerOptions {
   maxAssetUploadBytes?: number;
   /** Maximum binary upload size in bytes for POST /api/tasks/:id/artifacts (default 128 MiB). */
   maxArtifactUploadBytes?: number;
+  /** Maximum single part size in bytes for chunked multipart CAS uploads (default 32 MiB). */
+  maxChunkPartBytes?: number;
+  /** Maximum assembled total size in bytes for chunked multipart CAS uploads (default 32 GiB). */
+  maxChunkedUploadBytes?: number;
+  /** HMAC secret for scoped per-job asset capability tokens (defaults to TABGRID_ASSET_TOKEN_SECRET or random 32 bytes). */
+  assetTokenSecret?: string;
   /** Maximum concurrent SSE clients (default 256). */
   sseMaxClients?: number;
   /** Maximum queued SSE writable bytes per client before disconnecting (default 2 MiB). */
@@ -548,7 +583,8 @@ async function readJsonBody(
 function sendJson(
   res: ServerResponse,
   statusCode: number,
-  body: unknown
+  body: unknown,
+  extraHeaders?: Readonly<Record<string, string>>
 ): void {
   const payload = JSON.stringify(body);
   res.statusCode = statusCode;
@@ -557,6 +593,11 @@ function sendJson(
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
+  if (extraHeaders) {
+    for (const [name, value] of Object.entries(extraHeaders)) {
+      res.setHeader(name, value);
+    }
+  }
   res.setHeader('Content-Length', Buffer.byteLength(payload));
   res.end(payload);
 }
@@ -587,11 +628,11 @@ function applyBaseHeaders(
     );
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Requested-With, Range'
+      'Content-Type, Authorization, X-Requested-With, Range, X-TabGrid-Asset-Token, X-TabGrid-Envelope, X-Part-Sha256'
     );
     res.setHeader(
       'Access-Control-Expose-Headers',
-      'Content-Length, Content-Range, ETag, Accept-Ranges'
+      'Content-Length, Content-Range, ETag, Accept-Ranges, X-TabGrid-Encryption, X-TabGrid-Plaintext-Size, X-TabGrid-Plaintext-Range, X-TabGrid-Sha256'
     );
   }
   if (crossOriginIsolation) {
@@ -634,6 +675,115 @@ function extractBearerToken(req: IncomingMessage): string | undefined {
   return token.length > 0 ? token : undefined;
 }
 
+function extractCapabilityToken(
+  req: IncomingMessage
+): { present: false } | { present: true; token: string } {
+  const headerTokenRaw = req.headers['x-tabgrid-asset-token'];
+  if (headerTokenRaw !== undefined) {
+    const val = Array.isArray(headerTokenRaw) ? headerTokenRaw[0] : headerTokenRaw;
+    return { present: true, token: typeof val === 'string' ? val.trim() : '' };
+  }
+  const bearer = extractBearerToken(req);
+  if (bearer && bearer.startsWith(ASSET_CAP_TOKEN_PREFIX)) {
+    return { present: true, token: bearer };
+  }
+  return { present: false };
+}
+
+function isAssetApiPath(rawPathname: string, pathname: string): boolean {
+  return (
+    pathname === '/api/assets' ||
+    pathname.startsWith('/api/assets/') ||
+    rawPathname === '/api/assets' ||
+    rawPathname.startsWith('/api/assets/')
+  );
+}
+
+function applyZeroCdnHeaders(res: ServerResponse): void {
+  for (const [name, value] of Object.entries(ZERO_CDN_CACHE_HEADERS)) {
+    res.setHeader(name, value);
+  }
+}
+
+function isCapabilityRouteAllowed(
+  method: string,
+  rawPathname: string,
+  pathname: string,
+  claims: AssetTokenClaims
+): boolean {
+  if (rawPathname.includes('..') || pathname.includes('..')) {
+    return false;
+  }
+
+  // 1) Read CAS asset: GET/HEAD /api/assets/cas/<sha>
+  const casMatch = /^\/api\/assets\/cas\/(.+)$/.exec(rawPathname);
+  if (casMatch && (method === 'GET' || method === 'HEAD')) {
+    let sha: string;
+    try {
+      sha = decodeURIComponent(casMatch[1]!);
+    } catch {
+      return false;
+    }
+    if (!isValidSha256Hex(sha)) {
+      return false;
+    }
+    return Array.isArray(claims.readSha256s) && claims.readSha256s.includes(sha);
+  }
+
+  // 2) Read static asset path: GET/HEAD /assets/<relPath>
+  if (rawPathname.startsWith('/assets/') && (method === 'GET' || method === 'HEAD')) {
+    let decodedRel: string;
+    try {
+      decodedRel = decodeURIComponent(rawPathname.slice('/assets/'.length));
+    } catch {
+      return false;
+    }
+    const norm = normalizeCapabilityAssetPath(decodedRel);
+    if (!norm.ok) {
+      return false;
+    }
+    return Array.isArray(claims.readPaths) && claims.readPaths.includes(norm.path);
+  }
+
+  // 3) Upload endpoints (require allowUpload === true)
+  if (claims.allowUpload === true) {
+    if (method === 'POST' && pathname === '/api/assets' && rawPathname === '/api/assets') {
+      return true;
+    }
+    if (
+      method === 'POST' &&
+      pathname === '/api/assets/upload/init' &&
+      rawPathname === '/api/assets/upload/init'
+    ) {
+      return true;
+    }
+    if (
+      method === 'PUT' &&
+      /^\/api\/assets\/upload\/[^/]+\/[^/]+$/.test(pathname) &&
+      pathname === rawPathname
+    ) {
+      return true;
+    }
+    if (
+      method === 'POST' &&
+      /^\/api\/assets\/upload\/[^/]+\/complete$/.test(pathname) &&
+      pathname === rawPathname
+    ) {
+      return true;
+    }
+    if (
+      method === 'DELETE' &&
+      /^\/api\/assets\/upload\/[^/]+$/.test(pathname) &&
+      pathname === rawPathname &&
+      pathname !== '/api/assets/upload/init'
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function getAllowedMethodsForApiPath(pathname: string): string[] | null {
   if (/^\/api\/scheduler\/plan$/.test(pathname)) {
     return ['POST'];
@@ -654,8 +804,23 @@ function getAllowedMethodsForApiPath(pathname: string): string[] | null {
   if (pathname === '/api/diagnostics' || pathname === '/api/jobs') {
     return ['GET', 'POST'];
   }
-  if (pathname === '/api/assets') {
+  if (
+    pathname === '/api/assets' ||
+    pathname === '/api/assets/tokens' ||
+    pathname === '/api/assets/register-local' ||
+    pathname === '/api/assets/prune' ||
+    pathname === '/api/assets/upload/init'
+  ) {
     return ['POST'];
+  }
+  if (/^\/api\/assets\/upload\/[^/]+\/complete$/.test(pathname)) {
+    return ['POST'];
+  }
+  if (/^\/api\/assets\/upload\/[^/]+\/[^/]+$/.test(pathname)) {
+    return ['PUT'];
+  }
+  if (/^\/api\/assets\/upload\/[^/]+$/.test(pathname)) {
+    return ['DELETE'];
   }
   if (/^\/api\/assets\/cas\/[^/]+$/.test(pathname)) {
     return ['GET', 'HEAD'];
@@ -959,6 +1124,9 @@ export function createCoordinatorServer(
     maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
     maxAssetUploadBytes = DEFAULT_MAX_ASSET_UPLOAD_BYTES,
     maxArtifactUploadBytes = DEFAULT_MAX_ARTIFACT_UPLOAD_BYTES,
+    maxChunkPartBytes = DEFAULT_MAX_CHUNK_PART_BYTES,
+    maxChunkedUploadBytes = DEFAULT_MAX_CHUNKED_UPLOAD_BYTES,
+    assetTokenSecret,
     sseMaxClients,
     sseMaxBufferedBytes,
     trustProxy = false,
@@ -967,6 +1135,11 @@ export function createCoordinatorServer(
   } = opts;
   const effectiveArtifactsDir =
     artifactsDir ?? (assetsDir ? path.join(assetsDir, 'artifacts') : undefined);
+  const assetTokens = new AssetTokenService({ secret: assetTokenSecret });
+  const casIndex = assetsDir ? new CasAssetIndex(assetsDir) : undefined;
+  const ASSET_GC_INTERVAL_MS = 60_000;
+  let lastAssetGcAt = 0;
+  let assetGcRunning = false;
 
   const expectedAuthTokenBuf =
     typeof authToken === 'string' && authToken.trim().length > 0
@@ -1198,10 +1371,45 @@ export function createCoordinatorServer(
       return;
     }
 
+    const isAssetApi = isAssetApiPath(rawPathname, pathname);
+    if (isAssetApi) {
+      applyZeroCdnHeaders(res);
+    }
+
+    // ------------------------------------------------------------------
+    // Scoped Per-Job Capability Token Authentication & Enforcement
+    // ------------------------------------------------------------------
+    const capProbe = extractCapabilityToken(req);
+    let capClaims: AssetTokenClaims | undefined;
+    if (capProbe.present) {
+      const verified = assetTokens.verify(capProbe.token);
+      if (!verified.ok) {
+        throw new HttpError(
+          401,
+          `Invalid capability token: ${verified.error}`,
+          isAssetApi
+            ? { 'WWW-Authenticate': 'Bearer', ...ZERO_CDN_CACHE_HEADERS }
+            : { 'WWW-Authenticate': 'Bearer' }
+        );
+      }
+      capClaims = verified.claims;
+      if (!isCapabilityRouteAllowed(method, rawPathname, pathname, capClaims)) {
+        throw new HttpError(
+          403,
+          'Forbidden: capability token does not permit this route or resource',
+          isAssetApi ? { ...ZERO_CDN_CACHE_HEADERS } : undefined
+        );
+      }
+    }
+
     // ------------------------------------------------------------------
     // API Routes
     // ------------------------------------------------------------------
-    if (expectedAuthTokenBuf && (pathname.startsWith('/api/') || rawPathname.startsWith('/api/'))) {
+    if (
+      !capClaims &&
+      expectedAuthTokenBuf &&
+      (pathname.startsWith('/api/') || rawPathname.startsWith('/api/'))
+    ) {
       const isPublicApiRoute =
         method === 'GET' &&
         (pathname === '/api/health' || pathname === '/api/version') &&
@@ -1886,6 +2094,206 @@ export function createCoordinatorServer(
       }
     }
 
+    if (pathname === '/api/assets/tokens' && method === 'POST') {
+      if (capClaims) {
+        throw new HttpError(403, 'Forbidden: capability tokens cannot mint tokens');
+      }
+      if (!isStrictLoopbackRequest(req)) {
+        throw new HttpError(403, 'Forbidden: /api/assets/tokens is restricted to direct loopback requests');
+      }
+      const body = await readJsonBody(req, maxBodyBytes);
+      if (!isRecord(body)) {
+        throw new HttpError(400, 'Request body must be an object');
+      }
+      const minted = assetTokens.mint({
+        jobId: body.jobId as string,
+        ...(body.ttlMs !== undefined ? { ttlMs: body.ttlMs as number } : {}),
+        ...(body.readSha256s !== undefined ? { readSha256s: body.readSha256s as string[] } : {}),
+        ...(body.readPaths !== undefined ? { readPaths: body.readPaths as string[] } : {}),
+        ...(body.allowUpload !== undefined ? { allowUpload: body.allowUpload as boolean } : {}),
+        ...(body.maxUploadBytes !== undefined ? { maxUploadBytes: body.maxUploadBytes as number } : {}),
+        ...(body.encrypt !== undefined ? { encrypt: body.encrypt as boolean } : {})
+      });
+      sendJson(res, 201, minted, ZERO_CDN_CACHE_HEADERS);
+      return;
+    }
+
+    if (pathname === '/api/assets/register-local' && method === 'POST') {
+      if (capClaims) {
+        throw new HttpError(403, 'Forbidden: capability tokens cannot register local assets');
+      }
+      if (!isStrictLoopbackRequest(req)) {
+        throw new HttpError(403, 'Forbidden: /api/assets/register-local is restricted to direct loopback requests');
+      }
+      if (!assetsDir || !casIndex) {
+        throw new HttpError(404, 'Asset store is not configured');
+      }
+      const body = await readJsonBody(req, maxBodyBytes);
+      if (!isRecord(body)) {
+        throw new HttpError(400, 'Request body must be an object');
+      }
+      const registered = await registerLocalAsset(casIndex, {
+        path: body.path as string,
+        ...(body.sha256 !== undefined ? { sha256: body.sha256 as string } : {}),
+        ...(body.sizeBytes !== undefined ? { sizeBytes: body.sizeBytes as number } : {}),
+        ...(body.ttlMs !== undefined ? { ttlMs: body.ttlMs as number } : {}),
+        ...(body.jobId !== undefined ? { jobId: body.jobId as string } : {}),
+        ...(body.label !== undefined ? { label: body.label as string } : {}),
+        ...(body.verifySha256 !== undefined ? { verifySha256: body.verifySha256 as boolean } : {})
+      });
+      sendJson(res, 201, registered, ZERO_CDN_CACHE_HEADERS);
+      return;
+    }
+
+    if (pathname === '/api/assets/prune' && method === 'POST') {
+      if (capClaims) {
+        throw new HttpError(403, 'Forbidden: capability tokens cannot prune assets');
+      }
+      if (!isStrictLoopbackRequest(req)) {
+        throw new HttpError(403, 'Forbidden: /api/assets/prune is restricted to direct loopback requests');
+      }
+      if (!assetsDir || !casIndex) {
+        throw new HttpError(404, 'Asset store is not configured');
+      }
+      const body = await readJsonBody(req, maxBodyBytes);
+      if (!isRecord(body)) {
+        throw new HttpError(400, 'Request body must be an object');
+      }
+      if (body.expiredOnly !== undefined && typeof body.expiredOnly !== 'boolean') {
+        throw new HttpError(400, 'Field "expiredOnly" must be a boolean');
+      }
+      if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+        throw new HttpError(400, 'Field "dryRun" must be a boolean');
+      }
+      if (
+        body.olderThanMs !== undefined &&
+        (typeof body.olderThanMs !== 'number' || !Number.isFinite(body.olderThanMs) || body.olderThanMs < 0)
+      ) {
+        throw new HttpError(400, 'Field "olderThanMs" must be a non-negative finite number');
+      }
+      const result = await pruneAssets(assetsDir, casIndex, {
+        ...(body.expiredOnly !== undefined ? { expiredOnly: body.expiredOnly } : {}),
+        ...(body.olderThanMs !== undefined ? { olderThanMs: body.olderThanMs } : {}),
+        ...(body.dryRun !== undefined ? { dryRun: body.dryRun } : {})
+      });
+      sendJson(res, 200, result, ZERO_CDN_CACHE_HEADERS);
+      return;
+    }
+
+    if (pathname === '/api/assets/upload/init' && method === 'POST') {
+      if (!assetsDir || !casIndex) {
+        throw new HttpError(404, 'Asset store is not configured');
+      }
+      const body = await readJsonBody(req, maxBodyBytes);
+      if (!isRecord(body)) {
+        throw new HttpError(400, 'Request body must be an object');
+      }
+      const effectiveMaxTotal =
+        capClaims?.maxUploadBytes !== undefined
+          ? Math.min(maxChunkedUploadBytes, capClaims.maxUploadBytes)
+          : maxChunkedUploadBytes;
+      const effectiveJobId = capClaims ? capClaims.jobId : (body.jobId as string | undefined);
+      const result = await initChunkedUpload(assetsDir, {
+        ...(body.partSizeBytes !== undefined ? { partSizeBytes: body.partSizeBytes as number } : {}),
+        ...(body.totalSizeBytes !== undefined ? { totalSizeBytes: body.totalSizeBytes as number } : {}),
+        ...(body.expectedSha256 !== undefined ? { expectedSha256: body.expectedSha256 as string } : {}),
+        ...(body.ttlMs !== undefined ? { ttlMs: body.ttlMs as number } : {}),
+        ...(body.filename !== undefined ? { filename: body.filename as string } : {}),
+        ...(effectiveJobId !== undefined ? { jobId: effectiveJobId } : {}),
+        maxChunkPartBytes,
+        maxChunkedUploadBytes: effectiveMaxTotal
+      });
+      sendJson(res, 201, result, ZERO_CDN_CACHE_HEADERS);
+      return;
+    }
+
+    const uploadCompleteMatch = /^\/api\/assets\/upload\/([^/]+)\/complete$/.exec(pathname);
+    if (uploadCompleteMatch && method === 'POST') {
+      if (!assetsDir || !casIndex) {
+        throw new HttpError(404, 'Asset store is not configured');
+      }
+      const uploadId = decodeSegment(uploadCompleteMatch[1]!);
+      if (!isValidUploadId(uploadId)) {
+        throw new HttpError(400, 'Invalid upload ID');
+      }
+      const body = await readJsonBody(req, maxBodyBytes);
+      if (!isRecord(body)) {
+        throw new HttpError(400, 'Request body must be an object');
+      }
+      const completed = await completeChunkedUpload(
+        assetsDir,
+        casIndex,
+        uploadId,
+        body as CompleteChunkedUploadBody,
+        {
+          ...(capClaims ? { requireJobId: capClaims.jobId } : {}),
+          ...(capClaims?.maxUploadBytes !== undefined
+            ? { maxUploadBytesOverride: capClaims.maxUploadBytes }
+            : {})
+        }
+      );
+      sendJson(
+        res,
+        completed.deduplicated ? 200 : 201,
+        {
+          sha256: completed.sha256,
+          bytes: completed.bytes,
+          url: `/api/assets/cas/${completed.sha256}`,
+          deduplicated: completed.deduplicated,
+          partCount: completed.partCount,
+          ...(completed.expiresAt !== undefined ? { expiresAt: completed.expiresAt } : {})
+        },
+        ZERO_CDN_CACHE_HEADERS
+      );
+      return;
+    }
+
+    const uploadPartMatch = /^\/api\/assets\/upload\/([^/]+)\/([^/]+)$/.exec(pathname);
+    if (uploadPartMatch && method === 'PUT') {
+      if (!assetsDir || !casIndex) {
+        throw new HttpError(404, 'Asset store is not configured');
+      }
+      const uploadId = decodeSegment(uploadPartMatch[1]!);
+      if (!isValidUploadId(uploadId)) {
+        throw new HttpError(400, 'Invalid upload ID');
+      }
+      const partNumber = parseChunkPartNumber(decodeSegment(uploadPartMatch[2]!));
+      if (partNumber === null) {
+        throw new HttpError(400, 'Invalid part number: expected integer between 1 and 10000');
+      }
+      const rawPartSha = req.headers['x-part-sha256'];
+      const partShaHeader = Array.isArray(rawPartSha) ? rawPartSha[0] : rawPartSha;
+      const expectedPartSha256 =
+        typeof partShaHeader === 'string' && partShaHeader.trim().length > 0
+          ? partShaHeader.trim()
+          : undefined;
+      const uploaded = await uploadChunkPart(req, assetsDir, uploadId, partNumber, {
+        ...(expectedPartSha256 !== undefined ? { expectedPartSha256 } : {}),
+        ...(capClaims ? { requireJobId: capClaims.jobId } : {}),
+        ...(capClaims?.maxUploadBytes !== undefined
+          ? { maxUploadBytesOverride: capClaims.maxUploadBytes }
+          : {})
+      });
+      sendJson(res, 200, uploaded, ZERO_CDN_CACHE_HEADERS);
+      return;
+    }
+
+    const uploadDeleteMatch = /^\/api\/assets\/upload\/([^/]+)$/.exec(pathname);
+    if (uploadDeleteMatch && method === 'DELETE' && uploadDeleteMatch[1] !== 'init') {
+      if (!assetsDir || !casIndex) {
+        throw new HttpError(404, 'Asset store is not configured');
+      }
+      const uploadId = decodeSegment(uploadDeleteMatch[1]!);
+      if (!isValidUploadId(uploadId)) {
+        throw new HttpError(400, 'Invalid upload ID');
+      }
+      await deleteChunkedUpload(assetsDir, uploadId, {
+        ...(capClaims ? { requireJobId: capClaims.jobId } : {})
+      });
+      sendJson(res, 200, { ok: true, uploadId }, ZERO_CDN_CACHE_HEADERS);
+      return;
+    }
+
     if (pathname === '/api/assets' && method === 'POST') {
       if (!assetsDir) {
         throw new HttpError(404, 'Asset store is not configured');
@@ -1908,18 +2316,27 @@ export function createCoordinatorServer(
           filename = trimmed;
         }
       }
+      const effectiveMaxUpload =
+        capClaims?.maxUploadBytes !== undefined
+          ? Math.min(maxAssetUploadBytes, capClaims.maxUploadBytes)
+          : maxAssetUploadBytes;
       const stored = await storeContentAddressedAsset(
         req,
         assetsDir,
-        maxAssetUploadBytes
+        effectiveMaxUpload
       );
-      sendJson(res, stored.deduplicated ? 200 : 201, {
-        sha256: stored.sha256,
-        bytes: stored.bytes,
-        url: `/api/assets/cas/${stored.sha256}`,
-        deduplicated: stored.deduplicated,
-        ...(filename !== undefined ? { filename } : {})
-      });
+      sendJson(
+        res,
+        stored.deduplicated ? 200 : 201,
+        {
+          sha256: stored.sha256,
+          bytes: stored.bytes,
+          url: `/api/assets/cas/${stored.sha256}`,
+          deduplicated: stored.deduplicated,
+          ...(filename !== undefined ? { filename } : {})
+        },
+        ZERO_CDN_CACHE_HEADERS
+      );
       return;
     }
 
@@ -1932,15 +2349,158 @@ export function createCoordinatorServer(
           'Invalid SHA-256 digest: expected 64 lowercase hex characters'
         );
       }
-      if (!assetsDir) {
+      if (!assetsDir || !casIndex) {
         throw new HttpError(404, 'Asset store is not configured');
       }
+
+      const rawEnvHeader = req.headers['x-tabgrid-envelope'];
+      const envHeader = Array.isArray(rawEnvHeader) ? rawEnvHeader[0] : rawEnvHeader;
+      const wantsEnvelope =
+        (typeof envHeader === 'string' && envHeader.trim().toLowerCase() === 'aes256gcm') ||
+        parsedUrl.searchParams.get('enc')?.trim().toLowerCase() === 'aes256gcm';
+
+      let envelopeKey: Buffer | undefined;
+      if (wantsEnvelope) {
+        if (!capClaims || !capClaims.encKeyId) {
+          throw new HttpError(
+            403,
+            'Forbidden: AES-256-GCM envelope requires a capability token with an active encryption key'
+          );
+        }
+        const liveKey = assetTokens.getEncryptionKey(capClaims.encKeyId);
+        if (!liveKey) {
+          throw new HttpError(
+            403,
+            'Forbidden: encryption key is missing or expired'
+          );
+        }
+        envelopeKey = liveKey;
+      }
+
       const casDir = path.join(assetsDir, 'cas');
-      const outcome = await serveStaticFile(req, res, casDir, sha256, {
+      let targetRoot = casDir;
+      let targetRel = sha256;
+      let resolved = await resolveSafeAssetPath(casDir, sha256);
+      if (!resolved.ok && resolved.status === 'not_found') {
+        const indexEntry = await casIndex.get(sha256);
+        if (
+          indexEntry &&
+          indexEntry.kind === 'local-ref' &&
+          indexEntry.localPath &&
+          (indexEntry.expiresAt === undefined || Date.now() < indexEntry.expiresAt)
+        ) {
+          const localStat = await stat(indexEntry.localPath).catch(() => null);
+          if (localStat && localStat.isFile() && localStat.size === indexEntry.bytes) {
+            targetRoot = path.dirname(indexEntry.localPath);
+            targetRel = encodeURIComponent(path.basename(indexEntry.localPath));
+            resolved = await resolveSafeAssetPath(targetRoot, targetRel);
+          }
+        }
+      }
+
+      if (wantsEnvelope && envelopeKey && capClaims) {
+        if (!resolved.ok) {
+          if (resolved.status === 'forbidden') {
+            throw new HttpError(403, 'Forbidden');
+          }
+          if (resolved.status === 'bad_request') {
+            throw new HttpError(400, 'Bad Request');
+          }
+          throw new HttpError(404, `CAS asset "${sha256}" not found`);
+        }
+
+        const rangeHeader = req.headers.range;
+        const range = parseRangeHeader(
+          typeof rangeHeader === 'string' ? rangeHeader : undefined,
+          resolved.size
+        );
+        if (range === 'invalid') {
+          res.statusCode = 416;
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('CDN-Cache-Control', ZERO_CDN_CACHE_HEADERS['CDN-Cache-Control']!);
+          res.setHeader(
+            'Cloudflare-CDN-Cache-Control',
+            ZERO_CDN_CACHE_HEADERS['Cloudflare-CDN-Cache-Control']!
+          );
+          res.setHeader('X-Robots-Tag', ZERO_CDN_CACHE_HEADERS['X-Robots-Tag']!);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Content-Range', `bytes */${resolved.size}`);
+          res.end();
+          return;
+        }
+
+        const isPartial = range !== 'none';
+        const start = range !== 'none' ? range.start : 0;
+        const end =
+          range !== 'none' ? range.end : resolved.size > 0 ? resolved.size - 1 : 0;
+        const sliceLen = resolved.size === 0 ? 0 : end - start + 1;
+        if (sliceLen > MAX_ENCRYPTED_SLICE_BYTES) {
+          res.setHeader('Content-Range', `bytes */${resolved.size}`);
+          sendJson(
+            res,
+            416,
+            {
+              error: `Encrypted slice (${sliceLen} bytes) exceeds maximum of ${MAX_ENCRYPTED_SLICE_BYTES} bytes; use HTTP Range requests of <= 64 MiB chunks`
+            },
+            {
+              ...ZERO_CDN_CACHE_HEADERS,
+              'Cache-Control': 'no-store'
+            }
+          );
+          return;
+        }
+
+        applyZeroCdnHeaders(res);
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-TabGrid-Encryption', 'aes256gcm');
+        res.setHeader('X-TabGrid-Plaintext-Size', String(resolved.size));
+        res.setHeader('X-TabGrid-Plaintext-Range', `bytes ${start}-${end}/${resolved.size}`);
+        res.setHeader('X-TabGrid-Sha256', sha256);
+        res.setHeader('Accept-Ranges', 'bytes');
+
+        if (method === 'HEAD') {
+          const encryptedLen = 4 + 12 + sliceLen + 16;
+          res.statusCode = isPartial ? 206 : 200;
+          res.setHeader('Content-Length', String(encryptedLen));
+          res.end();
+          return;
+        }
+
+        const plaintext =
+          resolved.size === 0
+            ? Buffer.alloc(0)
+            : await readFileByteSlice(resolved.filePath, start, end);
+        const encrypted = encryptEnvelopeSlice(
+          plaintext,
+          envelopeKey,
+          capClaims.jobId,
+          sha256,
+          start,
+          end
+        );
+        res.statusCode = isPartial ? 206 : 200;
+        res.setHeader('Content-Length', String(encrypted.length));
+        res.end(encrypted);
+        return;
+      }
+
+      if (!resolved.ok) {
+        if (resolved.status === 'forbidden') {
+          throw new HttpError(403, 'Forbidden');
+        }
+        if (resolved.status === 'bad_request') {
+          throw new HttpError(400, 'Bad Request');
+        }
+        throw new HttpError(404, `CAS asset "${sha256}" not found`);
+      }
+
+      const outcome = await serveStaticFile(req, res, targetRoot, targetRel, {
         contentType: 'application/octet-stream',
-        cacheControl: 'public, max-age=31536000, immutable',
+        cacheControl: ZERO_CDN_CACHE_HEADERS['Cache-Control'],
         etag: `"${sha256}"`,
         extraHeaders: {
+          ...ZERO_CDN_CACHE_HEADERS,
           'X-TabGrid-Sha256': sha256
         }
       });
@@ -1983,7 +2543,8 @@ export function createCoordinatorServer(
         taskArtifactsDir,
         encodeURIComponent(nameRes.name),
         {
-          cacheControl: 'no-cache',
+          cacheControl: ZERO_CDN_CACHE_HEADERS['Cache-Control'],
+          extraHeaders: { ...ZERO_CDN_CACHE_HEADERS },
           sandboxActiveContent: true
         }
       );
@@ -2512,6 +3073,8 @@ export function createCoordinatorServer(
       }
       const relPath = rawPathname.slice('/assets'.length);
       const outcome = await serveStaticFile(req, res, assetsDir, relPath, {
+        cacheControl: ZERO_CDN_CACHE_HEADERS['Cache-Control'],
+        extraHeaders: { ...ZERO_CDN_CACHE_HEADERS },
         sandboxActiveContent: true
       });
       if (outcome === 'served') {
@@ -2892,9 +3455,28 @@ export function createCoordinatorServer(
         }
         return;
       }
+      const reqUrl = req.url ?? '';
+      const errorExtraHeaders =
+        reqUrl === '/api/assets' ||
+        reqUrl.startsWith('/api/assets/') ||
+        reqUrl.startsWith('/api/assets?')
+          ? ZERO_CDN_CACHE_HEADERS
+          : undefined;
       if (err instanceof UploadPayloadTooLargeError) {
         res.setHeader('Connection', 'close');
-        sendJson(res, 413, { error: err.message });
+        sendJson(res, 413, { error: err.message }, errorExtraHeaders);
+        return;
+      }
+      if (err instanceof AssetTokenValidationError || err instanceof AssetBadRequestError) {
+        sendJson(res, 400, { error: err.message }, errorExtraHeaders);
+        return;
+      }
+      if (err instanceof AssetForbiddenError) {
+        sendJson(res, 403, { error: err.message }, errorExtraHeaders);
+        return;
+      }
+      if (err instanceof AssetNotFoundError) {
+        sendJson(res, 404, { error: err.message }, errorExtraHeaders);
         return;
       }
       if (err instanceof HttpError) {
@@ -2911,19 +3493,19 @@ export function createCoordinatorServer(
         }
         const clientMessage =
           err.statusCode === 500 ? 'Internal Server Error' : err.message;
-        sendJson(res, err.statusCode, { error: clientMessage });
+        sendJson(res, err.statusCode, { error: clientMessage }, errorExtraHeaders);
         return;
       }
       if (err instanceof ValidationError) {
-        sendJson(res, 400, { error: err.message });
+        sendJson(res, 400, { error: err.message }, errorExtraHeaders);
         return;
       }
       if (err instanceof NotFoundError) {
-        sendJson(res, 404, { error: err.message });
+        sendJson(res, 404, { error: err.message }, errorExtraHeaders);
         return;
       }
       if (err instanceof ConflictError) {
-        sendJson(res, 409, { error: err.message });
+        sendJson(res, 409, { error: err.message }, errorExtraHeaders);
         return;
       }
       if (isClientAbortError(req, res, err)) {
@@ -2935,7 +3517,7 @@ export function createCoordinatorServer(
       const message = err instanceof Error ? err.message : 'Internal Server Error';
       const stack = err instanceof Error ? err.stack : undefined;
       recordHttp5xxDiagnostic(store, req, 500, message, stack);
-      sendJson(res, 500, { error: 'Internal Server Error' });
+      sendJson(res, 500, { error: 'Internal Server Error' }, errorExtraHeaders);
     });
   };
 
@@ -2949,6 +3531,18 @@ export function createCoordinatorServer(
       }
     } catch {
       // Keep the reaper loop resilient across transient errors.
+    }
+    if (assetsDir && casIndex && !assetGcRunning) {
+      const now = Date.now();
+      if (now - lastAssetGcAt >= ASSET_GC_INTERVAL_MS) {
+        lastAssetGcAt = now;
+        assetGcRunning = true;
+        void pruneAssets(assetsDir, casIndex, { expiredOnly: true, nowMs: now })
+          .catch(() => undefined)
+          .finally(() => {
+            assetGcRunning = false;
+          });
+      }
     }
   };
 

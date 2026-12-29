@@ -27,6 +27,17 @@ import {
   type WorkloadProfile
 } from '@tabgrid/protocol';
 import {
+  buildFreezeRules,
+  CloudBridge,
+  ColabAdapter,
+  createFreezeRule,
+  KaggleAdapter,
+  ModalAdapter,
+  type CloudProviderAdapter,
+  type CloudProviderName,
+  type ProviderFreezeRule
+} from './cloud/index.js';
+import {
   runTerminalWorker,
   type TerminalWorkerOptions
 } from './node_worker.js';
@@ -64,7 +75,14 @@ const BOOLEAN_FLAGS = new Set([
   'logs',
   'when-idle',
   'hard',
-  'ephemeral-id'
+  'ephemeral-id',
+  'allow-cloud-burst',
+  'high-mem',
+  'encrypt-assets',
+  'dry-run',
+  'expired-only',
+  'verify-sha256',
+  'once'
 ]);
 
 const GLOBAL_FLAGS = new Set([
@@ -140,6 +158,7 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'require-f16',
     'require-wasm-simd',
     'require-npu',
+    'allow-cloud-burst',
     'min-cores',
     'min-ram',
     'min-buffer-bytes',
@@ -159,6 +178,7 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'tags',
     'tag',
     'gpu',
+    'allow-cloud-burst',
     'timeout',
     'name',
     'owner',
@@ -180,7 +200,38 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'timeout',
     'poll',
     'wait',
+    'allow-cloud-burst',
     'dry-run-plan'
+  ]),
+  'cloud-bridge': new Set([
+    'provider',
+    'gpu',
+    'high-mem',
+    'name',
+    'coalesce-batch',
+    'public-url',
+    'cli-bin',
+    'kaggle-user',
+    'max-slots',
+    'timeout',
+    'poll',
+    'freeze-provider',
+    'until',
+    'encrypt-assets',
+    'once',
+    'tag',
+    'tags'
+  ]),
+  assets: new Set([
+    'sha256',
+    'size-bytes',
+    'ttl',
+    'job',
+    'label',
+    'verify-sha256',
+    'expired-only',
+    'older-than',
+    'dry-run'
   ]),
   plan: new Set([]),
   jobs: new Set([]),
@@ -1002,6 +1053,7 @@ export function buildJobSpecFromFlags(flags: ParsedCliArgs['flags']): JobSpec {
   if (getBoolFlag(flags, 'require-f16')) requirements.shaderF16 = true;
   if (getBoolFlag(flags, 'require-wasm-simd')) requirements.wasmSimd = true;
   if (getBoolFlag(flags, 'require-npu')) requirements.npu = true;
+  if (getBoolFlag(flags, 'allow-cloud-burst')) requirements.allowCloudBurst = true;
 
   const minCores = getNumberFlag(flags, 'min-cores');
   if (minCores !== undefined) requirements.minCores = minCores;
@@ -1194,6 +1246,9 @@ export function buildTrainJobSpec(flags: ParsedCliArgs['flags']): {
     requireCommand: true,
     requireNativeGpu
   };
+  if (getBoolFlag(flags, 'allow-cloud-burst')) {
+    requirements.allowCloudBurst = true;
+  }
   if (tags.length > 0) {
     requirements.tags = tags;
   }
@@ -1549,6 +1604,8 @@ const CLI_COMMANDS = [
   'enqueue',
   'train',
   'run',
+  'cloud-bridge',
+  'assets',
   'plan',
   'jobs',
   'status',
@@ -1613,19 +1670,30 @@ Commands:
                      [--entrypoint <url>] [--payload <json>]
                      [--priority N] [--max-attempts N] [--timeout-ms N]
                      [--require-webgpu] [--require-f16] [--require-wasm-simd] [--require-npu]
+                     [--allow-cloud-burst]
                      [--min-cores N] [--min-ram N] [--min-buffer-bytes N] [--min-disk-bytes N]
                      [--min-cpu-gflops N] [--min-gpu-gflops N] [--tag <t>]
                      [--owner <agentId>] [--wait] [--timeout 300] [--poll 1000]
   train              Enqueue a trusted native command or training task
                      --cmd "<program>" [--args "<arg1> ..."] [--cwd <dir>]
-                     [--tags cuda,mlx] [--gpu] [--timeout <sec>]
+                     [--tags cuda,mlx] [--gpu] [--allow-cloud-burst] [--timeout <sec>]
                      [--name <name>] [--owner <agentId>] [--wait] [--poll 1000] [--json]
   run <entrypoint>   Zero-ceremony 1-command run for .py, .mjs/.js, .onnx, or .wasm
                      [--shards auto|N] [--profile auto|cpu-light|cpu-heavy|gpu-infer|gpu-train|onnx-web|wasm-cpu|python-ml]
                      [--asset <path|id=path|url>] [--name <str>] [--cwd <dir>]
                      [--env KEY=VAL] [--tag <t>] [--tags <csv>] [--owner <agentId>]
                      [--priority N] [--max-attempts N] [--timeout <sec>] [--poll 1000]
-                     [--wait] [--dry-run-plan] [--json] [-- <script-args...>]
+                     [--wait] [--allow-cloud-burst] [--dry-run-plan] [--json] [-- <script-args...>]
+  cloud-bridge       Run a ToS-safe host-side cloud batch bridge (zero persistent VM daemons)
+                     --provider colab|kaggle|modal [--gpu <H100|A100|A10G|L4|T4>] [--high-mem]
+                     [--name <workerName>] [--coalesce-batch <N>] [--public-url <https://...>]
+                     [--cli-bin <path>] [--kaggle-user <user>] [--max-slots <N>]
+                     [--freeze-provider <name> --until <ISO8601>] [--encrypt-assets]
+                     [--timeout <sec>] [--poll <ms>] [--tag <t>] [--once] [--json]
+  assets             Manage zero-copy local assets and TTL/GC pruning (loopback-only)
+                     register-local <absPath> [--sha256 <hex>] [--size-bytes <N>] [--ttl <dur>]
+                                    [--job <jobId>] [--label <str>] [--verify-sha256] [--json]
+                     prune [--expired-only] [--older-than <dur>] [--dry-run] [--json]
   plan <file|->      Dry-run fleet makespan planner for a JobSpec JSON (or stdin '-')
                      [--json]
   jobs               List all jobs
@@ -2575,6 +2643,7 @@ export async function runCli(
         let coord: ReturnType<typeof createCoordinatorServer>;
         let url: string;
         try {
+          const rawEnvAssetTokenSecret = env.TABGRID_ASSET_TOKEN_SECRET?.trim();
           const serverOpts: CoordinatorServerOptions & { authToken?: string } = {
             store,
             assetsDir: path.resolve(assetsDir),
@@ -2584,6 +2653,7 @@ export async function runCli(
             trustProxy,
             reaperIntervalMs,
             ...(authToken ? { authToken } : {}),
+            ...(rawEnvAssetTokenSecret ? { assetTokenSecret: rawEnvAssetTokenSecret } : {}),
             ...(tls ? { tls } : {})
           };
           coord = createCoordinatorServer(serverOpts);
@@ -3341,6 +3411,9 @@ export async function runCli(
         if (executor === 'command') {
           explicitRequirements.requireCommand = true;
         }
+        if (getBoolFlag(parsed.flags, 'allow-cloud-burst')) {
+          explicitRequirements.allowCloudBurst = true;
+        }
         const expandedProfile = expandWorkloadProfile(
           resolvedProfile,
           previewDefaultAssets.length > 0 ? previewDefaultAssets : undefined,
@@ -3620,6 +3693,285 @@ export async function runCli(
           );
         }
         return 0;
+      }
+
+      case 'cloud-bridge': {
+        const rawProvider = getStringFlag(parsed.flags, 'provider')?.trim().toLowerCase();
+        if (
+          rawProvider !== 'colab' &&
+          rawProvider !== 'kaggle' &&
+          rawProvider !== 'modal'
+        ) {
+          throw new Error(
+            'cloud-bridge requires --provider <colab|kaggle|modal>'
+          );
+        }
+        const provider: CloudProviderName = rawProvider;
+        const gpu = getStringFlag(parsed.flags, 'gpu')?.trim().toUpperCase();
+        const highMem = getBoolFlag(parsed.flags, 'high-mem');
+        const workerName = getStringFlag(parsed.flags, 'name')?.trim();
+        const coalesceBatch = getNumberFlag(parsed.flags, 'coalesce-batch') ?? 4;
+        if (!Number.isInteger(coalesceBatch) || coalesceBatch < 1 || coalesceBatch > 64) {
+          throw new Error('--coalesce-batch must be an integer between 1 and 64');
+        }
+        const publicUrl = getStringFlag(parsed.flags, 'public-url')?.trim();
+        const cliBin = getStringFlag(parsed.flags, 'cli-bin')?.trim();
+        const kaggleUser =
+          getStringFlag(parsed.flags, 'kaggle-user')?.trim() ??
+          env.KAGGLE_USERNAME?.trim();
+        const maxSlots = getNumberFlag(parsed.flags, 'max-slots');
+        if (
+          maxSlots !== undefined &&
+          (!Number.isInteger(maxSlots) || maxSlots < 1 || maxSlots > 16)
+        ) {
+          throw new Error('--max-slots must be an integer between 1 and 16');
+        }
+        const timeoutSec = getNumberFlag(parsed.flags, 'timeout');
+        if (timeoutSec !== undefined && timeoutSec <= 0) {
+          throw new Error('--timeout must be a finite number > 0');
+        }
+        const pollMs = getNumberFlag(parsed.flags, 'poll');
+        if (pollMs !== undefined && pollMs < 10) {
+          throw new Error('--poll must be a finite number >= 10');
+        }
+        const freezeProviderRaw = getStringFlag(parsed.flags, 'freeze-provider')
+          ?.trim()
+          .toLowerCase();
+        const untilRaw = getStringFlag(parsed.flags, 'until')?.trim();
+        if (Boolean(freezeProviderRaw) !== Boolean(untilRaw)) {
+          throw new Error(
+            '--freeze-provider and --until must be provided together'
+          );
+        }
+        const cliFreezeRules: ProviderFreezeRule[] = [];
+        if (freezeProviderRaw && untilRaw) {
+          if (
+            freezeProviderRaw !== 'colab' &&
+            freezeProviderRaw !== 'kaggle' &&
+            freezeProviderRaw !== 'modal'
+          ) {
+            throw new Error(
+              `Invalid --freeze-provider "${freezeProviderRaw}". Expected colab, kaggle, or modal.`
+            );
+          }
+          cliFreezeRules.push(createFreezeRule(freezeProviderRaw, untilRaw));
+        }
+        const freezeRules = buildFreezeRules(
+          cliFreezeRules,
+          env.TABGRID_CLOUD_FREEZE,
+          false
+        );
+        const encryptAssets = getBoolFlag(parsed.flags, 'encrypt-assets');
+        const once = getBoolFlag(parsed.flags, 'once');
+        const tags = mergeUniqueStrings([
+          ...getCsvFlag(parsed.flags, 'tags'),
+          ...getCsvFlag(parsed.flags, 'tag')
+        ]);
+
+        let adapter: CloudProviderAdapter;
+        if (provider === 'colab') {
+          adapter = new ColabAdapter({
+            ...(cliBin ? { cliBin } : {}),
+            ...(gpu ? { gpu } : {}),
+            ...(highMem ? { highMem } : {}),
+            ...(maxSlots !== undefined ? { maxSlots } : {}),
+            freezeRules,
+            ...(tags.length > 0 ? { tags } : {})
+          });
+        } else if (provider === 'kaggle') {
+          adapter = new KaggleAdapter({
+            ...(cliBin ? { cliBin } : {}),
+            ...(kaggleUser ? { kaggleUser } : {}),
+            ...(pollMs !== undefined ? { pollIntervalMs: pollMs } : {}),
+            freezeRules,
+            ...(tags.length > 0 ? { tags } : {})
+          });
+        } else {
+          adapter = new ModalAdapter({
+            ...(cliBin ? { cliBin } : {}),
+            ...(gpu ? { gpu } : {}),
+            ...(timeoutSec !== undefined ? { timeoutSec: Math.round(timeoutSec) } : {}),
+            freezeRules,
+            ...(tags.length > 0 ? { tags } : {})
+          });
+        }
+
+        const bridge = new CloudBridge(
+          {
+            coordinatorUrl: baseUrl,
+            ...(publicUrl ? { publicUrl } : {}),
+            provider,
+            ...(workerName ? { workerName } : {}),
+            ...(authToken ? { authToken } : {}),
+            ...(cfAccess.clientId ? { cfAccessClientId: cfAccess.clientId } : {}),
+            ...(cfAccess.clientSecret
+              ? { cfAccessClientSecret: cfAccess.clientSecret }
+              : {}),
+            coalesceBatch,
+            ...(pollMs !== undefined ? { pollIntervalMs: pollMs } : {}),
+            encryptAssets,
+            freezeRules,
+            fetchFn
+          },
+          adapter
+        );
+
+        if (once) {
+          await bridge.registerWorker();
+          const outcome = await bridge.runOnce();
+          await bridge.stop();
+          if (jsonMode) {
+            io.stdout(JSON.stringify(outcome));
+          } else {
+            const detailSuffix =
+              outcome.status === 'unavailable' && outcome.availability.reason
+                ? ` (${outcome.availability.reason}${
+                    outcome.availability.detail
+                      ? `: ${outcome.availability.detail}`
+                      : ''
+                  })`
+                : '';
+            io.stdout(
+              `cloud-bridge (${provider}) runOnce: status=${outcome.status}${detailSuffix}`
+            );
+          }
+          return 0;
+        }
+
+        if (jsonMode) {
+          io.stdout(
+            JSON.stringify({
+              event: 'starting',
+              provider,
+              coordinatorUrl: baseUrl,
+              publicUrl: publicUrl ?? baseUrl,
+              coalesceBatch,
+              encryptAssets
+            })
+          );
+        } else {
+          io.stdout(
+            `TabGrid cloud-bridge started for provider=${provider} (coalesceBatch=${coalesceBatch}, coordinator=${baseUrl})`
+          );
+        }
+        await bridge.start();
+        await new Promise<void>((resolve) => {
+          let stopping = false;
+          const shutdown = (): void => {
+            if (stopping) {
+              return;
+            }
+            stopping = true;
+            process.removeListener('SIGINT', shutdown);
+            process.removeListener('SIGTERM', shutdown);
+            void bridge.stop().finally(resolve);
+          };
+          process.on('SIGINT', shutdown);
+          process.on('SIGTERM', shutdown);
+        });
+        return 0;
+      }
+
+      case 'assets': {
+        const subcommand = parsed.positionals[0];
+        if (subcommand === 'register-local') {
+          const targetPath = parsed.positionals[1];
+          if (!targetPath || parsed.positionals.length > 2) {
+            throw new Error(
+              'assets register-local requires <absPath> (e.g. tabgrid assets register-local D:\\tmp\\shard.tar)'
+            );
+          }
+          const body: Record<string, unknown> = {
+            path: targetPath
+          };
+          const sha256 = getStringFlag(parsed.flags, 'sha256')?.trim();
+          if (sha256) body.sha256 = sha256;
+          const sizeBytes = getNumberFlag(parsed.flags, 'size-bytes');
+          if (sizeBytes !== undefined) body.sizeBytes = sizeBytes;
+          const ttlRaw = getStringFlag(parsed.flags, 'ttl')?.trim();
+          if (ttlRaw) {
+            const now = Date.now();
+            body.ttlMs = Math.max(0, now - parseDurationSince(ttlRaw, now));
+          }
+          const jobId = getStringFlag(parsed.flags, 'job')?.trim();
+          if (jobId) body.jobId = jobId;
+          const label = getStringFlag(parsed.flags, 'label')?.trim();
+          if (label) body.label = label;
+          if (getBoolFlag(parsed.flags, 'verify-sha256')) {
+            body.verifySha256 = true;
+          }
+          const data = await fetchJson<{
+            sha256: string;
+            bytes: number;
+            url: string;
+            kind: string;
+            expiresAt?: number;
+          }>(
+            fetchFn,
+            `${baseUrl}/api/assets/register-local`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body)
+            },
+            authToken,
+            cfAccess
+          );
+          if (jsonMode) {
+            io.stdout(JSON.stringify(data));
+          } else {
+            io.stdout(
+              `Registered local asset ${data.sha256} (${formatBytes(data.bytes)}) -> ${data.url}`
+            );
+          }
+          return 0;
+        }
+        if (subcommand === 'prune') {
+          if (parsed.positionals.length > 1) {
+            throw new Error('assets prune takes no positional arguments');
+          }
+          const body: Record<string, unknown> = {};
+          if (getBoolFlag(parsed.flags, 'expired-only')) {
+            body.expiredOnly = true;
+          }
+          const olderThanRaw = getStringFlag(parsed.flags, 'older-than')?.trim();
+          if (olderThanRaw) {
+            const now = Date.now();
+            body.olderThanMs = Math.max(0, now - parseDurationSince(olderThanRaw, now));
+          }
+          if (getBoolFlag(parsed.flags, 'dry-run')) {
+            body.dryRun = true;
+          }
+          const data = await fetchJson<{
+            ok: boolean;
+            dryRun: boolean;
+            deletedCasCount: number;
+            deletedLocalRefCount: number;
+            deletedUploadCount: number;
+            reclaimedBytes: number;
+          }>(
+            fetchFn,
+            `${baseUrl}/api/assets/prune`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body)
+            },
+            authToken,
+            cfAccess
+          );
+          if (jsonMode) {
+            io.stdout(JSON.stringify(data));
+          } else {
+            io.stdout(
+              `${data.dryRun ? '[dry-run] Would prune' : 'Pruned'} ${data.deletedCasCount} CAS blob(s), ${data.deletedLocalRefCount} local ref(s), ${data.deletedUploadCount} upload dir(s) (reclaimed ${formatBytes(data.reclaimedBytes)}).`
+            );
+          }
+          return 0;
+        }
+        throw new Error(
+          'assets requires subcommand "register-local <absPath>" or "prune"'
+        );
       }
 
       case 'plan': {

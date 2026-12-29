@@ -117,6 +117,7 @@ const VALID_REQUIREMENT_KEYS: ReadonlySet<string> = new Set([
   'npu',
   'requireCommand',
   'requireNativeGpu',
+  'allowCloudBurst',
   'allowSoftwareWebGpu',
   'gpuExclusive',
   'minCores',
@@ -280,6 +281,7 @@ export function validateRequirements(
     'npu',
     'requireCommand',
     'requireNativeGpu',
+    'allowCloudBurst',
     'allowSoftwareWebGpu',
     'gpuExclusive'
   ] as const) {
@@ -741,6 +743,18 @@ function validateAsset(value: unknown, field: string): ValidationResult<AssetRef
     }
     asset.cacheKey = value.cacheKey.trim();
   }
+  if (value.ephemeralRamOnly !== undefined) {
+    if (typeof value.ephemeralRamOnly !== 'boolean') {
+      return err(`${field}.ephemeralRamOnly must be a boolean`);
+    }
+    asset.ephemeralRamOnly = value.ephemeralRamOnly;
+  }
+  if (value.encryption !== undefined) {
+    if (value.encryption !== 'aes256gcm') {
+      return err(`${field}.encryption must be 'aes256gcm'`);
+    }
+    asset.encryption = value.encryption;
+  }
 
   return ok(asset);
 }
@@ -1112,6 +1126,34 @@ export function validateCapabilities(
       return err('capabilities.commandExec must be a boolean');
     }
     out.commandExec = input.commandExec;
+  }
+
+  if (input.cloudBridge !== undefined) {
+    if (typeof input.cloudBridge !== 'boolean') {
+      return err('capabilities.cloudBridge must be a boolean');
+    }
+    out.cloudBridge = input.cloudBridge;
+  }
+
+  if (input.cloudProvider !== undefined) {
+    if (typeof input.cloudProvider !== 'string') {
+      return err('capabilities.cloudProvider must be a string');
+    }
+    const trimmedProvider = input.cloudProvider.trim();
+    if (trimmedProvider.length === 0) {
+      return err('capabilities.cloudProvider must be a non-empty string');
+    }
+    if (trimmedProvider.length > 64) {
+      return err('capabilities.cloudProvider must not exceed 64 characters');
+    }
+    out.cloudProvider = trimmedProvider;
+  }
+
+  if (input.bf16 !== undefined) {
+    if (typeof input.bf16 !== 'boolean') {
+      return err('capabilities.bf16 must be a boolean');
+    }
+    out.bf16 = input.bf16;
   }
 
   if (input.workerVersion !== undefined) {

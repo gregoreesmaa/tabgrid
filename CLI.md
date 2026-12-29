@@ -306,6 +306,58 @@ When assets include `sizeBytes`, `expandWorkloadProfile` also derives a default 
 
 ---
 
+### `cloud-bridge`
+
+Run a ToS-safe host-side cloud batch bridge locally against the coordinator. Zero persistent worker daemons are placed inside Colab, Kaggle, or Modal VMs: each batch provisions a single one-shot official CLI execution (`colab`, `kaggle`, or `modal`), runs `tabgrid_cloud_runner.py` (pure Python 3 stdlib + optional `cryptography`), and tears down immediately on drain.
+
+| Flag | Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `--provider <name>` | – | *(required)* | Cloud provider: `colab`, `kaggle`, or `modal` |
+| `--gpu <variant>` | – | Provider default | Target accelerator (`H100`, `A100`, `A10G`, `L4`, `T4`) |
+| `--high-mem` | – | `false` | Request Colab high-RAM shape (omitted on `L4`; auto-retries without on shape errors) |
+| `--name <workerName>` | – | Auto | Display name for the virtual cloud bridge worker |
+| `--coalesce-batch <N>` | – | `4` | Max same-job shards coalesced into one VM boot (`1`–`64`) |
+| `--public-url <url>` | – | `--url` | External coordinator URL (e.g. `https://tabgrid.eesmaa.eu`) used by cloud VMs while control traffic stays local |
+| `--cli-bin <path>` | `TABGRID_COLAB_BIN` | Auto-resolved | Explicit path to `colab`, `kaggle`, or `modal` CLI binary |
+| `--kaggle-user <user>` | `KAGGLE_USERNAME` | – | Kaggle username for `<user>/<slug>` kernel IDs |
+| `--max-slots <N>` | – | `1` | Max concurrent active Colab assignments (`1`–`16`) |
+| `--freeze-provider <name>` | `TABGRID_CLOUD_FREEZE` | `colab` through `2027-01-01T00:00:00+02:00` | Freeze provider allocations until `--until <ISO8601>` |
+| `--until <ISO8601>` | `TABGRID_CLOUD_FREEZE` | `2027-01-01T00:00:00+02:00` | Expiration timestamp for `--freeze-provider` |
+| `--encrypt-assets` | – | `false` | Force per-job `TGE1` AES-256-GCM envelope encryption for all batch assets |
+| `--timeout <sec>` | – | Provider default | Batch execution timeout in seconds |
+| `--poll <ms>` | – | Provider default | Claim/status poll interval in milliseconds (`>= 10`) |
+| `--tag <t>` / `--tags <csv>` | – | – | Extra capability tags on the virtual bridge worker |
+| `--once` | – | `false` | Run a single claim/batch cycle and exit |
+| `--json` | – | `false` | Emit structured JSON output |
+
+```bash
+# Start a Modal L4 host-side bridge pointing cloud VMs at the Cloudflare tunnel
+tabgrid cloud-bridge --provider modal --gpu L4 --coalesce-batch 4 \
+  --url http://127.0.0.1:8765 --public-url https://tabgrid.eesmaa.eu
+
+# Opt a job into cloud bursting (routine LAN jobs never spill to cloud workers)
+tabgrid run ./train.py --profile python-ml --allow-cloud-burst --tag modal-l4 --shards 4 --wait
+```
+
+> **Mandatory December 2026 Colab Freeze:** `colab` allocations are blocked by default until `2027-01-01T00:00:00+02:00` (`DEFAULT_COLAB_FREEZE_UNTIL`) to prevent accidental CU burn.
+
+---
+
+### `assets`
+
+Manage zero-copy local asset registration and TTL/GC pruning (strict loopback-only endpoints; proxied Cloudflare headers are rejected with `403`).
+
+```bash
+# Register an existing local immutable shard without copying into assets/cas/
+tabgrid assets register-local D:\tmp\shard_0000.tar --ttl 24h --verify-sha256 --json
+
+# Dry-run or execute asset/upload garbage collection (never deletes external local-ref files)
+tabgrid assets prune --expired-only --dry-run --json
+tabgrid assets prune --older-than 7d --json
+```
+
+---
+
 ### `plan <file|->`
 
 Run a dry-run HEFT/Min-Min makespan simulation (`POST /api/scheduler/plan`) for a `JobSpec` JSON file (or `-` from stdin) against the live fleet and EWMA throughput statistics, without creating a job.
@@ -559,7 +611,21 @@ tabgrid --version --json
 When `--assets` is configured on `tabgrid serve`, the coordinator exposes HTTP endpoints for uploading reusable inputs and downloading binary task outputs without embedding large payloads in JSON:
 
 - **Content-Addressed Asset Store (`POST /api/assets`, `GET|HEAD /api/assets/cas/:sha256`):**
-  Stream raw bytes up to `256 MiB` (default). The coordinator computes the SHA-256 digest atomically, deduplicates identical payloads (`201 Created` on new upload, `200 OK` with `deduplicated: true` on hit), and serves immutable content at `/api/assets/cas/<sha256>` with `ETag: "<sha256>"` and `X-TabGrid-Sha256`.
+  Stream raw bytes up to `256 MiB` (default). The coordinator computes the SHA-256 digest atomically, deduplicates identical payloads (`201 Created` on new upload, `200 OK` with `deduplicated: true` on hit), and serves content at `/api/assets/cas/<sha256>` with `ETag: "<sha256>"`, `X-TabGrid-Sha256`, and Zero-CDN-Cache headers (`Cache-Control: no-store, no-cache, must-revalidate, private, max-age=0`, `CDN-Cache-Control: no-store`, `Cloudflare-CDN-Cache-Control: no-store`, `X-Robots-Tag: noindex, noai, noimageai`) so edge CDNs never cache private model weights or datasets.
+
+- **Chunked Multipart CAS Uploads (`<= 32 MiB` parts, Cloudflare-safe):**
+  - `POST /api/assets/upload/init` -> `{ uploadId, maxPartBytes, expiresAt }` (body: `{ partSizeBytes?, totalSizeBytes?, expectedSha256?, ttlMs?, filename?, jobId? }`)
+  - `PUT /api/assets/upload/:uploadId/:partNumber` -> `{ uploadId, partNumber, bytes, sha256 }` (optional `X-Part-Sha256` verification)
+  - `POST /api/assets/upload/:uploadId/complete` -> `{ sha256, bytes, url, deduplicated, partCount, expiresAt? }` (streaming O(1) RAM assembly)
+  - `DELETE /api/assets/upload/:uploadId` -> cleans up staged parts
+
+- **Scoped Per-Job HMAC Capability Tokens & Local Asset Control (strict loopback-only):**
+  - `POST /api/assets/tokens` -> mints short-lived `tgcap_v1.<payload>.<hmac>` tokens scoped strictly to declared `readSha256s`, `readPaths`, and `allowUpload` (with optional ephemeral in-memory AES-256-GCM key for `X-TabGrid-Envelope: aes256gcm` downloads)
+  - `POST /api/assets/register-local` -> registers an existing absolute path in `cas-index.json` with zero file copy
+  - `POST /api/assets/prune` -> prunes expired/old CAS blobs, expired `local-ref` entries (never unlinking external files), and abandoned upload staging dirs
+
+- **Cloud Opt-In Flag (`--allow-cloud-burst`):**
+  Supported on `enqueue`, `train`, and `run` to set `requirements.allowCloudBurst = true`. Routine LAN jobs without `allowCloudBurst: true` or an explicit provider tag (`colab`, `kaggle`, `modal`, `cloud-gpu`, etc.) are never dispatched to `cloudBridge: true` workers.
 
 ```bash
 # Upload an ONNX model or WASM asset to CAS

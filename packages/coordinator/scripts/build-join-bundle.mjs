@@ -1,3 +1,4 @@
+import { copyFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -18,3 +19,8 @@ await build({
   },
   logLevel: 'info'
 });
+
+const cloudRunnerSrc = path.join(pkgDir, 'src', 'cloud', 'tabgrid_cloud_runner.py');
+const cloudRunnerDst = path.join(pkgDir, 'dist', 'cloud', 'tabgrid_cloud_runner.py');
+mkdirSync(path.dirname(cloudRunnerDst), { recursive: true });
+copyFileSync(cloudRunnerSrc, cloudRunnerDst);

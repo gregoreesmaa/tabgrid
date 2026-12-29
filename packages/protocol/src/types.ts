@@ -331,6 +331,12 @@ export interface DeviceCapabilities {
   unifiedMemoryMb?: number;
   /** True when the worker explicitly opts in to trusted `'command'` task execution. */
   commandExec?: boolean;
+  /** True when the worker represents a cloud provider bridge requiring explicit opt-in. */
+  cloudBridge?: boolean;
+  /** Optional cloud provider identifier advertised by a cloud bridge worker (e.g. "colab", "kaggle", "modal"). */
+  cloudProvider?: string;
+  /** True when the worker supports bfloat16 (BF16) compute. */
+  bf16?: boolean;
   /** Worker code or bundle version identifier (e.g. "cli-a1b2c3d4" or "ui-BI91gxr6"). */
   workerVersion?: string;
   /** Optional per-asset byte ceiling advertised by memory-constrained workers (e.g. 32 MiB on iOS/iPadOS). */
@@ -354,6 +360,8 @@ export interface TaskRequirements {
   npu?: boolean;
   requireCommand?: boolean;
   requireNativeGpu?: boolean;
+  /** Explicitly allow (true) or forbid (false) routing to cloud bridge workers. */
+  allowCloudBurst?: boolean;
   /** Allow software WebGPU renderers (e.g. SwiftShader, llvmpipe) when `webgpu: true`. */
   allowSoftwareWebGpu?: boolean;
   /** Hint/constraint requesting exclusive GPU access on the worker. */
@@ -416,6 +424,10 @@ export interface AssetRef {
   sha256?: string;
   sizeBytes?: number;
   cacheKey?: string;
+  /** Hint that the asset must remain in volatile RAM only and never be persisted to disk. */
+  ephemeralRamOnly?: boolean;
+  /** Optional encryption envelope format applied to the asset payload. */
+  encryption?: 'aes256gcm';
 }
 
 export interface TaskSpecBase {

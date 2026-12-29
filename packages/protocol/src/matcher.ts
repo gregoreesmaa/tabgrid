@@ -27,6 +27,25 @@ const GPU_REQUIREMENT_TAGS = new Set([
   'metal'
 ]);
 
+const CLOUD_BURST_OPT_IN_TAGS = new Set([
+  'cloud',
+  'cloud-gpu',
+  'cloud-bridge',
+  'colab',
+  'colab-h100',
+  'colab-a100',
+  'colab-l4',
+  'colab-t4',
+  'kaggle',
+  'kaggle-t4',
+  'kaggle-2xt4',
+  'modal',
+  'modal-l4',
+  'modal-a10g',
+  'modal-a100',
+  'modal-h100'
+]);
+
 const SOFTWARE_GPU_RENDERER_RE =
   /swiftshader|llvmpipe|softpipe|lavapipe|microsoft basic render/i;
 
@@ -116,6 +135,39 @@ export function matchesRequirements(
     }
   }
 
+  const workerTags = workerTagsSet ?? new Set(caps.tags.map(normalizeTag));
+  const isCloudWorker =
+    caps.cloudBridge === true ||
+    workerTags.has('cloud-bridge') ||
+    workerTags.has('cloud-gpu');
+
+  if (isCloudWorker) {
+    if (req?.allowCloudBurst === false) {
+      reasons.push(
+        'Cloud bridge worker rejected because requirements.allowCloudBurst is false'
+      );
+    } else {
+      const normalizedProvider = caps.cloudProvider
+        ? normalizeTag(caps.cloudProvider)
+        : '';
+      const hasCloudTag = Boolean(
+        req?.tags?.some((t) => {
+          const n = normalizeTag(t);
+          if (n.length === 0) return false;
+          return (
+            CLOUD_BURST_OPT_IN_TAGS.has(n) ||
+            (normalizedProvider.length > 0 && n === normalizedProvider)
+          );
+        })
+      );
+      if (req?.allowCloudBurst !== true && !hasCloudTag) {
+        reasons.push(
+          'Cloud bridge worker requires explicit opt-in (requirements.allowCloudBurst: true or a cloud provider tag)'
+        );
+      }
+    }
+  }
+
   if (!req) {
     return { ok: reasons.length === 0, reasons };
   }
@@ -186,7 +238,6 @@ export function matchesRequirements(
   }
 
   if (req.tags && req.tags.length > 0) {
-    const workerTags = workerTagsSet ?? new Set(caps.tags.map(normalizeTag));
     for (const requiredTag of req.tags) {
       const normalized = normalizeTag(requiredTag);
       if (normalized.length > 0 && !workerTags.has(normalized)) {
@@ -473,6 +524,7 @@ function mergeRequirementLayers(
     if (layer.npu !== undefined) out.npu = layer.npu;
     if (layer.requireCommand !== undefined) out.requireCommand = layer.requireCommand;
     if (layer.requireNativeGpu !== undefined) out.requireNativeGpu = layer.requireNativeGpu;
+    if (layer.allowCloudBurst !== undefined) out.allowCloudBurst = layer.allowCloudBurst;
     if (layer.allowSoftwareWebGpu !== undefined) {
       out.allowSoftwareWebGpu = layer.allowSoftwareWebGpu;
     }

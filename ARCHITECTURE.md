@@ -184,13 +184,15 @@ See [docs/protocol.md](docs/protocol.md) for exact event payloads and wire frami
 - On cache miss, streams the HTTP response with progress callbacks, validates `sha256` when supplied (aborting storage on mismatch), and persists the bytes to OPFS.
 - Automatically falls back to an in-memory `Map` when OPFS is unavailable (Node CLI workers, restricted private browsing contexts, or quota errors).
 
-### Content-Addressed Asset Store (CAS)
+### Content-Addressed Asset Store (CAS) & Cloud Data Plane
 
-`storeContentAddressedAsset` (`packages/coordinator/src/assets.ts`) backs `POST /api/assets` and `GET|HEAD /api/assets/cas/:sha256`:
+`storeContentAddressedAsset`, `CasAssetIndex`, and the chunked upload helpers (`packages/coordinator/src/assets.ts`) plus `AssetTokenService` (`packages/coordinator/src/asset_tokens.ts`) turn the coordinator into a high-throughput cloud data plane:
 
-- Streams incoming binary uploads through a SHA-256 hasher into `<assetsDir>/cas/.tmp-<uuid>` while enforcing `maxAssetUploadBytes` (default `256 MiB`, HTTP `413` on overflow).
-- Atomically renames the file to `<assetsDir>/cas/<sha256>` or unlinks the temp file when an identical digest already exists (`201 Created` on insert, `200 OK` with `deduplicated: true` on hit).
-- Serves immutable CAS blobs (`Cache-Control: public, max-age=31536000, immutable`, `ETag: "<sha256>"`, `X-TabGrid-Sha256`) with HTTP `Range` support.
+- **Single-Stream Upload (`POST /api/assets`):** Streams binary uploads through a SHA-256 hasher into `<assetsDir>/cas/.tmp-<uuid>` (default `256 MiB` cap), atomically renames to `<assetsDir>/cas/<sha256>`, and deduplicates hits (`201` / `200`).
+- **Chunked Multipart Upload (`/api/assets/upload/init`, `PUT /api/assets/upload/:uploadId/:partNumber`, `POST .../complete`, `DELETE ...`):** Keeps individual HTTP bodies `<= 32 MiB` (safely under Cloudflare's `100 MiB` proxy limit), validates optional `X-Part-Sha256`, and assembles contiguous parts in O(1) RAM before atomic promotion to CAS.
+- **Zero-Copy Local Registration (`POST /api/assets/register-local`):** Strict loopback-only endpoint recording immutable external file references (`local-ref`) in `<assetsDir>/cas-index.json` (serialized atomic writes) without copying multi-GB shards into `assets/cas/`. Pruning (`POST /api/assets/prune` and 60 s throttled reaper GC) removes expired index entries, expired CAS blobs, and abandoned uploads while never unlinking external user files.
+- **Zero-CDN-Cache Headers:** All `/api/assets/*`, `/assets/*`, and `/api/tasks/:id/artifacts/:name` responses unconditionally send `Cache-Control: no-store, no-cache, must-revalidate, private, max-age=0`, `CDN-Cache-Control: no-store`, `Cloudflare-CDN-Cache-Control: no-store`, and `X-Robots-Tag: noindex, noai, noimageai`.
+- **Scoped Per-Job HMAC Capability Tokens & `TGE1` Envelope Encryption:** `POST /api/assets/tokens` (strict loopback-only, rejecting proxied headers and `tgcap_v1.` tokens) mints short-lived `tgcap_v1.<base64url(json)>.<base64url(hmac)>` tokens granting read access only to declared `readSha256s` / `readPaths` and scoped multipart upload (`jobId`-locked). Optional `encrypt: true` generates an in-memory 32-byte AES-256-GCM key (never persisted to SQLite/disk) for `X-TabGrid-Envelope: aes256gcm` Range slices (`TGE1` + 12B nonce + ciphertext + 16B tag, AAD `${jobId}:${sha256}:${start}-${end}`, `<= 64 MiB` per slice).
 
 ### Binary Task Artifact Store
 
@@ -290,7 +292,22 @@ The browser UI is built on a fast, zero-runtime-overhead toolchain:
 
 ---
 
-## 9. MCP Stdio Server (`@tabgrid/mcp`)
+## 9. ToS-Safe Host-Side Cloud Provider Bridge (`packages/coordinator/src/cloud/`)
+
+To utilize cloud GPUs (Google Colab, Kaggle, Modal) **without** placing persistent `tabgrid join` worker daemons inside Colab or Kaggle VMs, the coordinator ships a host-side bridge architecture:
+
+- **Local Bridge Worker (`CloudBridge`):** Runs locally on the operator machine against `http://127.0.0.1:8765`, registers a virtual worker with `cloudBridge: true`, `cloudProvider`, and `bf16` capabilities, and reads `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` only from host env/config (never stored in SQLite or git).
+- **Explicit Opt-In Gating (`@tabgrid/protocol`):** `matchesRequirements` rejects `cloudBridge: true` (or `cloud-bridge` / `cloud-gpu` tagged) workers for every routine LAN job unless `requirements.allowCloudBurst === true` or an explicit cloud provider tag is set (`allowCloudBurst: false` always overrides tags).
+- **Batch Coalescing & Calendar Freeze Guardrail (`freeze.ts`):** Coalesces up to `--coalesce-batch N` shards sharing a `jobId` into a single one-shot VM invocation. `DEFAULT_COLAB_FREEZE_UNTIL = '2027-01-01T00:00:00+02:00'` blocks live Colab allocations before Jan 1, 2027 by default (configurable via `--freeze-provider` / `--until` and `TABGRID_CLOUD_FREEZE`).
+- **Official CLI Adapters:**
+  - **`ColabAdapter`:** Checks `colab usage` slot caps, provisions `colab new` (omitting `--high-mem` on `L4`, auto-retrying without on shape errors), uploads `tabgrid_cloud_runner.py` + `0600` creds JSON, streams `colab exec --timeout 0` requiring explicit `[tabgrid-cloud-runner] EXIT_RC=0`, and always runs `colab stop` in `finally:` (with 1 retry).
+  - **`KaggleAdapter`:** Advertises `2x T4` (`bf16: false`, `fp16-only`, `20 GiB` working cap), generates private `kernel-metadata.json` with `title === slug`, maps `"Maximum batch GPU session count"` to retryable `CloudSlotBusyError`, polls status while renewing leases, and falls back to `kaggle kernels output` if logs are empty.
+  - **`ModalAdapter`:** Generates an ephemeral `@app.function(gpu=..., timeout=...)` script, streams `modal run`, and exits immediately on batch drain (`$0` idle).
+- **Pure Python 3 Stdlib Runner (`tabgrid_cloud_runner.py`, `< 50 KB`):** Zero Node.js dependency (optional `cryptography` only for `TGE1` `aes256gcm`), unlinks creds immediately after read into memory, scrubs secrets from logs, performs parallel HTTP `Range` downloads (`4`–`8` workers) + chunked multipart uploads (`<= 32 MiB` parts), and enforces fail-closed `/proc/mounts` `tmpfs`/`ramfs` `/dev/shm` verification (with `free >= max(64 MiB, 1.25 * sizeBytes)` and `atexit`/`SIGTERM`/`SIGINT` wipe hooks) whenever `AssetRef.ephemeralRamOnly` is `true`.
+
+---
+
+## 10. MCP Stdio Server (`@tabgrid/mcp`)
 
 `@tabgrid/mcp` (`packages/mcp`) provides a zero-dependency JSON-RPC 2.0 Model Context Protocol server (`tabgrid-mcp` binary, `MCP_PROTOCOL_VERSION = '2024-11-05'`) so AI coding assistants can inspect and control a TabGrid cluster over stdio:
 

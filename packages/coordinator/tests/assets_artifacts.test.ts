@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { ZERO_CDN_CACHE_HEADERS } from '../src/assets.js';
 import { createCoordinatorServer } from '../src/server.js';
 import { GridStore } from '../src/store.js';
 
@@ -166,7 +167,10 @@ describe('Content-addressed asset store and task binary artifact store', () => {
     const dl = await fetch(`${url}/api/assets/cas/${expectedSha}`);
     expect(dl.status).toBe(200);
     expect(dl.headers.get('content-type')).toBe('application/octet-stream');
-    expect(dl.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    expect(dl.headers.get('cache-control')).toBe(ZERO_CDN_CACHE_HEADERS['Cache-Control']);
+    expect(dl.headers.get('cdn-cache-control')).toBe('no-store');
+    expect(dl.headers.get('cloudflare-cdn-cache-control')).toBe('no-store');
+    expect(dl.headers.get('x-robots-tag')).toBe('noindex, noai, noimageai');
     expect(dl.headers.get('etag')).toBe(`"${expectedSha}"`);
     expect(dl.headers.get('x-tabgrid-sha256')).toBe(expectedSha);
     const dlBytes = Buffer.from(await dl.arrayBuffer());
