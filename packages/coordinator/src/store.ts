@@ -1,4 +1,13 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   computeAssetCacheAffinityBonus,
@@ -86,6 +95,41 @@ export interface PruneJobsResult {
   deletedJobIds: string[];
 }
 
+export interface CasRefPointer {
+  __casRef: string;
+  sizeBytes: number;
+}
+
+export interface IncrementalVacuumResult {
+  ran: boolean;
+  autoVacuumMode: number;
+  freelistBefore: number;
+  freelistAfter: number;
+}
+
+export interface DbMaintenanceResult {
+  prunedJobs: PruneJobsResult;
+  vacuum: IncrementalVacuumResult;
+}
+
+export type EnableIncrementalAutoVacuumResult =
+  | {
+      vacuumed: false;
+      reason: 'active_work_in_progress';
+      activeJobs: number;
+      activeTasks: number;
+    }
+  | {
+      vacuumed: true;
+      pageCountBefore: number;
+      pageCountAfter: number;
+      autoVacuumBefore: number;
+      autoVacuumAfter: number;
+    };
+
+export const DEFAULT_RESULT_CAS_SPILL_THRESHOLD_BYTES = 32 * 1024;
+export const DEFAULT_COMPLETED_JOB_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+
 export interface DeleteWorkerOptions {
   force?: boolean;
 }
@@ -105,6 +149,9 @@ export interface GridStoreOptions {
   staleOfflineWorkerRetentionMs?: number;
   recentTasksLimit?: number;
   startupGraceMs?: number;
+  assetsDir?: string;
+  resultCasSpillThresholdBytes?: number;
+  completedJobRetentionMs?: number;
   onEvent?: (event: GridEvent) => void;
 }
 
@@ -598,7 +645,98 @@ function mapWorkerTelemetryRow(row: WorkerTelemetryRow): WorkerTelemetryRecord {
   return record;
 }
 
-function mapTaskRow(row: TaskRow): TaskRecord {
+const CAS_REF_HEX_PATTERN = /^[0-9a-f]{64}$/;
+
+export function isCasRefPointer(val: unknown): val is CasRefPointer {
+  if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) {
+    return false;
+  }
+  const keys = Object.keys(val);
+  if (keys.length !== 2) {
+    return false;
+  }
+  const rec = val as Record<string, unknown>;
+  if (!Object.hasOwn(rec, '__casRef') || !Object.hasOwn(rec, 'sizeBytes')) {
+    return false;
+  }
+  return (
+    typeof rec.__casRef === 'string' &&
+    CAS_REF_HEX_PATTERN.test(rec.__casRef) &&
+    typeof rec.sizeBytes === 'number' &&
+    Number.isFinite(rec.sizeBytes) &&
+    Number.isSafeInteger(rec.sizeBytes) &&
+    rec.sizeBytes >= 0
+  );
+}
+
+function spillJsonToCasSync(
+  assetsDir: string | undefined,
+  jsonStr: string,
+  thresholdBytes: number
+): string {
+  if (!assetsDir) {
+    return jsonStr;
+  }
+  const sizeBytes = Buffer.byteLength(jsonStr, 'utf8');
+  if (sizeBytes <= thresholdBytes) {
+    return jsonStr;
+  }
+  const sha256 = createHash('sha256').update(jsonStr, 'utf8').digest('hex');
+  const casDir = join(assetsDir, 'cas');
+  const targetPath = join(casDir, `${sha256}.json`);
+  if (!existsSync(targetPath)) {
+    mkdirSync(casDir, { recursive: true });
+    const tmpPath = join(casDir, `.tmp-${randomUUID()}.json`);
+    writeFileSync(tmpPath, jsonStr, 'utf8');
+    if (existsSync(targetPath)) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Best-effort tmp cleanup when another writer won the race.
+      }
+    } else {
+      try {
+        renameSync(tmpPath, targetPath);
+      } catch (err) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // Best-effort tmp cleanup on failed rename.
+        }
+        if (!existsSync(targetPath)) {
+          throw err;
+        }
+      }
+    }
+  }
+  return JSON.stringify({ __casRef: sha256, sizeBytes });
+}
+
+function hydrateCasRefSync(
+  assetsDir: string | undefined,
+  parsed: unknown
+): unknown {
+  if (!isCasRefPointer(parsed) || !assetsDir) {
+    return parsed;
+  }
+  const targetPath = join(assetsDir, 'cas', `${parsed.__casRef}.json`);
+  try {
+    const raw = readFileSync(targetPath, 'utf8');
+    return JSON.parse(raw);
+  } catch {
+    return { ...parsed, missing: true };
+  }
+}
+
+function mapTaskRow(
+  row: TaskRow,
+  assetsDir?: string,
+  hydrateCas: boolean = true
+): TaskRecord {
   const record: TaskRecord = {
     id: row.id,
     jobId: row.job_id,
@@ -646,7 +784,14 @@ function mapTaskRow(row: TaskRow): TaskRecord {
     record.progressMessage = row.progress_message;
   }
   if (row.checkpoint_json !== null) {
-    record.checkpoint = JSON.parse(row.checkpoint_json) as TaskCheckpoint;
+    const parsedCheckpoint = JSON.parse(row.checkpoint_json) as TaskCheckpoint;
+    if (hydrateCas && assetsDir) {
+      parsedCheckpoint.state = hydrateCasRefSync(
+        assetsDir,
+        parsedCheckpoint.state
+      );
+    }
+    record.checkpoint = parsedCheckpoint;
   }
   if (row.goal_json !== null) {
     record.goal = JSON.parse(row.goal_json) as TaskGoalTelemetry;
@@ -655,7 +800,10 @@ function mapTaskRow(row: TaskRow): TaskRecord {
     record.resumedFromCheckpoint = true;
   }
   if (row.result_json !== null) {
-    record.result = JSON.parse(row.result_json);
+    const parsedResult = JSON.parse(row.result_json);
+    record.result = hydrateCas
+      ? hydrateCasRefSync(assetsDir, parsedResult)
+      : parsedResult;
   }
   if (row.error !== null) {
     record.error = row.error;
@@ -974,6 +1122,9 @@ export class GridStore {
   private readonly workerOfflineMs: number;
   private readonly staleOfflineWorkerRetentionMs: number;
   private readonly recentTasksLimit: number;
+  private readonly assetsDir?: string;
+  private readonly resultCasSpillThresholdBytes: number;
+  private readonly completedJobRetentionMs: number;
   readonly startupGraceUntilMs: number;
   private readonly onEvent?: (event: GridEvent) => void;
   private readonly tasksHasWorkerFk: boolean;
@@ -993,6 +1144,22 @@ export class GridStore {
     this.staleOfflineWorkerRetentionMs =
       opts.staleOfflineWorkerRetentionMs ?? DEFAULT_STALE_OFFLINE_WORKER_RETENTION_MS;
     this.recentTasksLimit = opts.recentTasksLimit ?? DEFAULT_RECENT_TASKS_LIMIT;
+    this.assetsDir =
+      opts.assetsDir !== undefined && opts.assetsDir.length > 0
+        ? opts.assetsDir
+        : undefined;
+    this.resultCasSpillThresholdBytes =
+      opts.resultCasSpillThresholdBytes !== undefined &&
+      Number.isFinite(opts.resultCasSpillThresholdBytes)
+        ? Math.max(0, Math.floor(opts.resultCasSpillThresholdBytes))
+        : DEFAULT_RESULT_CAS_SPILL_THRESHOLD_BYTES;
+    const defaultCompletedJobRetentionMs =
+      dbPath === ':memory:' ? 0 : DEFAULT_COMPLETED_JOB_RETENTION_MS;
+    this.completedJobRetentionMs =
+      opts.completedJobRetentionMs !== undefined &&
+      Number.isFinite(opts.completedJobRetentionMs)
+        ? Math.max(0, opts.completedJobRetentionMs)
+        : defaultCompletedJobRetentionMs;
     const defaultStartupGraceMs =
       dbPath === ':memory:' ? 0 : DEFAULT_STARTUP_GRACE_MS;
     const startupGraceMs =
@@ -2388,7 +2555,7 @@ export class GridStore {
       const taskRows = this.db
         .prepare('SELECT * FROM tasks WHERE job_id = ? ORDER BY seq ASC, rowid ASC')
         .all(jobId) as unknown as TaskRow[];
-      const tasks = taskRows.map(mapTaskRow);
+      const tasks = taskRows.map((row) => mapTaskRow(row, this.assetsDir, true));
 
       events.push({ type: 'job.created', timestamp: now, data: job });
       if (immediatelyCancelled) {
@@ -2425,12 +2592,12 @@ export class GridStore {
         'SELECT * FROM tasks WHERE job_id = ? ORDER BY seq ASC, created_at ASC, rowid ASC'
       )
       .all(jobId) as unknown as TaskRow[];
-    return rows.map(mapTaskRow);
+    return rows.map((row) => mapTaskRow(row, this.assetsDir, true));
   }
 
   getTask(taskId: string): TaskRecord | null {
     const row = this.readTaskRow(taskId);
-    return row ? mapTaskRow(row) : null;
+    return row ? mapTaskRow(row, this.assetsDir, true) : null;
   }
 
   retryTask(taskId: string): TaskRecord | null {
@@ -2520,7 +2687,7 @@ export class GridStore {
       });
 
       const updatedJob = this.recomputeJobAndEmit(existing.job_id, now, events);
-      const updatedTask = mapTaskRow(this.readTaskRow(taskId)!);
+      const updatedTask = mapTaskRow(this.readTaskRow(taskId)!, this.assetsDir, true);
       return {
         task: updatedTask,
         job: updatedJob
@@ -2551,7 +2718,7 @@ export class GridStore {
       }
       if (existing.status === 'cancelled') {
         return {
-          task: mapTaskRow(existing),
+          task: mapTaskRow(existing, this.assetsDir, true),
           job: this.getJob(existing.job_id)
         };
       }
@@ -2632,7 +2799,7 @@ export class GridStore {
       const updatedJob = this.recomputeJobAndEmit(existing.job_id, now, events);
       this.taskHoldStartMs.delete(taskId);
 
-      const updatedTask = mapTaskRow(this.readTaskRow(taskId)!);
+      const updatedTask = mapTaskRow(this.readTaskRow(taskId)!, this.assetsDir, true);
       return {
         task: updatedTask,
         job: updatedJob
@@ -2941,6 +3108,123 @@ export class GridStore {
     return {
       deletedCount: outcome.deletedCount,
       deletedJobIds: outcome.deletedJobIds
+    };
+  }
+
+  /**
+   * Runs bounded incremental auto-vacuum when the database has incremental
+   * auto-vacuum enabled (mode 2), has free pages, and no tasks are leased.
+   */
+  runIncrementalVacuum(pages: number = 2000): IncrementalVacuumResult {
+    const clampedPages =
+      Number.isFinite(pages) && pages > 0 ? Math.max(1, Math.floor(pages)) : 2000;
+    const autoVacuumRow = this.db
+      .prepare('PRAGMA auto_vacuum')
+      .get() as { auto_vacuum?: number } | undefined;
+    const autoVacuumMode = autoVacuumRow?.auto_vacuum ?? 0;
+
+    const freelistBeforeRow = this.db
+      .prepare('PRAGMA freelist_count')
+      .get() as { freelist_count?: number } | undefined;
+    const freelistBefore = freelistBeforeRow?.freelist_count ?? 0;
+
+    const leasedRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM tasks WHERE status = 'leased'")
+      .get() as { cnt: number };
+    const leasedCount = leasedRow.cnt;
+
+    if (autoVacuumMode === 2 && freelistBefore > 0 && leasedCount === 0) {
+      this.db.exec(`PRAGMA incremental_vacuum(${clampedPages});`);
+      const freelistAfterRow = this.db
+        .prepare('PRAGMA freelist_count')
+        .get() as { freelist_count?: number } | undefined;
+      const freelistAfter = freelistAfterRow?.freelist_count ?? 0;
+      return {
+        ran: true,
+        autoVacuumMode,
+        freelistBefore,
+        freelistAfter
+      };
+    }
+
+    return {
+      ran: false,
+      autoVacuumMode,
+      freelistBefore,
+      freelistAfter: freelistBefore
+    };
+  }
+
+  /**
+   * Prunes expired terminal jobs (when retention is positive) and runs
+   * bounded incremental auto-vacuum.
+   */
+  runDbMaintenance(opts?: { vacuumPages?: number }): DbMaintenanceResult {
+    const prunedJobs =
+      this.completedJobRetentionMs > 0
+        ? this.pruneJobs({
+            olderThanMs: this.completedJobRetentionMs,
+            statuses: ['completed', 'cancelled', 'failed']
+          })
+        : { deletedCount: 0, deletedJobIds: [] };
+    const vacuum = this.runIncrementalVacuum(opts?.vacuumPages ?? 2000);
+    return { prunedJobs, vacuum };
+  }
+
+  /**
+   * Switches the database to incremental auto-vacuum and performs a full
+   * VACUUM when there are no pending/running jobs or pending/leased tasks.
+   */
+  enableIncrementalAutoVacuumAndVacuum(): EnableIncrementalAutoVacuumResult {
+    const activeJobsRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM jobs WHERE status IN ('pending', 'running')"
+      )
+      .get() as { cnt: number };
+    const activeJobs = activeJobsRow.cnt;
+
+    const activeTasksRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM tasks WHERE status IN ('pending', 'leased')"
+      )
+      .get() as { cnt: number };
+    const activeTasks = activeTasksRow.cnt;
+
+    if (activeJobs > 0 || activeTasks > 0) {
+      return {
+        vacuumed: false,
+        reason: 'active_work_in_progress',
+        activeJobs,
+        activeTasks
+      };
+    }
+
+    const pageCountBeforeRow = this.db
+      .prepare('PRAGMA page_count')
+      .get() as { page_count?: number } | undefined;
+    const autoVacuumBeforeRow = this.db
+      .prepare('PRAGMA auto_vacuum')
+      .get() as { auto_vacuum?: number } | undefined;
+    const pageCountBefore = pageCountBeforeRow?.page_count ?? 0;
+    const autoVacuumBefore = autoVacuumBeforeRow?.auto_vacuum ?? 0;
+
+    this.db.exec('PRAGMA auto_vacuum = INCREMENTAL; VACUUM;');
+
+    const pageCountAfterRow = this.db
+      .prepare('PRAGMA page_count')
+      .get() as { page_count?: number } | undefined;
+    const autoVacuumAfterRow = this.db
+      .prepare('PRAGMA auto_vacuum')
+      .get() as { auto_vacuum?: number } | undefined;
+    const pageCountAfter = pageCountAfterRow?.page_count ?? 0;
+    const autoVacuumAfter = autoVacuumAfterRow?.auto_vacuum ?? 0;
+
+    return {
+      vacuumed: true,
+      pageCountBefore,
+      pageCountAfter,
+      autoVacuumBefore,
+      autoVacuumAfter
     };
   }
 
@@ -4099,7 +4383,11 @@ export class GridStore {
         );
 
       const updatedJob = this.recomputeJob(bestRow.job_id, now);
-      const updatedTask = mapTaskRow(this.readTaskRow(bestRow.id)!);
+      const updatedTask = mapTaskRow(
+        this.readTaskRow(bestRow.id)!,
+        this.assetsDir,
+        true
+      );
       const updatedWorker = mapWorkerRow(this.readWorkerRow(workerId)!);
 
       events.push({
@@ -4209,6 +4497,24 @@ export class GridStore {
       const leaseExpiresAt = now + this.leaseDurationFor(leased.timeout_ms);
       const nextMessage =
         sub.message !== undefined ? sub.message : leased.progress_message;
+      const stateJson =
+        sub.state === undefined ? 'null' : JSON.stringify(sub.state);
+      const storedStateJson =
+        this.assetsDir !== undefined &&
+        Buffer.byteLength(stateJson, 'utf8') > this.resultCasSpillThresholdBytes
+          ? spillJsonToCasSync(
+              this.assetsDir,
+              stateJson,
+              this.resultCasSpillThresholdBytes
+            )
+          : stateJson;
+      const storedCheckpoint: TaskCheckpoint =
+        storedStateJson !== stateJson
+          ? {
+              ...checkpoint,
+              state: JSON.parse(storedStateJson) as CasRefPointer
+            }
+          : checkpoint;
 
       this.db
         .prepare(
@@ -4222,7 +4528,7 @@ export class GridStore {
            WHERE id = ?`
         )
         .run(
-          JSON.stringify(checkpoint),
+          JSON.stringify(storedCheckpoint),
           nextGoalJson,
           progress,
           nextMessage,
@@ -4260,7 +4566,11 @@ export class GridStore {
         }
       }
 
-      const updatedTask = mapTaskRow(this.readTaskRow(leased.id)!);
+      const updatedTask = mapTaskRow(
+        this.readTaskRow(leased.id)!,
+        this.assetsDir,
+        true
+      );
       events.push({
         type: 'task.checkpointed',
         timestamp: now,
@@ -4306,8 +4616,16 @@ export class GridStore {
       const durationMs =
         sub.durationMs ??
         (leased.started_at !== null ? Math.max(0, now - leased.started_at) : null);
-      const resultJson =
+      const rawResultJson =
         sub.result === undefined ? null : JSON.stringify(sub.result);
+      const resultJson =
+        rawResultJson === null
+          ? null
+          : spillJsonToCasSync(
+              this.assetsDir,
+              rawResultJson,
+              this.resultCasSpillThresholdBytes
+            );
 
       this.db
         .prepare(
@@ -4431,7 +4749,11 @@ export class GridStore {
         });
       }
 
-      const updatedTask = mapTaskRow(this.readTaskRow(leased.id)!);
+      const updatedTask = mapTaskRow(
+        this.readTaskRow(leased.id)!,
+        this.assetsDir,
+        true
+      );
 
       events.push({
         type: 'task.completed',
@@ -4611,7 +4933,11 @@ export class GridStore {
         });
       }
 
-      const updatedTask = mapTaskRow(this.readTaskRow(leased.id)!);
+      const updatedTask = mapTaskRow(
+        this.readTaskRow(leased.id)!,
+        this.assetsDir,
+        true
+      );
 
       events.push({
         type: 'task.failed',
@@ -5075,7 +5401,7 @@ export class GridStore {
       stats,
       workers: workerRows.map(mapWorkerRow),
       jobs: jobRows.map(mapJobRow),
-      recentTasks: recentRows.map(mapTaskRow)
+      recentTasks: recentRows.map((row) => mapTaskRow(row, this.assetsDir, false))
     };
   }
 

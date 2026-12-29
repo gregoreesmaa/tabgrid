@@ -109,7 +109,9 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'trust-proxy',
     'tls-cert',
     'tls-key',
-    'https-port'
+    'https-port',
+    'asset-token-secret-file',
+    'completed-job-retention-days'
   ]),
   join: new Set([
     'name',
@@ -208,6 +210,7 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
     'gpu',
     'high-mem',
     'name',
+    'worker-id',
     'coalesce-batch',
     'public-url',
     'cli-bin',
@@ -302,6 +305,10 @@ const REPEATABLE_FLAGS = new Set([
   'allowed-command-prefix'
 ]);
 
+const COMMAND_STRING_FLAGS: Record<string, ReadonlySet<string>> = {
+  'cloud-bridge': new Set(['gpu'])
+};
+
 const APPEND_FLAGS = new Set(['asset', 'env']);
 
 /**
@@ -351,7 +358,11 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
         key = token.slice(2);
       }
 
-      if (BOOLEAN_FLAGS.has(key) && explicitValue === undefined) {
+      const isBooleanFlag =
+        BOOLEAN_FLAGS.has(key) &&
+        !(command && COMMAND_STRING_FLAGS[command]?.has(key));
+
+      if (isBooleanFlag && explicitValue === undefined) {
         flags[key] = true;
         continue;
       }
@@ -365,7 +376,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
         throw new Error(`Missing value for flag --${key}`);
       }
 
-      if (BOOLEAN_FLAGS.has(key)) {
+      if (isBooleanFlag) {
         const normalized = value.trim().toLowerCase();
         if (normalized === 'true' || normalized === '1') {
           flags[key] = true;
@@ -1636,7 +1647,8 @@ Commands:
   serve              Start the coordinator HTTP/HTTPS/SSE server
                      [--port 8765] [--host 0.0.0.0] [--db ./tabgrid.db]
                      [--assets ./assets] [--ui ./packages/ui/dist]
-                     [--auth-token <token>] [--coop-coep]
+                     [--auth-token <token>] [--asset-token-secret-file <path>]
+                     [--completed-job-retention-days 14] [--coop-coep]
                      [--cors-origin *] [--reaper-interval-ms 5000]
                      [--trust-proxy] [--tls-cert <path> --tls-key <path>] [--https-port 8443]
   join               Subscribe this terminal machine as a worker node
@@ -1686,7 +1698,7 @@ Commands:
                      [--wait] [--allow-cloud-burst] [--dry-run-plan] [--json] [-- <script-args...>]
   cloud-bridge       Run a ToS-safe host-side cloud batch bridge (zero persistent VM daemons)
                      --provider colab|kaggle|modal [--gpu <H100|A100|A10G|L4|T4>] [--high-mem]
-                     [--name <workerName>] [--coalesce-batch <N>] [--public-url <https://...>]
+                     [--worker-id <id>] [--name <workerName>] [--coalesce-batch <N>] [--public-url <https://...>]
                      [--cli-bin <path>] [--kaggle-user <user>] [--max-slots <N>]
                      [--freeze-provider <name> --until <ISO8601>] [--encrypt-assets]
                      [--timeout <sec>] [--poll <ms>] [--tag <t>] [--once] [--json]
@@ -2639,11 +2651,46 @@ export async function runCli(
               }
             : undefined;
 
-        const store = new GridStore(dbPath);
+        const rawEnvRetentionDays = env.TABGRID_COMPLETED_JOB_RETENTION_DAYS?.trim();
+        const completedJobRetentionDays =
+          getNumberFlag(parsed.flags, 'completed-job-retention-days') ??
+          (rawEnvRetentionDays !== undefined && rawEnvRetentionDays.length > 0
+            ? Number(rawEnvRetentionDays)
+            : dbPath === ':memory:'
+              ? 0
+              : 14);
+        if (
+          !Number.isFinite(completedJobRetentionDays) ||
+          completedJobRetentionDays < 0
+        ) {
+          throw new Error(
+            `Invalid completed job retention days (${String(completedJobRetentionDays)}). Must be a finite number >= 0.`
+          );
+        }
+        const completedJobRetentionMs =
+          completedJobRetentionDays > 0
+            ? Math.round(completedJobRetentionDays * 86_400_000)
+            : 0;
+
+        const store = new GridStore(dbPath, {
+          assetsDir: path.resolve(assetsDir),
+          completedJobRetentionMs
+        });
         let coord: ReturnType<typeof createCoordinatorServer>;
         let url: string;
         try {
           const rawEnvAssetTokenSecret = env.TABGRID_ASSET_TOKEN_SECRET?.trim();
+          const rawEnvAssetTokenPreviousSecret =
+            env.TABGRID_ASSET_TOKEN_PREVIOUS_SECRET?.trim();
+          const rawExplicitAssetTokenSecretFile =
+            getStringFlag(parsed.flags, 'asset-token-secret-file')?.trim() ??
+            env.TABGRID_ASSET_TOKEN_SECRET_FILE?.trim();
+          const assetTokenSecretFile =
+            rawExplicitAssetTokenSecretFile && rawExplicitAssetTokenSecretFile.length > 0
+              ? path.resolve(rawExplicitAssetTokenSecretFile)
+              : !rawEnvAssetTokenSecret && dbPath !== ':memory:'
+                ? path.join(path.dirname(path.resolve(dbPath)), 'secrets', 'asset_hmac.key')
+                : undefined;
           const serverOpts: CoordinatorServerOptions & { authToken?: string } = {
             store,
             assetsDir: path.resolve(assetsDir),
@@ -2654,6 +2701,10 @@ export async function runCli(
             reaperIntervalMs,
             ...(authToken ? { authToken } : {}),
             ...(rawEnvAssetTokenSecret ? { assetTokenSecret: rawEnvAssetTokenSecret } : {}),
+            ...(rawEnvAssetTokenPreviousSecret
+              ? { assetTokenPreviousSecret: rawEnvAssetTokenPreviousSecret }
+              : {}),
+            ...(assetTokenSecretFile ? { assetTokenSecretFile } : {}),
             ...(tls ? { tls } : {})
           };
           coord = createCoordinatorServer(serverOpts);
@@ -3710,6 +3761,11 @@ export async function runCli(
         const gpu = getStringFlag(parsed.flags, 'gpu')?.trim().toUpperCase();
         const highMem = getBoolFlag(parsed.flags, 'high-mem');
         const workerName = getStringFlag(parsed.flags, 'name')?.trim();
+        const explicitWorkerId = getStringFlag(parsed.flags, 'worker-id')?.trim();
+        const workerId =
+          explicitWorkerId && explicitWorkerId.length > 0
+            ? explicitWorkerId
+            : `wrk_cloud_${provider}_${(gpu || 'default').toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
         const coalesceBatch = getNumberFlag(parsed.flags, 'coalesce-batch') ?? 4;
         if (!Number.isInteger(coalesceBatch) || coalesceBatch < 1 || coalesceBatch > 64) {
           throw new Error('--coalesce-batch must be an integer between 1 and 64');
@@ -3801,6 +3857,7 @@ export async function runCli(
             coordinatorUrl: baseUrl,
             ...(publicUrl ? { publicUrl } : {}),
             provider,
+            workerId,
             ...(workerName ? { workerName } : {}),
             ...(authToken ? { authToken } : {}),
             ...(cfAccess.clientId ? { cfAccessClientId: cfAccess.clientId } : {}),
@@ -3843,6 +3900,7 @@ export async function runCli(
             JSON.stringify({
               event: 'starting',
               provider,
+              workerId,
               coordinatorUrl: baseUrl,
               publicUrl: publicUrl ?? baseUrl,
               coalesceBatch,
@@ -3851,24 +3909,25 @@ export async function runCli(
           );
         } else {
           io.stdout(
-            `TabGrid cloud-bridge started for provider=${provider} (coalesceBatch=${coalesceBatch}, coordinator=${baseUrl})`
+            `TabGrid cloud-bridge started for provider=${provider} workerId=${workerId} (coalesceBatch=${coalesceBatch}, coordinator=${baseUrl})`
           );
         }
-        await bridge.start();
-        await new Promise<void>((resolve) => {
-          let stopping = false;
-          const shutdown = (): void => {
-            if (stopping) {
-              return;
-            }
-            stopping = true;
-            process.removeListener('SIGINT', shutdown);
-            process.removeListener('SIGTERM', shutdown);
-            void bridge.stop().finally(resolve);
-          };
-          process.on('SIGINT', shutdown);
-          process.on('SIGTERM', shutdown);
-        });
+        let stopping = false;
+        const shutdown = (): void => {
+          if (stopping) {
+            return;
+          }
+          stopping = true;
+          void bridge.stop();
+        };
+        process.on('SIGINT', shutdown);
+        process.on('SIGTERM', shutdown);
+        try {
+          await bridge.start();
+        } finally {
+          process.removeListener('SIGINT', shutdown);
+          process.removeListener('SIGTERM', shutdown);
+        }
         return 0;
       }
 

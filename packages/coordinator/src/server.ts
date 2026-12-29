@@ -110,8 +110,12 @@ export interface CoordinatorServerOptions {
   maxChunkPartBytes?: number;
   /** Maximum assembled total size in bytes for chunked multipart CAS uploads (default 32 GiB). */
   maxChunkedUploadBytes?: number;
-  /** HMAC secret for scoped per-job asset capability tokens (defaults to TABGRID_ASSET_TOKEN_SECRET or random 32 bytes). */
+  /** HMAC secret for scoped per-job asset capability tokens (defaults to TABGRID_ASSET_TOKEN_SECRET, TABGRID_ASSET_TOKEN_SECRET_FILE, or random 32 bytes). */
   assetTokenSecret?: string;
+  /** Optional previous HMAC secret accepted during asset capability token rotation grace window. */
+  assetTokenPreviousSecret?: string;
+  /** Optional file path to load or atomically create persistent HMAC asset capability token secrets. */
+  assetTokenSecretFile?: string;
   /** Maximum concurrent SSE clients (default 256). */
   sseMaxClients?: number;
   /** Maximum queued SSE writable bytes per client before disconnecting (default 2 MiB). */
@@ -218,11 +222,30 @@ function serializedByteLength(value: unknown): number {
   }
 }
 
+function isOversizedCasPointer(value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const casRef = value.__casRef;
+  const sizeBytes = value.sizeBytes;
+  return (
+    typeof casRef === 'string' &&
+    isValidSha256Hex(casRef) &&
+    typeof sizeBytes === 'number' &&
+    Number.isFinite(sizeBytes) &&
+    sizeBytes >= 0 &&
+    sizeBytes > MAX_SNAPSHOT_BLOB_BYTES
+  );
+}
+
 function sanitizeRecentTaskForPublic(task: TaskRecord): TaskRecord {
   const base = sanitizeTaskForPublic(task);
   let next: TaskRecord | undefined;
 
-  if (base.result !== undefined && serializedByteLength(base.result) > MAX_SNAPSHOT_BLOB_BYTES) {
+  if (
+    base.result !== undefined &&
+    (isOversizedCasPointer(base.result) || serializedByteLength(base.result) > MAX_SNAPSHOT_BLOB_BYTES)
+  ) {
     const { result: _omitted, ...rest } = next ?? base;
     next = rest;
   }
@@ -231,7 +254,11 @@ function sanitizeRecentTaskForPublic(task: TaskRecord): TaskRecord {
     next = { ...(next ?? base), payload: {} };
   }
 
-  if (base.checkpoint !== undefined && serializedByteLength(base.checkpoint) > MAX_SNAPSHOT_BLOB_BYTES) {
+  if (
+    base.checkpoint !== undefined &&
+    ((isRecord(base.checkpoint) && isOversizedCasPointer(base.checkpoint.state)) ||
+      serializedByteLength(base.checkpoint) > MAX_SNAPSHOT_BLOB_BYTES)
+  ) {
     const { checkpoint: _omittedCkpt, ...rest } = next ?? base;
     next = rest;
   }
@@ -1127,6 +1154,8 @@ export function createCoordinatorServer(
     maxChunkPartBytes = DEFAULT_MAX_CHUNK_PART_BYTES,
     maxChunkedUploadBytes = DEFAULT_MAX_CHUNKED_UPLOAD_BYTES,
     assetTokenSecret,
+    assetTokenPreviousSecret,
+    assetTokenSecretFile,
     sseMaxClients,
     sseMaxBufferedBytes,
     trustProxy = false,
@@ -1135,10 +1164,16 @@ export function createCoordinatorServer(
   } = opts;
   const effectiveArtifactsDir =
     artifactsDir ?? (assetsDir ? path.join(assetsDir, 'artifacts') : undefined);
-  const assetTokens = new AssetTokenService({ secret: assetTokenSecret });
+  const assetTokens = new AssetTokenService({
+    secret: assetTokenSecret,
+    previousSecret: assetTokenPreviousSecret,
+    secretFilePath: assetTokenSecretFile
+  });
   const casIndex = assetsDir ? new CasAssetIndex(assetsDir) : undefined;
   const ASSET_GC_INTERVAL_MS = 60_000;
+  const DB_MAINTENANCE_INTERVAL_MS = 10 * 60_000;
   let lastAssetGcAt = 0;
+  let lastDbMaintenanceAt = 0;
   let assetGcRunning = false;
 
   const expectedAuthTokenBuf =
@@ -3542,6 +3577,18 @@ export function createCoordinatorServer(
           .finally(() => {
             assetGcRunning = false;
           });
+      }
+    }
+    const maintenanceNow = Date.now();
+    if (maintenanceNow - lastDbMaintenanceAt >= DB_MAINTENANCE_INTERVAL_MS) {
+      lastDbMaintenanceAt = maintenanceNow;
+      const maybeMaintainable = store as { runDbMaintenance?: () => unknown };
+      if (typeof maybeMaintainable.runDbMaintenance === 'function') {
+        try {
+          maybeMaintainable.runDbMaintenance();
+        } catch {
+          // Keep the reaper loop resilient across transient maintenance errors.
+        }
       }
     }
   };

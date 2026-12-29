@@ -180,6 +180,7 @@ export interface CloudProviderAdapter {
 export interface CloudBridgeConfig {
   coordinatorUrl: string;
   publicUrl?: string;
+  authToken?: string;
   provider: CloudProviderName;
   workerId?: string;
   workerName?: string;

@@ -8,7 +8,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   ASSET_CAP_TOKEN_PREFIX,
   AssetTokenService,
-  encryptEnvelopeSlice
+  encryptEnvelopeSlice,
+  loadOrCreatePersistentHmacSecrets
 } from '../src/asset_tokens.js';
 import { ZERO_CDN_CACHE_HEADERS } from '../src/assets.js';
 import { createCoordinatorServer } from '../src/server.js';
@@ -105,6 +106,8 @@ describe('Cloud asset data plane', () => {
   async function setupServer(opts?: {
     authToken?: string;
     assetTokenSecret?: string;
+    assetTokenPreviousSecret?: string;
+    assetTokenSecretFile?: string;
     maxChunkPartBytes?: number;
     maxChunkedUploadBytes?: number;
     maxAssetUploadBytes?: number;
@@ -127,6 +130,12 @@ describe('Cloud asset data plane', () => {
       sseKeepaliveMs: 0,
       ...(opts?.authToken !== undefined ? { authToken: opts.authToken } : {}),
       ...(opts?.assetTokenSecret !== undefined ? { assetTokenSecret: opts.assetTokenSecret } : {}),
+      ...(opts?.assetTokenPreviousSecret !== undefined
+        ? { assetTokenPreviousSecret: opts.assetTokenPreviousSecret }
+        : {}),
+      ...(opts?.assetTokenSecretFile !== undefined
+        ? { assetTokenSecretFile: opts.assetTokenSecretFile }
+        : {}),
       ...(opts?.maxChunkPartBytes !== undefined ? { maxChunkPartBytes: opts.maxChunkPartBytes } : {}),
       ...(opts?.maxChunkedUploadBytes !== undefined ? { maxChunkedUploadBytes: opts.maxChunkedUploadBytes } : {}),
       ...(opts?.maxAssetUploadBytes !== undefined ? { maxAssetUploadBytes: opts.maxAssetUploadBytes } : {}),
@@ -998,5 +1007,397 @@ describe('Cloud asset data plane', () => {
       reclaimedBytes: tempCasData.length
     });
     expect(existsSync(path.join(assetsDir, 'cas', expSha))).toBe(false);
+  });
+
+  it('persists HMAC capability token secrets via secretFilePath across full coordinator restarts while keeping TGE1 AES keys ephemeral', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tabgrid-persist-secret-'));
+    const assetsDir = path.join(tmpDir, 'assets');
+    const artifactsDir = path.join(tmpDir, 'artifacts');
+    const secretFilePath = path.join(tmpDir, 'nested', 'asset-token.secret');
+    await mkdir(assetsDir, { recursive: true });
+    await mkdir(artifactsDir, { recursive: true });
+
+    const globalAuth = 'restart-global-auth';
+    const payload = Buffer.from('persisted-hmac-cas-read-payload');
+    const uploadChunk1 = Buffer.from('chunk-upload-after-restart-part1-');
+    const uploadChunk2 = Buffer.from('part2');
+    const uploadFull = Buffer.concat([uploadChunk1, uploadChunk2]);
+    const uploadFullSha = sha256Hex(uploadFull);
+
+    // Coordinator #1 auto-creates secretFilePath
+    const store1 = new GridStore(':memory:', { startupGraceMs: 0 });
+    const server1 = createCoordinatorServer({
+      store: store1,
+      assetsDir,
+      artifactsDir,
+      authToken: globalAuth,
+      assetTokenSecretFile: secretFilePath,
+      reaperIntervalMs: 0,
+      sseKeepaliveMs: 0
+    });
+    let server1Stopped = false;
+    cleanups.push(async () => {
+      if (!server1Stopped) {
+        await server1.stop();
+        store1.close();
+      }
+      await rm(tmpDir, { recursive: true, force: true });
+    });
+
+    expect(existsSync(secretFilePath)).toBe(true);
+    const persistedRaw = (await readFile(secretFilePath, 'utf8')).trim();
+    expect(persistedRaw).toMatch(/^[a-f0-9]{64}$/);
+
+    const url1 = await server1.start(0, '127.0.0.1');
+
+    const up = await fetch(`${url1}/api/assets`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${globalAuth}` },
+      body: payload
+    });
+    expect(up.status).toBe(201);
+    const { sha256 } = (await up.json()) as { sha256: string };
+
+    // Mint token with read + upload + ephemeral TGE1 encryption key
+    const mintRes = await fetch(`${url1}/api/assets/tokens`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${globalAuth}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        jobId: 'job-restart-1',
+        readSha256s: [sha256],
+        allowUpload: true,
+        encrypt: true
+      })
+    });
+    expect(mintRes.status).toBe(201);
+    const { token, encKeyId, aesKeyB64 } = (await mintRes.json()) as {
+      token: string;
+      encKeyId: string;
+      aesKeyB64: string;
+    };
+    expect(token.startsWith(ASSET_CAP_TOKEN_PREFIX)).toBe(true);
+    expect(typeof encKeyId).toBe('string');
+    const aesKey = Buffer.from(aesKeyB64, 'base64');
+
+    // Verify encrypted read works on Coordinator #1
+    const encRes1 = await fetch(`${url1}/api/assets/cas/${sha256}?enc=aes256gcm`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    expect(encRes1.status).toBe(200);
+    const decrypted1 = decryptEnvelopeSlice(
+      Buffer.from(await encRes1.arrayBuffer()),
+      aesKey,
+      'job-restart-1',
+      sha256,
+      0,
+      payload.length - 1
+    );
+    expect(decrypted1).toEqual(payload);
+
+    // Stop Coordinator #1 cleanly to simulate full restart
+    await server1.stop();
+    store1.close();
+    server1Stopped = true;
+
+    // Coordinator #2 reads the same secretFilePath and assetsDir
+    const store2 = new GridStore(':memory:', { startupGraceMs: 0 });
+    const server2 = createCoordinatorServer({
+      store: store2,
+      assetsDir,
+      artifactsDir,
+      authToken: globalAuth,
+      assetTokenSecretFile: secretFilePath,
+      reaperIntervalMs: 0,
+      sseKeepaliveMs: 0
+    });
+    cleanups.push(async () => {
+      await server2.stop();
+      store2.close();
+    });
+    const url2 = await server2.start(0, '127.0.0.1');
+
+    // Secret file was reused, not overwritten
+    expect((await readFile(secretFilePath, 'utf8')).trim()).toBe(persistedRaw);
+
+    // Plaintext read authorized by token from Coordinator #1 succeeds
+    const read2 = await fetch(`${url2}/api/assets/cas/${sha256}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    expect(read2.status).toBe(200);
+    expect(Buffer.from(await read2.arrayBuffer())).toEqual(payload);
+
+    // TGE1 AES-256-GCM key did NOT persist across restart -> 403
+    const encRes2 = await fetch(`${url2}/api/assets/cas/${sha256}?enc=aes256gcm`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    expect(encRes2.status).toBe(403);
+
+    // Chunked multipart upload authenticated by the persistent HMAC token still succeeds
+    const initRes = await fetch(`${url2}/api/assets/upload/init`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        totalSizeBytes: uploadFull.length,
+        expectedSha256: uploadFullSha
+      })
+    });
+    expect(initRes.status).toBe(201);
+    const { uploadId } = (await initRes.json()) as { uploadId: string };
+
+    const put1 = await fetch(`${url2}/api/assets/upload/${uploadId}/1`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Part-Sha256': sha256Hex(uploadChunk1)
+      },
+      body: uploadChunk1
+    });
+    expect(put1.status).toBe(200);
+
+    const put2 = await fetch(`${url2}/api/assets/upload/${uploadId}/2`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Part-Sha256': sha256Hex(uploadChunk2)
+      },
+      body: uploadChunk2
+    });
+    expect(put2.status).toBe(200);
+
+    const completeRes = await fetch(`${url2}/api/assets/upload/${uploadId}/complete`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ expectedSha256: uploadFullSha })
+    });
+    expect(completeRes.status).toBe(201);
+    expect(((await completeRes.json()) as { sha256: string }).sha256).toBe(uploadFullSha);
+  });
+
+  it('supports [current, previous] HMAC secret rotation grace window across JSON file, explicit options, and env vars', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tabgrid-rotate-secret-'));
+    cleanups.push(async () => {
+      await rm(tmpDir, { recursive: true, force: true });
+    });
+
+    const prevSecret = 'previous-rotation-secret-0001';
+    const currSecret = 'current-rotation-secret-0002';
+    const oldPrevSecret = 'older-rotation-secret-0000';
+    const unknownSecret = 'completely-unknown-secret-9999';
+
+    // 1) JSON file with { current, previous } (string and array forms)
+    const jsonFile = path.join(tmpDir, 'secrets.json');
+    await writeFile(
+      jsonFile,
+      JSON.stringify({ current: currSecret, previous: [prevSecret, oldPrevSecret, currSecret] }),
+      'utf8'
+    );
+    expect(loadOrCreatePersistentHmacSecrets(jsonFile)).toEqual([
+      currSecret,
+      prevSecret,
+      oldPrevSecret
+    ]);
+
+    // Line-based file with comments and blank lines
+    const lineFile = path.join(tmpDir, 'secrets.txt');
+    await writeFile(lineFile, `# comment\n\n${currSecret}\r\n  ${prevSecret}  \n`, 'utf8');
+    expect(loadOrCreatePersistentHmacSecrets(lineFile)).toEqual([currSecret, prevSecret]);
+
+    const prevSvc = new AssetTokenService({ secret: prevSecret });
+    const currOnlySvc = new AssetTokenService({ secret: currSecret });
+    const unknownSvc = new AssetTokenService({ secret: unknownSecret });
+    expect(prevSvc.secretSource).toBe('explicit');
+
+    const prevToken = prevSvc.mint({ jobId: 'job-rot-prev' }).token;
+    const unknownToken = unknownSvc.mint({ jobId: 'job-rot-unk' }).token;
+
+    // Coordinator using rotated JSON secret file accepts previous token and signs new tokens with current
+    await writeFile(jsonFile, JSON.stringify({ current: currSecret, previous: prevSecret }), 'utf8');
+    const { url } = await setupServer({
+      authToken: 'rot-admin',
+      assetTokenSecretFile: jsonFile
+    });
+    const up = await fetch(`${url}/api/assets`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer rot-admin' },
+      body: Buffer.from('rotation-cas-bytes')
+    });
+    const { sha256 } = (await up.json()) as { sha256: string };
+
+    const prevScopedToken = prevSvc.mint({ jobId: 'job-rot-read', readSha256s: [sha256] }).token;
+    const unknownScopedToken = unknownSvc.mint({ jobId: 'job-rot-unk', readSha256s: [sha256] }).token;
+
+    expect(
+      (
+        await fetch(`${url}/api/assets/cas/${sha256}`, {
+          headers: { Authorization: `Bearer ${prevScopedToken}` }
+        })
+      ).status
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`${url}/api/assets/cas/${sha256}`, {
+          headers: { Authorization: `Bearer ${unknownScopedToken}` }
+        })
+      ).status
+    ).toBe(401);
+
+    // Newly minted token is signed with current (verifies on currOnlySvc, fails on prevSvc)
+    const mintNew = await fetch(`${url}/api/assets/tokens`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer rot-admin',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ jobId: 'job-rot-new', readSha256s: [sha256] })
+    });
+    expect(mintNew.status).toBe(201);
+    const newToken = ((await mintNew.json()) as { token: string }).token;
+    expect(currOnlySvc.verify(newToken).ok).toBe(true);
+    expect(prevSvc.verify(newToken).ok).toBe(false);
+
+    // 2) Explicit [current, previous] and secrets[] options
+    const explicitRotated = new AssetTokenService({
+      secret: currSecret,
+      previousSecret: prevSecret
+    });
+    expect(explicitRotated.secretSource).toBe('explicit');
+    expect(explicitRotated.verify(prevToken).ok).toBe(true);
+    expect(explicitRotated.verify(unknownToken).ok).toBe(false);
+    expect(currOnlySvc.verify(explicitRotated.mint({ jobId: 'j' }).token).ok).toBe(true);
+
+    const listRotated = new AssetTokenService({ secrets: [currSecret, prevSecret, currSecret] });
+    expect(listRotated.secretSource).toBe('explicit');
+    expect(listRotated.verify(prevToken).ok).toBe(true);
+    expect(listRotated.verify(unknownToken).ok).toBe(false);
+
+    // 3) Environment variables (previousSecret and comma-separated fallback)
+    const savedSecret = process.env.TABGRID_ASSET_TOKEN_SECRET;
+    const savedPrev = process.env.TABGRID_ASSET_TOKEN_PREVIOUS_SECRET;
+    const savedFile = process.env.TABGRID_ASSET_TOKEN_SECRET_FILE;
+    try {
+      delete process.env.TABGRID_ASSET_TOKEN_SECRET_FILE;
+      process.env.TABGRID_ASSET_TOKEN_SECRET = currSecret;
+      process.env.TABGRID_ASSET_TOKEN_PREVIOUS_SECRET = prevSecret;
+      const envPairSvc = new AssetTokenService();
+      expect(envPairSvc.secretSource).toBe('env');
+      expect(envPairSvc.verify(prevToken).ok).toBe(true);
+      expect(envPairSvc.verify(unknownToken).ok).toBe(false);
+      expect(currOnlySvc.verify(envPairSvc.mint({ jobId: 'j-env-1' }).token).ok).toBe(true);
+
+      delete process.env.TABGRID_ASSET_TOKEN_PREVIOUS_SECRET;
+      process.env.TABGRID_ASSET_TOKEN_SECRET = `${currSecret}, ${prevSecret}`;
+      const envCsvSvc = new AssetTokenService();
+      expect(envCsvSvc.secretSource).toBe('env');
+      expect(envCsvSvc.verify(prevToken).ok).toBe(true);
+      expect(envCsvSvc.verify(unknownToken).ok).toBe(false);
+      expect(currOnlySvc.verify(envCsvSvc.mint({ jobId: 'j-env-2' }).token).ok).toBe(true);
+
+      delete process.env.TABGRID_ASSET_TOKEN_SECRET;
+      process.env.TABGRID_ASSET_TOKEN_SECRET_FILE = jsonFile;
+      const envFileSvc = new AssetTokenService();
+      expect(envFileSvc.secretSource).toBe('file');
+      expect(envFileSvc.verify(prevToken).ok).toBe(true);
+
+      delete process.env.TABGRID_ASSET_TOKEN_SECRET_FILE;
+      const ephemeralSvc = new AssetTokenService();
+      expect(ephemeralSvc.secretSource).toBe('ephemeral');
+      expect(ephemeralSvc.verify(prevToken).ok).toBe(false);
+    } finally {
+      if (savedSecret === undefined) delete process.env.TABGRID_ASSET_TOKEN_SECRET;
+      else process.env.TABGRID_ASSET_TOKEN_SECRET = savedSecret;
+      if (savedPrev === undefined) delete process.env.TABGRID_ASSET_TOKEN_PREVIOUS_SECRET;
+      else process.env.TABGRID_ASSET_TOKEN_PREVIOUS_SECRET = savedPrev;
+      if (savedFile === undefined) delete process.env.TABGRID_ASSET_TOKEN_SECRET_FILE;
+      else process.env.TABGRID_ASSET_TOKEN_SECRET_FILE = savedFile;
+    }
+  });
+
+  it('strips oversized __casRef pointers (> 4096 bytes) from /api/snapshot while keeping small ones', async () => {
+    const { url, store } = await setupServer();
+    const caps = {
+      webgpu: false,
+      shaderF16: false,
+      maxBufferSize: 0,
+      wasmSimd: true,
+      cores: 4,
+      memoryGb: 8,
+      opfs: true,
+      wakeLock: true,
+      platform: 'linux',
+      gpuVendor: '',
+      gpuRenderer: '',
+      tags: []
+    };
+
+    const bigRef = { __casRef: 'a'.repeat(64), sizeBytes: 4097 };
+    const exactLimitRef = { __casRef: 'b'.repeat(64), sizeBytes: 4096 };
+    const bigCkptRef = { __casRef: 'c'.repeat(64), sizeBytes: 8192 };
+    const smallCkptRef = { __casRef: 'd'.repeat(64), sizeBytes: 4096 };
+
+    store.registerWorker({ id: 'w-cas-snap', capabilities: caps });
+    store.createJob({
+      id: 'j-cas-snap',
+      name: 'cas-snapshot-test',
+      tasks: [
+        { id: 't-big-res', executor: 'builtin-demo', payload: {} },
+        { id: 't-small-res', executor: 'builtin-demo', payload: {} },
+        { id: 't-big-ckpt', executor: 'builtin-demo', payload: {} },
+        { id: 't-small-ckpt', executor: 'builtin-demo', payload: {} }
+      ]
+    });
+
+    const l1 = store.claimTask('w-cas-snap')!;
+    store.completeTask({ workerId: 'w-cas-snap', leaseToken: l1.leaseToken, result: bigRef });
+
+    const l2 = store.claimTask('w-cas-snap')!;
+    store.completeTask({ workerId: 'w-cas-snap', leaseToken: l2.leaseToken, result: exactLimitRef });
+
+    const l3 = store.claimTask('w-cas-snap')!;
+    store.saveCheckpoint(l3.task.id, {
+      workerId: 'w-cas-snap',
+      leaseToken: l3.leaseToken,
+      seq: 1,
+      progress: 0.5,
+      state: bigCkptRef
+    });
+
+    // Release l3 so w-cas-snap can claim l4 (or register a second worker)
+    store.registerWorker({ id: 'w-cas-snap-2', capabilities: caps });
+    const l4 = store.claimTask('w-cas-snap-2')!;
+    store.saveCheckpoint(l4.task.id, {
+      workerId: 'w-cas-snap-2',
+      leaseToken: l4.leaseToken,
+      seq: 1,
+      progress: 0.5,
+      state: smallCkptRef
+    });
+
+    const snapRes = await fetch(`${url}/api/snapshot`);
+    expect(snapRes.status).toBe(200);
+    const snap = (await snapRes.json()) as {
+      recentTasks: Array<{ id: string; result?: unknown; checkpoint?: unknown }>;
+    };
+    const byId = new Map(snap.recentTasks.map((t) => [t.id, t]));
+
+    expect(byId.get(l1.task.id)).toBeDefined();
+    expect(byId.get(l1.task.id)!.result).toBeUndefined();
+
+    expect(byId.get(l2.task.id)).toBeDefined();
+    expect(byId.get(l2.task.id)!.result).toEqual(exactLimitRef);
+
+    expect(byId.get(l3.task.id)).toBeDefined();
+    expect(byId.get(l3.task.id)!.checkpoint).toBeUndefined();
+
+    expect(byId.get(l4.task.id)).toBeDefined();
+    expect(byId.get(l4.task.id)!.checkpoint).toBeDefined();
   });
 });

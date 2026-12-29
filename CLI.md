@@ -40,6 +40,8 @@ Start the HTTP/HTTPS/SSE coordinator server, SQLite WAL database, static asset h
 | `--tls-cert <path>` | `TABGRID_TLS_CERT` | – | Path to PEM TLS certificate (must be paired with `--tls-key`) |
 | `--tls-key <path>` | `TABGRID_TLS_KEY` | – | Path to PEM TLS private key (must be paired with `--tls-cert`) |
 | `--https-port <port>` | `TABGRID_HTTPS_PORT` | `8443` | Native HTTPS port when TLS cert/key are provided |
+| `--asset-token-secret-file <path>` | `TABGRID_ASSET_TOKEN_SECRET_FILE` | `<dbDir>/secrets/asset_hmac.key` | Persistent HMAC secret file (`[current, previous]` rotation) for `tgcap_v1.` tokens; `TGE1` AES keys remain RAM-only |
+| `--completed-job-retention-days <N>` | `TABGRID_COMPLETED_JOB_RETENTION_DAYS` | `14` (`0` for `:memory:`) | Auto-prune terminal (`completed`/`cancelled`/`failed`) jobs older than `N` days (`0` disables) |
 
 Supply `--tls-cert` and `--tls-key` together to serve native HTTPS alongside HTTP. Remote LAN browsers require a secure context (`https://`) to enable **WebGPU**, **OPFS**, **Screen Wake Lock**, **WebNN**, and **`crypto.subtle`** SHA-256 verification.
 
@@ -315,6 +317,7 @@ Run a ToS-safe host-side cloud batch bridge locally against the coordinator. Zer
 | `--provider <name>` | – | *(required)* | Cloud provider: `colab`, `kaggle`, or `modal` |
 | `--gpu <variant>` | – | Provider default | Target accelerator (`H100`, `A100`, `A10G`, `L4`, `T4`) |
 | `--high-mem` | – | `false` | Request Colab high-RAM shape (omitted on `L4`; auto-retries without on shape errors) |
+| `--worker-id <id>` | – | `wrk_cloud_<provider>_<gpu>` | Deterministic virtual worker ID across standing bridge restarts |
 | `--name <workerName>` | – | Auto | Display name for the virtual cloud bridge worker |
 | `--coalesce-batch <N>` | – | `4` | Max same-job shards coalesced into one VM boot (`1`–`64`) |
 | `--public-url <url>` | – | `--url` | External coordinator URL (e.g. `https://tabgrid.eesmaa.eu`) used by cloud VMs while control traffic stays local |

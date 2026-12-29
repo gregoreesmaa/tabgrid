@@ -215,6 +215,20 @@ function extractOptionalString(
   return undefined;
 }
 
+export class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+  }
+}
+
+function isHttp404(err: unknown): boolean {
+  return err instanceof HttpError && err.status === 404;
+}
+
 export class CloudBridge {
   private readonly config: CloudBridgeConfig;
   private readonly adapter: CloudProviderAdapter;
@@ -227,6 +241,9 @@ export class CloudBridge {
   private readonly tokenTtlMs: number;
   private workerId?: string;
   private stopping = false;
+  private activeBatchRunning = false;
+  private idleHeartbeatInFlight = false;
+  private idleHeartbeatTimer?: ReturnType<typeof setInterval>;
   private activeAbort?: AbortController;
   private carryoverLeases: LeaseGrant[] = [];
 
@@ -265,7 +282,38 @@ export class CloudBridge {
 
   async start(): Promise<void> {
     this.stopping = false;
-    await this.registerWorker();
+    const retryDelayMs = Math.max(500, this.pollIntervalMs);
+
+    while (!this.stopping) {
+      this.activeAbort = new AbortController();
+      try {
+        await this.registerWorker();
+        break;
+      } catch (err) {
+        if (this.stopping) {
+          this.activeAbort = undefined;
+          return;
+        }
+        this.config.onLog?.(
+          `CloudBridge initial registerWorker() failed, retrying in ${retryDelayMs}ms: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          'stderr'
+        );
+        await sleepMs(retryDelayMs, this.activeAbort.signal);
+      } finally {
+        this.activeAbort = undefined;
+      }
+    }
+
+    if (this.stopping) {
+      return;
+    }
+
+    this.idleHeartbeatTimer = setInterval(() => {
+      void this.sendIdleHeartbeat();
+    }, this.heartbeatIntervalMs);
+    this.idleHeartbeatTimer.unref?.();
 
     try {
       while (!this.stopping) {
@@ -294,14 +342,50 @@ export class CloudBridge {
         }
       }
     } finally {
+      this.clearIdleHeartbeatTimer();
       await this.markOffline();
     }
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.clearIdleHeartbeatTimer();
     this.activeAbort?.abort();
     await this.markOffline();
+  }
+
+  private clearIdleHeartbeatTimer(): void {
+    if (this.idleHeartbeatTimer) {
+      clearInterval(this.idleHeartbeatTimer);
+      this.idleHeartbeatTimer = undefined;
+    }
+  }
+
+  private async sendIdleHeartbeat(): Promise<void> {
+    if (
+      this.stopping ||
+      this.activeBatchRunning ||
+      !this.workerId ||
+      this.idleHeartbeatInFlight
+    ) {
+      return;
+    }
+    this.idleHeartbeatInFlight = true;
+    try {
+      await this.sendHeartbeat({});
+    } catch (err) {
+      if (this.stopping) {
+        return;
+      }
+      this.config.onLog?.(
+        `Idle heartbeat failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        'stderr'
+      );
+    } finally {
+      this.idleHeartbeatInFlight = false;
+    }
   }
 
   async runOnce(signal?: AbortSignal): Promise<CloudBridgeRunOnceResult> {
@@ -334,7 +418,16 @@ export class CloudBridge {
       this.carryoverLeases = remaining;
       batchesToRun.push(group);
     } else {
-      const primary = await this.claimOne();
+      let primary: LeaseGrant | null;
+      try {
+        primary = await this.claimOne();
+      } catch (err) {
+        if (isHttp404(err) && !this.stopping) {
+          await this.registerWorker();
+          return { status: 'idle' };
+        }
+        throw err;
+      }
       if (!primary) {
         return { status: 'idle' };
       }
@@ -345,7 +438,16 @@ export class CloudBridge {
         if (signal?.aborted) {
           break;
         }
-        const next = await this.claimOne();
+        let next: LeaseGrant | null;
+        try {
+          next = await this.claimOne();
+        } catch (err) {
+          if (isHttp404(err) && !this.stopping) {
+            await this.registerWorker();
+            break;
+          }
+          throw err;
+        }
         if (!next) {
           break;
         }
@@ -404,6 +506,19 @@ export class CloudBridge {
   }
 
   private async executeLeaseBatch(
+    leases: LeaseGrant[],
+    slug: string,
+    signal?: AbortSignal
+  ): Promise<CloudBatchResult> {
+    this.activeBatchRunning = true;
+    try {
+      return await this.executeLeaseBatchInner(leases, slug, signal);
+    } finally {
+      this.activeBatchRunning = false;
+    }
+  }
+
+  private async executeLeaseBatchInner(
     leases: LeaseGrant[],
     slug: string,
     signal?: AbortSignal
@@ -703,6 +818,17 @@ export class CloudBridge {
     }
   }
 
+  private buildHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      'content-type': 'application/json'
+    };
+    const token = this.config.authToken?.trim();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    return headers;
+  }
+
   private async claimOne(): Promise<LeaseGrant | null> {
     const res = await this.fetchFn(
       `${this.coordinatorUrl}/api/workers/${encodeURIComponent(
@@ -710,7 +836,7 @@ export class CloudBridge {
       )}/claim`,
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: this.buildHeaders(),
         body: JSON.stringify({ allowConcurrent: true })
       }
     );
@@ -719,7 +845,7 @@ export class CloudBridge {
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`claim failed (${res.status}): ${text}`);
+      throw new HttpError(res.status, `claim failed (${res.status}): ${text}`);
     }
     const body = (await res.json()) as { lease?: LeaseGrant };
     return body.lease ?? null;
@@ -729,10 +855,18 @@ export class CloudBridge {
     if (!this.workerId) {
       return;
     }
-    await this.postJson(
-      `/api/workers/${encodeURIComponent(this.workerId)}/heartbeat`,
-      payload
-    );
+    try {
+      await this.postJson(
+        `/api/workers/${encodeURIComponent(this.workerId)}/heartbeat`,
+        payload
+      );
+    } catch (err) {
+      if (isHttp404(err) && !this.stopping) {
+        await this.registerWorker();
+        return;
+      }
+      throw err;
+    }
   }
 
   private async markOffline(): Promise<void> {
@@ -756,12 +890,15 @@ export class CloudBridge {
   ): Promise<T> {
     const res = await this.fetchFn(`${this.coordinatorUrl}${pathname}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: this.buildHeaders(),
       body: JSON.stringify(body)
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`POST ${pathname} failed (${res.status}): ${text}`);
+      throw new HttpError(
+        res.status,
+        `POST ${pathname} failed (${res.status}): ${text}`
+      );
     }
     return (await res.json()) as T;
   }

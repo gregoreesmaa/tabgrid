@@ -458,6 +458,12 @@ export function openDatabase(dbPath: string = ':memory:'): DatabaseSync {
     mkdirSync(dirname(dbPath), { recursive: true });
   }
   const db = new DatabaseSync(dbPath);
+  const pageCountRow = db.prepare('PRAGMA page_count').get() as
+    | { page_count?: number }
+    | undefined;
+  if ((pageCountRow?.page_count ?? 0) === 0) {
+    db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+  }
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec('PRAGMA foreign_keys = ON;');

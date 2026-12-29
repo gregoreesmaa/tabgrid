@@ -1,4 +1,13 @@
 import { createCipheriv, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 
@@ -89,23 +98,209 @@ export function normalizeCapabilityAssetPath(
   return { ok: true, path: normalized };
 }
 
+export interface AssetTokenServiceOptions {
+  secret?: string;
+  previousSecret?: string;
+  secrets?: string[];
+  secretFilePath?: string;
+}
+
+export type AssetTokenSecretSource = 'explicit' | 'env' | 'file' | 'ephemeral';
+
+function dedupeSecrets(secrets: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of secrets) {
+    if (typeof raw !== 'string') {
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function readPersistentHmacSecrets(filePath: string): string[] {
+  const raw = readFileSync(filePath, 'utf8').trim();
+  if (raw.length === 0) {
+    throw new Error(`Asset token secret file is empty: ${filePath}`);
+  }
+  if (raw.startsWith('{')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Invalid JSON in asset token secret file ${filePath}: ${msg}`);
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new Error(`Asset token secret file JSON must be an object: ${filePath}`);
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.current !== 'string' || obj.current.trim().length === 0) {
+      throw new Error(`Asset token secret file JSON must contain a non-empty "current" string: ${filePath}`);
+    }
+    const secrets: string[] = [obj.current.trim()];
+    if (obj.previous !== undefined && obj.previous !== null) {
+      if (typeof obj.previous === 'string') {
+        const prev = obj.previous.trim();
+        if (prev.length > 0) {
+          secrets.push(prev);
+        }
+      } else if (Array.isArray(obj.previous)) {
+        for (const entry of obj.previous) {
+          if (typeof entry !== 'string') {
+            throw new Error(`Asset token secret file "previous" array entries must be strings: ${filePath}`);
+          }
+          const prev = entry.trim();
+          if (prev.length > 0) {
+            secrets.push(prev);
+          }
+        }
+      } else {
+        throw new Error(`Asset token secret file "previous" field must be a string or string array: ${filePath}`);
+      }
+    }
+    return dedupeSecrets(secrets);
+  }
+
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+  const deduped = dedupeSecrets(lines);
+  if (deduped.length === 0) {
+    throw new Error(`Asset token secret file contains no non-empty secrets: ${filePath}`);
+  }
+  return deduped;
+}
+
+/**
+ * Loads persistent HMAC asset capability token secrets from `filePath`, or
+ * atomically creates a new 32-byte random hex secret at `filePath` (mode 0600)
+ * when the file does not yet exist.
+ */
+export function loadOrCreatePersistentHmacSecrets(filePath: string): string[] {
+  const targetPath = typeof filePath === 'string' ? filePath.trim() : '';
+  if (targetPath.length === 0) {
+    throw new Error('Asset token secret file path must be a non-empty string');
+  }
+  if (existsSync(targetPath)) {
+    return readPersistentHmacSecrets(targetPath);
+  }
+
+  mkdirSync(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+  const generated = randomBytes(32).toString('hex');
+  const tmpPath = `${targetPath}.tmp-${randomUUID()}`;
+  try {
+    writeFileSync(tmpPath, `${generated}\n`, { encoding: 'utf8', mode: 0o600 });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // Best-effort on filesystems without POSIX chmod semantics.
+    }
+    try {
+      renameSync(tmpPath, targetPath);
+    } catch (err) {
+      try {
+        if (existsSync(tmpPath)) {
+          unlinkSync(tmpPath);
+        }
+      } catch {
+        // Ignore temp file cleanup errors.
+      }
+      if (existsSync(targetPath)) {
+        return readPersistentHmacSecrets(targetPath);
+      }
+      throw err;
+    }
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) {
+        unlinkSync(tmpPath);
+      }
+    } catch {
+      // Ignore temp file cleanup errors.
+    }
+    throw err;
+  }
+  return [generated];
+}
+
 /**
  * Manages scoped per-job HMAC-SHA256 capability tokens and ephemeral in-memory
  * AES-256-GCM envelope keys (never persisted to disk or SQLite).
  */
 export class AssetTokenService {
-  private readonly secret: Buffer;
+  readonly secretSource: AssetTokenSecretSource;
+  private readonly secrets: Buffer[];
   private readonly encryptionKeys = new Map<string, StoredEncryptionKey>();
 
-  constructor(opts: { secret?: string } = {}) {
-    const envSecret = process.env.TABGRID_ASSET_TOKEN_SECRET;
-    const rawSecret =
-      typeof opts.secret === 'string' && opts.secret.length > 0
-        ? opts.secret
-        : typeof envSecret === 'string' && envSecret.trim().length > 0
-          ? envSecret
+  constructor(opts: AssetTokenServiceOptions = {}) {
+    let resolved: string[] = [];
+    let source: AssetTokenSecretSource = 'ephemeral';
+
+    if (Array.isArray(opts.secrets)) {
+      const explicitList = dedupeSecrets(opts.secrets);
+      if (explicitList.length > 0) {
+        resolved = explicitList;
+        source = 'explicit';
+      }
+    }
+
+    if (resolved.length === 0 && typeof opts.secret === 'string' && opts.secret.trim().length > 0) {
+      const explicitPair: string[] = [opts.secret];
+      if (typeof opts.previousSecret === 'string' && opts.previousSecret.trim().length > 0) {
+        explicitPair.push(opts.previousSecret);
+      }
+      resolved = dedupeSecrets(explicitPair);
+      source = 'explicit';
+    }
+
+    if (resolved.length === 0) {
+      const envSecretRaw =
+        typeof process.env.TABGRID_ASSET_TOKEN_SECRET === 'string'
+          ? process.env.TABGRID_ASSET_TOKEN_SECRET.trim()
+          : '';
+      const envPrevRaw =
+        typeof process.env.TABGRID_ASSET_TOKEN_PREVIOUS_SECRET === 'string'
+          ? process.env.TABGRID_ASSET_TOKEN_PREVIOUS_SECRET.trim()
+          : '';
+      if (envSecretRaw.length > 0) {
+        const envList =
+          envPrevRaw.length > 0
+            ? dedupeSecrets([envSecretRaw, envPrevRaw])
+            : dedupeSecrets(envSecretRaw.split(','));
+        if (envList.length > 0) {
+          resolved = envList;
+          source = 'env';
+        }
+      }
+    }
+
+    if (resolved.length === 0) {
+      const optFile =
+        typeof opts.secretFilePath === 'string' && opts.secretFilePath.trim().length > 0
+          ? opts.secretFilePath.trim()
           : undefined;
-    this.secret = rawSecret ? Buffer.from(rawSecret, 'utf8') : randomBytes(32);
+      const envFileRaw = process.env.TABGRID_ASSET_TOKEN_SECRET_FILE;
+      const envFile =
+        typeof envFileRaw === 'string' && envFileRaw.trim().length > 0
+          ? envFileRaw.trim()
+          : undefined;
+      const secretFile = optFile ?? envFile;
+      if (secretFile !== undefined) {
+        resolved = dedupeSecrets(loadOrCreatePersistentHmacSecrets(secretFile));
+        source = 'file';
+      }
+    }
+
+    this.secretSource = source;
+    this.secrets =
+      resolved.length > 0 ? resolved.map((s) => Buffer.from(s, 'utf8')) : [randomBytes(32)];
   }
 
   /**
@@ -251,13 +446,19 @@ export class AssetTokenService {
       return { ok: false, error: 'Malformed capability token encoding' };
     }
 
-    const expectedSig = this.signPayload(payloadB64);
     const providedSig = Buffer.from(sigB64, 'base64url');
-    if (
-      providedSig.length !== expectedSig.length ||
-      providedSig.toString('base64url') !== sigB64 ||
-      !timingSafeEqual(providedSig, expectedSig)
-    ) {
+    const canonicalSigB64 = providedSig.toString('base64url') === sigB64;
+    let matched = false;
+    for (const secret of this.secrets) {
+      const expectedSig = this.signPayloadWith(payloadB64, secret);
+      if (
+        providedSig.length === expectedSig.length &&
+        timingSafeEqual(providedSig, expectedSig)
+      ) {
+        matched = true;
+      }
+    }
+    if (!canonicalSigB64 || !matched) {
       return { ok: false, error: 'Invalid capability token signature' };
     }
 
@@ -333,7 +534,11 @@ export class AssetTokenService {
   }
 
   private signPayload(payloadB64: string): Buffer {
-    return createHmac('sha256', this.secret)
+    return this.signPayloadWith(payloadB64, this.secrets[0]!);
+  }
+
+  private signPayloadWith(payloadB64: string, secret: Buffer): Buffer {
+    return createHmac('sha256', secret)
       .update(`${ASSET_CAP_TOKEN_PREFIX}${payloadB64}`, 'utf8')
       .digest();
   }

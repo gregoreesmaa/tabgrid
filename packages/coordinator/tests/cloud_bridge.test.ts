@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { validateCapabilities, type LeaseGrant, type TaskRecord } from '@tabgrid/protocol';
+import { runCli } from '../src/cli.js';
 import { createCoordinatorServer } from '../src/server.js';
 import { GridStore } from '../src/store.js';
 import {
@@ -92,6 +93,7 @@ function makeRequest(
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -854,6 +856,407 @@ describe('CloudBridge', () => {
     expect(calls.some((c) => c.url.endsWith('/api/tasks/t-j2/complete'))).toBe(
       true
     );
+  });
+
+  it('sends standing idle heartbeats on interval, skips during active batch, and clears timer on stop()', async () => {
+    vi.useFakeTimers();
+    const runnerPath = createTempRunner();
+    let heartbeatCount = 0;
+    let registerCount = 0;
+    let claimCount = 0;
+    let releaseBatch!: () => void;
+    const batchStarted = new Promise<void>((resolve) => {
+      releaseBatch = resolve;
+    });
+    let finishBatch!: () => void;
+    const batchGate = new Promise<void>((resolve) => {
+      finishBatch = resolve;
+    });
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/workers/register')) {
+        registerCount++;
+        return new Response(JSON.stringify({ id: 'wrk_idle_hb' }), { status: 200 });
+      }
+      if (url.endsWith('/heartbeat')) {
+        heartbeatCount++;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith('/claim')) {
+        claimCount++;
+        if (claimCount === 3) {
+          return new Response(
+            JSON.stringify({
+              lease: {
+                task: makeTask({ id: 't-active', jobId: 'job-active' }),
+                leaseToken: 'lease-active',
+                leaseExpiresAt: Date.now() + 60_000,
+                heartbeatIntervalMs: 30_000
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith('/api/assets/tokens')) {
+        return new Response(
+          JSON.stringify({ token: 'tok', expiresAt: Date.now() + 3600_000 }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const bridge = new CloudBridge(
+      {
+        coordinatorUrl: 'http://127.0.0.1:8765',
+        provider: 'modal',
+        workerId: 'wrk_idle_hb',
+        pollIntervalMs: 120_000,
+        heartbeatIntervalMs: 30_000,
+        runnerPath,
+        fetchFn: mockFetch
+      },
+      {
+        provider: 'modal',
+        getCapabilities: () => new ModalAdapter().getCapabilities(),
+        checkAvailability: async () => ({ available: true }),
+        executeBatch: async (req) => {
+          releaseBatch();
+          await batchGate;
+          req.onEvent?.({
+            type: 'task_done',
+            taskId: 't-active',
+            payload: { taskId: 't-active', result: { ok: true } }
+          });
+          return {
+            provider: 'modal',
+            slug: req.slug,
+            exitRc: 0,
+            processExitCode: 0,
+            events: [],
+            doneTaskIds: ['t-active'],
+            failedTaskIds: [],
+            stdoutTail: '',
+            stderrTail: '',
+            cleanupOk: true
+          };
+        }
+      }
+    );
+
+    const startPromise = bridge.start();
+    // Initial register + first idle poll completed; next poll is 120s away.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(registerCount).toBe(1);
+    expect(heartbeatCount).toBe(0);
+
+    // Three 30s intervals keep the worker online past the 90s reaper threshold.
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(heartbeatCount).toBe(3);
+
+    // Advance into the next poll (120s) where claim returns a task -> wait for batch start.
+    // Note: claimCount is 1 (boot) -> at 120s claimCount becomes 2 (204), at 240s claimCount becomes 3 (task).
+    await vi.advanceTimersByTimeAsync(150_000);
+    await batchStarted;
+    const hbBeforeActiveTick = heartbeatCount;
+    // Advance 30s while activeBatchRunning === true: lease timer sends 1 heartbeat, idle timer skips (not 2).
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(heartbeatCount - hbBeforeActiveTick).toBe(1);
+
+    finishBatch();
+    await bridge.stop();
+    await startPromise;
+
+    const hbAfterStop = heartbeatCount;
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(heartbeatCount).toBe(hbAfterStop);
+  });
+
+  it('retries initial registerWorker() on boot until coordinator responds', async () => {
+    vi.useFakeTimers();
+    const runnerPath = createTempRunner();
+    let registerAttempts = 0;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/workers/register')) {
+        registerAttempts++;
+        if (registerAttempts < 3) {
+          throw new Error('ECONNREFUSED');
+        }
+        return new Response(JSON.stringify({ id: 'wrk_boot_retry' }), { status: 200 });
+      }
+      if (url.endsWith('/claim')) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const bridge = new CloudBridge(
+      {
+        coordinatorUrl: 'http://127.0.0.1:8765',
+        provider: 'modal',
+        workerId: 'wrk_boot_retry',
+        pollIntervalMs: 100,
+        heartbeatIntervalMs: 30_000,
+        runnerPath,
+        fetchFn: mockFetch
+      },
+      {
+        provider: 'modal',
+        getCapabilities: () => new ModalAdapter().getCapabilities(),
+        checkAvailability: async () => ({ available: true }),
+        executeBatch: async () => {
+          throw new Error('unexpected');
+        }
+      }
+    );
+
+    const startPromise = bridge.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(registerAttempts).toBe(1);
+
+    // Backoff uses Math.max(500, pollIntervalMs) = 500ms.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(registerAttempts).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(registerAttempts).toBe(3);
+
+    await bridge.stop();
+    await startPromise;
+  });
+
+  it('self-heals by re-registering worker on HTTP 404 from claim or heartbeat', async () => {
+    const runnerPath = createTempRunner();
+    let registerCalls = 0;
+    let claimCalls = 0;
+    let heartbeatCalls = 0;
+    let available = true;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/workers/register')) {
+        registerCalls++;
+        return new Response(JSON.stringify({ id: 'wrk_404_heal' }), { status: 200 });
+      }
+      if (url.endsWith('/claim')) {
+        claimCalls++;
+        if (claimCalls === 1) {
+          return new Response('worker not found', { status: 404 });
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith('/heartbeat')) {
+        heartbeatCalls++;
+        if (heartbeatCalls === 1) {
+          return new Response('worker not found', { status: 404 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const bridge = new CloudBridge(
+      {
+        coordinatorUrl: 'http://127.0.0.1:8765',
+        provider: 'modal',
+        workerId: 'wrk_404_heal',
+        runnerPath,
+        fetchFn: mockFetch
+      },
+      {
+        provider: 'modal',
+        getCapabilities: () => new ModalAdapter().getCapabilities(),
+        checkAvailability: async () =>
+          available
+            ? { available: true }
+            : { available: false, reason: 'frozen', detail: 'paused' },
+        executeBatch: async () => {
+          throw new Error('unexpected');
+        }
+      }
+    );
+
+    await bridge.registerWorker();
+    expect(registerCalls).toBe(1);
+
+    // 404 from claim triggers automatic re-register and returns idle cleanly.
+    const claimOutcome = await bridge.runOnce();
+    expect(claimOutcome.status).toBe('idle');
+    expect(registerCalls).toBe(2);
+
+    // 404 from heartbeat (while unavailable/frozen) triggers automatic re-register.
+    available = false;
+    const hbOutcome = await bridge.runOnce();
+    expect(hbOutcome.status).toBe('unavailable');
+    expect(registerCalls).toBe(3);
+
+    // Subsequent idle call succeeds cleanly without extra re-register.
+    available = true;
+    const okOutcome = await bridge.runOnce();
+    expect(okOutcome.status).toBe('idle');
+    expect(registerCalls).toBe(3);
+  });
+
+  it('forwards authToken as Authorization: Bearer on register, claim, heartbeat, and /api/assets/tokens', async () => {
+    const runnerPath = createTempRunner();
+    const recordedAuth = new Map<string, string | null>();
+    let claimCount = 0;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const pathname = new URL(url).pathname;
+      const authHeader = new Headers(init?.headers).get('authorization');
+      recordedAuth.set(pathname, authHeader);
+
+      if (pathname === '/api/workers/register') {
+        return new Response(JSON.stringify({ id: 'wrk_auth_test' }), { status: 200 });
+      }
+      if (pathname.endsWith('/claim')) {
+        claimCount++;
+        if (claimCount === 1) {
+          return new Response(
+            JSON.stringify({
+              lease: {
+                task: makeTask({ id: 't-auth', jobId: 'job-auth' }),
+                leaseToken: 'lease-auth',
+                leaseExpiresAt: Date.now() + 60_000,
+                heartbeatIntervalMs: 30_000
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (pathname === '/api/assets/tokens') {
+        return new Response(
+          JSON.stringify({ token: 'asset-tok', expiresAt: Date.now() + 3600_000 }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const bridge = new CloudBridge(
+      {
+        coordinatorUrl: 'http://127.0.0.1:8765',
+        provider: 'modal',
+        workerId: 'wrk_auth_test',
+        authToken: 'secret-bearer-token',
+        runnerPath,
+        fetchFn: mockFetch
+      },
+      {
+        provider: 'modal',
+        getCapabilities: () => new ModalAdapter().getCapabilities(),
+        checkAvailability: async () => ({ available: true }),
+        executeBatch: async (req) => {
+          req.onEvent?.({
+            type: 'progress',
+            taskId: 't-auth',
+            progress: 0.5,
+            payload: { taskId: 't-auth', progress: 0.5 }
+          });
+          req.onEvent?.({
+            type: 'task_done',
+            taskId: 't-auth',
+            payload: { taskId: 't-auth', result: { ok: true } }
+          });
+          return {
+            provider: 'modal',
+            slug: req.slug,
+            exitRc: 0,
+            processExitCode: 0,
+            events: [],
+            doneTaskIds: ['t-auth'],
+            failedTaskIds: [],
+            stdoutTail: '',
+            stderrTail: '',
+            cleanupOk: true
+          };
+        }
+      }
+    );
+
+    await bridge.registerWorker();
+    const outcome = await bridge.runOnce();
+    expect(outcome.status).toBe('executed');
+    expect(recordedAuth.get('/api/workers/register')).toBe('Bearer secret-bearer-token');
+    expect(recordedAuth.get('/api/workers/wrk_auth_test/claim')).toBe('Bearer secret-bearer-token');
+    expect(recordedAuth.get('/api/workers/wrk_auth_test/heartbeat')).toBe('Bearer secret-bearer-token');
+    expect(recordedAuth.get('/api/assets/tokens')).toBe('Bearer secret-bearer-token');
+  });
+
+  it('CLI cloud-bridge --provider colab --gpu H100 --once --json uses deterministic workerId and reports frozen with 0 CLI calls in Dec 2026', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-29T12:00:00Z'));
+
+    const stdoutLines: string[] = [];
+    const stderrLines: string[] = [];
+    const recordedCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const spawnSpy = vi.spyOn(ColabAdapter.prototype, 'executeBatch');
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const body = init?.body
+        ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+        : {};
+      recordedCalls.push({ url, body });
+      if (url.endsWith('/api/workers/register')) {
+        return new Response(
+          JSON.stringify({ id: body.id ?? 'fallback', status: 'online' }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const code = await runCli(
+      [
+        'cloud-bridge',
+        '--provider',
+        'colab',
+        '--gpu',
+        'H100',
+        '--cli-bin',
+        'colab-must-not-be-invoked',
+        '--once',
+        '--json',
+        '--url',
+        'http://127.0.0.1:8765'
+      ],
+      {
+        stdout: (line) => stdoutLines.push(line),
+        stderr: (line) => stderrLines.push(line),
+        readStdin: async () => '',
+        fetchFn: mockFetch,
+        env: {}
+      }
+    );
+
+    expect(code).toBe(0);
+    expect(stderrLines).toEqual([]);
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    const registerCall = recordedCalls.find((c) => c.url.endsWith('/api/workers/register'));
+    expect(registerCall?.body.id).toBe('wrk_cloud_colab_h100');
+
+    // Heartbeat sent while frozen, and zero /claim calls issued.
+    expect(recordedCalls.some((c) => c.url.endsWith('/api/workers/wrk_cloud_colab_h100/heartbeat'))).toBe(true);
+    expect(recordedCalls.some((c) => c.url.endsWith('/claim'))).toBe(false);
+
+    const parsed = JSON.parse(stdoutLines.join('\n')) as {
+      status: string;
+      availability?: { available: boolean; reason?: string };
+    };
+    expect(parsed.status).toBe('unavailable');
+    expect(parsed.availability?.available).toBe(false);
+    expect(parsed.availability?.reason).toBe('frozen');
   });
 });
 
